@@ -2065,8 +2065,12 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     ///
     /// 1. An active local selection drag: the crosshair for a block selection
     ///    and the I-beam for a stream selection.
-    /// 2. Shift when mouse reporting is off or Shift bypasses mouse reporting:
-    ///    the I-beam, revealing the pointer over an OSC 22 shape such as `none`.
+    /// 2. Modifier preview:
+    ///    - When mouse reporting is off: Option previews the crosshair for
+    ///      block selection; otherwise Shift previews the I-beam (revealing the
+    ///      pointer over an OSC 22 shape such as `none`).
+    ///    - When mouse reporting is on and Shift bypasses it: Shift+Option
+    ///      previews the crosshair; Shift alone previews the I-beam.
     /// 3. The active screen's OSC 22 pointer shape, if set.
     /// 4. The default fallback: the arrow while the application receives the
     ///    mouse, and the I-beam otherwise.
@@ -2078,22 +2082,22 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// return shared cursors such as `NSCursor.arrow`, since the view compares
     /// them by identity to skip work when nothing changed.
     ///
-    /// The view refreshes the pointer when a modifier changes while the
-    /// application receives the mouse or an OSC 22 pointer shape is active. An
-    /// override that uses `modifiers` in other states, such as a pointing hand
-    /// while Command is held over a link, calls ``refreshPointer(modifiers:)``
-    /// to apply it before the next mouse move. AppKit sends `flagsChanged(with:)`
-    /// only to the first responder, so an override of it covers only the focused
-    /// view. To cover every view, as with split panes, use a local `NSEvent`
-    /// monitor for `.flagsChanged`.
+    /// The view refreshes the pointer on `.flagsChanged` while it is active in
+    /// a window. An override whose pointer depends on other state calls
+    /// ``refreshPointer(modifiers:)`` when that state changes.
     open func pointerCursor(modifiers: NSEvent.ModifierFlags) -> NSCursor {
         if didSelectionDrag || optionDragIsLocal {
             return (pressSelectsBlock || optionDragIsLocal) ? .crosshair : .iBeam
         }
         let tracking = allowMouseReporting && currentMouseMode != .off
         let shiftBypasses = !mouseShiftCaptureState.withLock { $0 }
-        if modifiers.contains(.shift) && (!tracking || shiftBypasses) {
-            return .iBeam
+        if !tracking {
+            if modifiers.contains(.option) { return .crosshair }
+            if modifiers.contains(.shift) { return .iBeam }
+        } else if shiftBypasses {
+            if modifiers.contains(.shift) {
+                return modifiers.contains(.option) ? .crosshair : .iBeam
+            }
         }
         if let shape = currentMousePointerShape {
             return PointerCursors.cursor(for: shape)
@@ -2368,12 +2372,12 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         return window.convertPoint(fromScreen: location)
     }
 
-    /// The terminal views whose pointer follows Shift: those in a window while
-    /// the application receives the mouse. AppKit sends `flagsChanged` only to
-    /// the first responder, and the pointer can be over another terminal view,
-    /// so one local monitor serves them all, and each view checks whether the
-    /// pointer is over it. The set holds the views weakly, so a view that goes
-    /// away with its window leaves it without a deinit.
+    /// The terminal views whose pointer follows modifier keys: those active in
+    /// a window. AppKit sends `flagsChanged` only to the first responder, and
+    /// the pointer can be over another terminal view, so one local monitor
+    /// serves them all, and each view checks whether the pointer is over it.
+    /// The set holds the views weakly, so a view that goes away with its window
+    /// leaves it without a deinit.
     @MainActor
     private static let pointerFlagsViews = NSHashTable<TerminalView>.weakObjects()
 
@@ -2414,7 +2418,6 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 
     private func updatePointerFlagsFollowing() {
         let follows = window != nil && uiShutdownState == .active
-            && ((allowMouseReporting && currentMouseMode != .off) || currentMousePointerShape != nil)
         if follows {
             TerminalView.pointerFlagsViews.add(self)
         } else {

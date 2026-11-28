@@ -229,27 +229,51 @@ struct MacPointerCursorTests {
         #expect(NSCursor.current === NSCursor.arrow)
     }
 
-    @Test func shiftRevealsIBeamOverOsc22WithoutTrackingAndFollowsFlags() {
+    @Test func shiftAndOptionPreviewLocalSelectionOverOsc22WithoutTracking() {
         let view = makeView()
         let window = showInWindow(view)
         defer {
             window.orderOut(nil)
             NSCursor.arrow.set()
         }
+        // Even before OSC 22, Option previews crosshair for block selection.
+        #expect(view.followsPointerFlags)
+        #expect(view.pointerCursor(modifiers: .option) === NSCursor.crosshair)
+        view.refreshPointer(modifiers: .option)
+        #expect(NSCursor.current === NSCursor.crosshair)
+        view.refreshPointer(modifiers: [])
+        #expect(NSCursor.current === NSCursor.iBeam)
+
         view.feed(text: "\(esc)]22;none\(esc)\\")
         view.eventQueue.drain()
         let hidden = view.pointerCursor(modifiers: [])
         #expect(view.followsPointerFlags)
         #expect(view.pointerCursor(modifiers: .shift) === NSCursor.iBeam)
+        #expect(view.pointerCursor(modifiers: .option) === NSCursor.crosshair)
 
         view.refreshPointer(modifiers: .shift)
         #expect(NSCursor.current === NSCursor.iBeam)
+        view.refreshPointer(modifiers: .option)
+        #expect(NSCursor.current === NSCursor.crosshair)
         view.refreshPointer(modifiers: [])
         #expect(NSCursor.current === hidden)
 
         view.feed(text: "\(esc)]22;\(esc)\\")
         view.eventQueue.drain()
-        #expect(!view.followsPointerFlags)
+        #expect(view.followsPointerFlags)
+    }
+
+    @Test func shiftOptionPreviewsCrosshairWhileTrackingUnlessShiftCaptured() {
+        let view = makeView()
+        view.feed(text: "\(esc)[?1003h\(esc)]22;none\(esc)\\")
+        let hidden = view.pointerCursor(modifiers: [])
+        #expect(view.pointerCursor(modifiers: .option) === hidden)
+        #expect(view.pointerCursor(modifiers: .shift) === NSCursor.iBeam)
+        #expect(view.pointerCursor(modifiers: [.shift, .option]) === NSCursor.crosshair)
+
+        view.feed(text: "\(esc)[>1s")
+        #expect(view.pointerCursor(modifiers: .shift) === hidden)
+        #expect(view.pointerCursor(modifiers: [.shift, .option]) === hidden)
     }
 
     @Test func plainClickDoesNotFlashIBeamButSelectionDragDoes() throws {
@@ -391,7 +415,7 @@ struct MacPointerCursorTests {
         #expect(NSCursor.current === NSCursor.arrow)
     }
 
-    @Test func theViewFollowsShiftOnlyWhileReportingInAWindow() {
+    @Test func theViewFollowsModifierFlagsWhileActiveInAWindow() {
         let view = makeView()
         view.feed(text: "\(esc)[?1000h")
         view.eventQueue.drain()
@@ -403,15 +427,11 @@ struct MacPointerCursorTests {
 
         view.feed(text: "\(esc)[?1000l")
         view.eventQueue.drain()
-        #expect(!view.followsPointerFlags)
-
-        view.feed(text: "\(esc)[?1000h")
-        view.eventQueue.drain()
-        view.allowMouseReporting = false
-        #expect(!view.followsPointerFlags)
-
-        view.allowMouseReporting = true
         #expect(view.followsPointerFlags)
+
+        view.allowMouseReporting = false
+        #expect(view.followsPointerFlags)
+
         view.removeFromSuperview()
         #expect(!view.followsPointerFlags)
     }
