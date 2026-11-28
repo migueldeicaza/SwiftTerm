@@ -2088,7 +2088,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         case .pointer: return .pointingHand
         case .crosshair: return .crosshair
         case .hidden: return Self.hiddenMousePointer
-        case nil: return tracking ? .arrow : .iBeam
+        default: return tracking ? .arrow : .iBeam
         }
     }
 
@@ -4562,8 +4562,13 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         eventQueue.post(.mouseModeChanged)
     }
 
-    nonisolated open func supportedMousePointerShapes(source: Terminal) -> [MousePointerShape] {
-        MousePointerShape.allCases
+    nonisolated open func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool {
+        switch shape {
+        case .defaultShape, .text, .pointer, .crosshair, .hidden:
+            return true
+        default:
+            return false
+        }
     }
 
     nonisolated open func mousePointerShapeChanged(source: Terminal) {

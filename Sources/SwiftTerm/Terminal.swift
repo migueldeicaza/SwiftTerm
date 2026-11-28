@@ -141,9 +141,10 @@ public protocol TerminalDelegate: AnyObject {
      */
     func mouseModeChanged (source: Terminal)
 
-    /// Native pointer shapes the host can actually display. The default is empty.
+    /// Whether the host can show `shape`. The default is false.
     /// Called on the terminal's processing thread with `terminalLock` held.
-    func supportedMousePointerShapes(source: Terminal) -> [MousePointerShape]
+    /// It must not touch UI state.
+    func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool
 
     /// The active screen's native pointer shape changed. The default does nothing.
     /// Copy `mousePointerShape` here and apply UI changes on the host's UI thread.
@@ -10624,7 +10625,7 @@ final class ViewTerminal: Terminal {
 
 // Default implementations
 public extension TerminalDelegate {
-    func supportedMousePointerShapes(source: Terminal) -> [MousePointerShape] { [] }
+    func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool { false }
 
     func mousePointerShapeChanged(source: Terminal) {}
 
