@@ -19,9 +19,11 @@ struct StyleArenaReclamationTests {
     @Test func animatedRGBSurvivesMoreThanOneStyleTable() throws {
         let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 8, rows: 3)
         terminal.feed(text: "\(esc)[?1049h")
-        terminal.feed(text: animation(150_000))
+        // Each step interns about three styles, so this fills the table
+        // more than two times.
+        terminal.feed(text: animation(70_000))
         let cell = try #require(terminal.getCharData(col: 0, row: 1))
-        let last = 149_999
+        let last = 69_999
         #expect(cell.attribute.fg == .trueColor(red: UInt8(last >> 16),
                                               green: UInt8((last >> 8) & 255),
                                               blue: UInt8(last & 255)))

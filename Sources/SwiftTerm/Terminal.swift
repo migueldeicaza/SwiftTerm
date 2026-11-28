@@ -944,7 +944,9 @@ open class Terminal {
         normalBuffer.collectStyleIdentifiers(into: &referenced)
         altBuffer.collectStyleIdentifiers(into: &referenced)
         // Leave enough space between remaps to amortize copying both buffers.
-        // The default style occupies a permanent slot.
+        // The default style occupies a permanent slot. The second condition
+        // applies only to very small capacities: it reserves the requested
+        // style and its erase background.
         let capacity = cellArena.attributeLimit
         let liveStyles = referenced.count - 1
         guard liveStyles <= capacity * 3 / 4, liveStyles + 2 <= capacity else {
@@ -2797,6 +2799,8 @@ open class Terminal {
         return cell
     }
 
+    // These helpers do not reclaim styles. Only `setCurrentAttribute` does
+    // that. When the table is full, these cells use the default style.
     @inline(__always)
     private func makePackedCell(attribute: Attribute, scalar: UnicodeScalar,
                                 width: Int8) -> PackedCell
