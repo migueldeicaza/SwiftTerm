@@ -549,6 +549,32 @@ struct MacPointerCursorTests {
         #expect(view.linkHighlightRange == nil)
     }
 
+    @Test func changingLinkHighlightModeRefreshesStationaryPointerOverLink() throws {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        view.feed(text: "\u{1b}]8;;https://example.com\u{7}link\u{1b}]8;;\u{7}")
+        let cell = try #require(view.cellDimension)
+        let linkPoint = view.convert(CGPoint(x: cell.width * 1.5, y: view.bounds.maxY - cell.height / 2), to: nil)
+        view.pointerLocationInTopmostWindow = { _ in linkPoint }
+        NSCursor.iBeam.set()
+
+        view.linkHighlightMode = .hover
+        #expect(NSCursor.current === NSCursor.pointingHand)
+
+        view.linkHighlightMode = .alwaysWithModifier
+        #expect(NSCursor.current === NSCursor.iBeam)
+
+        view.linkHighlightMode = .always
+        #expect(NSCursor.current === NSCursor.pointingHand)
+
+        view.linkHighlightMode = .hoverWithModifier
+        #expect(NSCursor.current === NSCursor.iBeam)
+    }
+
     private func mouseMove(to location: CGPoint, in window: NSWindow) throws -> NSEvent {
         try #require(NSEvent.mouseEvent(
             with: .mouseMoved, location: location, modifierFlags: [],

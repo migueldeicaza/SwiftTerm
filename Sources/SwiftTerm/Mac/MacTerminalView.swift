@@ -1894,6 +1894,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             updateLinkHighlightTracking()
             withTerminal { $0.updateFullScreen() }
             frameDriver.markDirty()
+            refreshPointer()
         }
     }
 
@@ -2539,10 +2540,10 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// the next move.
     ///
     /// The view calls it when the mouse mode, the Shift capture, the OSC 22
-    /// pointer shape, `allowMouseReporting`, or a local selection drag changes,
-    /// and on `.flagsChanged` while the view is active in a window. A subclass
-    /// whose ``pointerCursor(modifiers:)`` depends on other state calls it when
-    /// that state changes.
+    /// pointer shape, `allowMouseReporting`, ``linkHighlightMode``, or a local
+    /// selection drag changes, and on `.flagsChanged` while the view is active
+    /// in a window. A subclass whose ``pointerCursor(modifiers:)`` depends on
+    /// other state calls it when that state changes.
     ///
     /// - Parameter modifiers: The modifier keys held now, passed to
     ///   ``pointerCursor(modifiers:)``. When `nil`, the view reads the keys
