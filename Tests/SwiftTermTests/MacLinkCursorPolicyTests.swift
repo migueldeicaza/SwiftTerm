@@ -20,5 +20,27 @@ struct MacLinkCursorPolicyTests {
         view.usesDefaultLinkPolicyForCursor = false
         #expect(view.pointerCursor(at: filePoint, modifiers: .command) === NSCursor.pointingHand)
     }
+
+    /// An implicit link shows the hand only in the modes that underline it
+    /// under the pointer, and the explicit-only path keeps the text pointer.
+    @Test func implicitLinkFollowsTheHighlightMode() throws {
+        let view = TerminalView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+        view.feed(text: "https://example.com/path")
+        let cell = try #require(view.cellDimension)
+        let point = NSPoint(x: cell.width * 2, y: view.bounds.maxY - cell.height / 2)
+
+        view.linkHighlightMode = .hoverWithModifier
+        #expect(view.pointerCursor(at: point, modifiers: .command) === NSCursor.pointingHand)
+        #expect(view.linkHighlightRange != nil)
+        #expect(view.pointerCursor(at: point, modifiers: []) === NSCursor.iBeam)
+        #expect(view.linkHighlightRange == nil)
+
+        view.linkHighlightMode = .hover
+        #expect(view.pointerCursor(at: point, modifiers: []) === NSCursor.pointingHand)
+
+        view.linkHighlightMode = .always
+        #expect(view.pointerCursor(at: point, modifiers: .command) === NSCursor.iBeam)
+        #expect(view.linkHighlightRange == nil)
+    }
 }
 #endif

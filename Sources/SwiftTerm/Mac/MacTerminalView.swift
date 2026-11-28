@@ -2070,14 +2070,18 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// return shared cursors such as `NSCursor.arrow`, since the view compares
     /// them by identity to skip work when nothing changed.
     ///
-    /// The view refreshes the pointer when a modifier changes only while the
-    /// application receives the mouse. An override that uses `modifiers` while
-    /// mouse reporting is off, such as a pointing hand while Command is held
-    /// over a link, calls ``refreshPointer(modifiers:)`` to apply it before the
-    /// next mouse move. AppKit sends `flagsChanged(with:)` only to the first
-    /// responder, so an override of it covers only the focused view. To cover
-    /// every view, as with split panes, use a local `NSEvent` monitor for
-    /// `.flagsChanged`, as the view does while the application receives the mouse.
+    /// Over a link that a click can open, the view shows the pointing hand in
+    /// place of this pointer. The view finds the link itself, with the terminal
+    /// lock, after it calls this method, so an override does not do that check.
+    ///
+    /// The view refreshes the pointer when a modifier changes while it is the
+    /// first responder, and in every view while the application receives the
+    /// mouse. AppKit sends `flagsChanged(with:)` only to the first responder.
+    /// An override that uses `modifiers` while mouse reporting is off, in a view
+    /// that is not the first responder, as with split panes, uses a local
+    /// `NSEvent` monitor for `.flagsChanged` and calls
+    /// ``refreshPointer(modifiers:)``, as the view does while the application
+    /// receives the mouse.
     open func pointerCursor(modifiers: NSEvent.ModifierFlags) -> NSCursor {
         guard allowMouseReporting && currentMouseMode != .off else { return .iBeam }
         let shiftSelects = modifiers.contains(.shift) && !mouseShiftCaptureState.withLock { $0 }
@@ -2086,8 +2090,15 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 
     /// Reads the keys held now unless given, since an event's flags can miss a
     /// Shift held since before the cursor update AppKit sends after a rect change.
+    /// Over a subview that shows its own pointer, such as the find bar, it
+    /// leaves the pointer alone and removes the hover underline, since the
+    /// pointer is no longer over the link.
     private func setPointer(at point: NSPoint, modifiers: NSEvent.ModifierFlags? = nil) {
-        guard let hit = hitTest(convert(point, to: superview)), isTerminalPointerView(hit) else { return }
+        guard let hit = hitTest(convert(point, to: superview)), isTerminalPointerView(hit) else {
+            clearHoverLink()
+            cursorLinkDecision = nil
+            return
+        }
         // AppKit calls cursorUpdate on every mouse move over the view and on every display
         // cycle that re-evaluates cursor rects. With a customized pointer (size or
         // colour in Accessibility settings) each set() re-renders the cursor image,
@@ -2098,8 +2109,13 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
-    /// Whether the cursor follows SwiftTerm's default opening policy. Hosts
-    /// that handle link requests themselves can use the visibility rules alone.
+    /// Whether the pointing hand shows only over links that SwiftTerm's default
+    /// opening policy accepts. When it is true, a link that the default policy
+    /// blocks, such as a local file that does not exist, keeps the text pointer.
+    ///
+    /// Set it to false when the delegate's `requestOpenLink` opens links that
+    /// the default policy blocks, for example paths on a remote host. The
+    /// pointing hand then shows over every link that a click activates.
     public var usesDefaultLinkPolicyForCursor = true {
         didSet { cursorLinkDecision = nil }
     }
@@ -2115,8 +2131,23 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
         let hit = calculateMouseHit(at: point).grid
         let command = modifiers.contains(.command)
-        updateHoverLink(at: hit, commandOverride: command)
-        guard let link = linkForClick(at: hit, hasCommandModifier: command) else {
+        let link: (link: String, params: [String: String], isExplicit: Bool)?
+        switch updateHoverLink(at: hit, commandOverride: command) {
+        case .looked(let match):
+            // Use the match of the hover update: the implicit-link regex
+            // runs at most once for each pointer update.
+            link = match.flatMap { match in
+                withTerminal { _ in
+                    linkVisibleForClick(match: match, hasCommandModifier: command)
+                        ? resolvedLinkLocked(match: match, at: hit) : nil
+                }
+            }
+        case .skipped:
+            // No hover underline, so an implicit link cannot be visible:
+            // linkForClick looks up explicit links only.
+            link = linkForClick(at: hit, hasCommandModifier: command)
+        }
+        guard let link else {
             cursorLinkDecision = nil
             return cursor
         }
@@ -4053,27 +4084,23 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
-    func updateHoverLink(at position: Position, commandOverride: Bool? = nil)
+    /// The result of a hover update: `.skipped` when the highlight mode does
+    /// not underline links under the pointer now, otherwise the match that the
+    /// update found, so that the caller does not look up the link again.
+    enum HoverLinkLookup {
+        case skipped
+        case looked(Terminal.LinkMatch?)
+    }
+
+    @discardableResult
+    func updateHoverLink(at position: Position, commandOverride: Bool? = nil) -> HoverLinkLookup
     {
         let hoverModes: [LinkHighlightMode] = [.hover, .hoverWithModifier]
-        guard hoverModes.contains(linkHighlightMode) else {
-            if linkHighlightRange != nil {
-                let oldRange = linkHighlightRange
-                linkHighlightRange = nil
-                invalidateLinkHighlight(oldRange: oldRange, newRange: nil)
-                frameDriver.markDirty()
-            }
-            return
-        }
         let effectiveCommandActive = commandOverride ?? commandActive
-        if linkHighlightMode == .hoverWithModifier && !effectiveCommandActive {
-            if linkHighlightRange != nil {
-                let oldRange = linkHighlightRange
-                linkHighlightRange = nil
-                invalidateLinkHighlight(oldRange: oldRange, newRange: nil)
-                frameDriver.markDirty()
-            }
-            return
+        guard hoverModes.contains(linkHighlightMode),
+              linkHighlightMode != .hoverWithModifier || effectiveCommandActive else {
+            clearHoverLink()
+            return .skipped
         }
         let match = withTerminal { terminal in
             terminal.linkMatch(at: .buffer(position), mode: .explicitAndImplicit)
@@ -4085,6 +4112,17 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             invalidateLinkHighlight(oldRange: oldRange, newRange: newRange)
             frameDriver.markDirty()
         }
+        return .looked(match)
+    }
+
+    /// Removes the hover underline, if there is one.
+    func clearHoverLink()
+    {
+        guard linkHighlightRange != nil else { return }
+        let oldRange = linkHighlightRange
+        linkHighlightRange = nil
+        invalidateLinkHighlight(oldRange: oldRange, newRange: nil)
+        frameDriver.markDirty()
     }
 
     func currentMouseHit() -> Position?
