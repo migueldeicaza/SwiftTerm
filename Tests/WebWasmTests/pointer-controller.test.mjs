@@ -33,7 +33,7 @@ function fixture(t, { state: initialState = {}, geometry: customGeometry = {}, o
   const surface = new Target(), input = new Target(), calls = [], errors = [];
   const geometry = { cols: 20, rows: 10, cellWidth: 10, cellHeight: 10, ...customGeometry };
   const rect = { left: 100, top: 50, width: 400, height: 200, bottom: 250, right: 500 };
-  surface.getBoundingClientRect = () => rect; surface.offsetLeft = 0; surface.offsetTop = 0;
+  surface.getBoundingClientRect = () => rect; surface.offsetLeft = 0; surface.offsetTop = 0; surface.style = { cursor: '' };
   const captures = new Set();
   surface.setPointerCapture = id => captures.add(id); surface.hasPointerCapture = id => captures.has(id);
   surface.releasePointerCapture = id => { captures.delete(id); surface.emit('lostpointercapture', { pointerId: id }); };
@@ -45,7 +45,7 @@ function fixture(t, { state: initialState = {}, geometry: customGeometry = {}, o
   };
   input.focus = () => focus(input);
   const state = { mouseMode: 'off', mouseProtocol: 'sgr', mouseShiftCapture: false, alternateScreen: false, alternateScroll: false,
-    kittyKeyboardFlags: 0, applicationCursor: false, applicationKeypad: false, bracketedPaste: false, kittyPaste: false, ...initialState };
+    kittyKeyboardFlags: 0, applicationCursor: false, applicationKeypad: false, bracketedPaste: false, kittyPaste: false, pointerShape: '', ...initialState };
   const selection = { generation: 0n, active: false, spans: [], topRow: 0, maximumTopRow: 100, alternateScreen: false };
   let selectedText = 'core selection';
   const terminal = {
@@ -336,4 +336,47 @@ test('pointer capture failure releases a sent press and reports the error', t =>
   f.surface.setPointerCapture = () => { throw new Error('capture failed'); };
   f.surface.emit('pointerdown');
   assert.deepEqual(f.mouse().map(e => e.action), ['press', 'release']); assert.deepEqual(errors, ['capture failed']);
+});
+
+test('surface cursor follows OSC 22 pointerShape, local selection drags, and Shift', t => {
+  const f = fixture(t, { state: { pointerShape: 'none' } });
+  assert.equal(f.surface.style.cursor, 'none');
+
+  // Plain click without dragging keeps the OSC 22 cursor.
+  f.surface.emit('pointerdown', { clientX: 120, clientY: 70 });
+  assert.equal(f.surface.style.cursor, 'none');
+
+  // Crossing the drag threshold starts selection and shows 'text'.
+  f.surface.emit('pointermove', { clientX: 200, clientY: 70 });
+  assert.equal(f.surface.style.cursor, 'text');
+
+  // Ending the selection drag restores 'none'.
+  f.surface.emit('pointerup', { clientX: 200, clientY: 70 });
+  assert.equal(f.surface.style.cursor, 'none');
+
+  // Holding Shift reveals 'text' over 'none' when tracking is off.
+  f.window.emit('keydown', { key: 'Shift', shiftKey: true });
+  assert.equal(f.surface.style.cursor, 'text');
+  f.window.emit('keyup', { key: 'Shift', shiftKey: false });
+  assert.equal(f.surface.style.cursor, 'none');
+
+  // When mouse tracking is on with Shift capture, Shift does not override 'none'.
+  f.state.mouseMode = 'button';
+  f.state.mouseShiftCapture = true;
+  f.window.emit('keydown', { key: 'Shift', shiftKey: true });
+  assert.equal(f.surface.style.cursor, 'none');
+
+  // Without Shift capture, Shift overrides tracking and 'none'.
+  f.state.mouseShiftCapture = false;
+  f.controller.refresh();
+  assert.equal(f.surface.style.cursor, 'text');
+
+  // Window blur clears Shift state and restores the active shape.
+  f.window.emit('blur');
+  assert.equal(f.surface.style.cursor, 'none');
+
+  // Clearing pointerShape resets surface.style.cursor to ''.
+  f.state.pointerShape = '';
+  f.controller.refresh();
+  assert.equal(f.surface.style.cursor, '');
 });

@@ -251,6 +251,39 @@ final class FacadeTests: XCTestCase {
         XCTAssertEqual(feed(handle, "\u{1b}c"), 0)
         XCTAssertEqual(mouseModeEvents(entry), [[0, 0]])
     }
+    private func pointerShapeEvents(_ entry: TerminalEntry) -> [String] {
+        var events: [String] = []
+        while !entry.host.events.first.isEmpty {
+            let bytes = entry.host.events.first
+            if bytes[0] == 15 {
+                events.append(String(decoding: bytes.dropFirst(16), as: UTF8.self))
+            }
+            entry.host.events.consume()
+        }
+        return events
+    }
+    func testPointerShapeEventSupportDeduplicationAndReset() {
+        let handle = terminalCreate(8, 2, 0)
+        defer { _ = terminalDestroy(handle) }
+        let entry = WasmRuntime.shared.handles.get(handle)!
+        _ = pointerShapeEvents(entry)
+
+        // All 35 shapes are supported.
+        let query = "\u{1b}]22;?" + MousePointerShape.allCases.map(\.rawValue).joined(separator: ",") + "\u{1b}\\"
+        XCTAssertEqual(feed(handle, query), 0)
+        let expectedReply = "\u{1b}]22;" + Array(repeating: "1", count: 35).joined(separator: ",") + "\u{1b}\\"
+        XCTAssertEqual(String(decoding: entry.host.output.bytes, as: UTF8.self), expectedReply)
+        _ = entry.host.output.consume(entry.host.output.count)
+
+        // Kind 15 emits on change, deduplicates identical shapes, and emits "" on reset.
+        XCTAssertEqual(feed(handle, "\u{1b}]22;zoom-in\u{1b}\\\u{1b}]22;zoom-in\u{1b}\\\u{1b}]22;>none\u{1b}\\\u{1b}]22;<\u{1b}\\"), 0)
+        XCTAssertEqual(pointerShapeEvents(entry), ["zoom-in", "none", "zoom-in"])
+
+        XCTAssertEqual(terminalReset(handle), 0)
+        XCTAssertEqual(pointerShapeEvents(entry), [""])
+        XCTAssertEqual(feed(handle, "\u{1b}]22;pointer\u{1b}\\"), 0)
+        XCTAssertEqual(pointerShapeEvents(entry), ["pointer"])
+    }
     func testTimeoutQueueFailureStillAdvancesRevision() {
         let handle = terminalCreate(8, 2, 0)
         defer { _ = terminalDestroy(handle) }
