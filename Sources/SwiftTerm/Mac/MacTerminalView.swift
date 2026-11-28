@@ -4649,22 +4649,16 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     private var cursorRectsSnapshot: [NSRect] = []
 
     /// The rectangles inside `bounds` that show the terminal pointer.
-    /// Visible interactive controls such as the scroller and find bar are
-    /// excluded so AppKit keeps their standard pointers even when OSC 22
-    /// sets `none`.
+    ///
+    /// This function removes only the scroller, the overlay scroller
+    /// indicator, and the find bar, so AppKit keeps their standard pointers
+    /// even when OSC 22 sets `none`. Other subviews, such as `caretView` on
+    /// the Core Graphics path, stay inside the rects.
     func pointerCursorRects() -> [NSRect] {
         var rects = [bounds]
-        for subview in subviews {
-            guard !subview.isHidden, !subview.frame.isEmpty else { continue }
-            if subview === markedTextOverlay || subview === progressBarView {
-                continue
-            }
-#if canImport(MetalKit)
-            if let metalView, subview === metalView {
-                continue
-            }
-#endif
-            let cut = subview.frame
+        let controls: [NSView?] = [scroller, overlayScrollerIndicator, findBar]
+        for case let control? in controls where control.superview === self && !control.isHidden && !control.frame.isEmpty {
+            let cut = control.frame
             var remaining: [NSRect] = []
             remaining.reserveCapacity(rects.count + 3)
             for rect in rects {

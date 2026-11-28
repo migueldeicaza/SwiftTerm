@@ -608,6 +608,27 @@ struct MacPointerCursorTests {
         #expect(rects.contains { $0.contains(textPoint) })
     }
 
+    @Test func cursorRectsCoverCoreGraphicsCaretView() throws {
+        let view = makeView()
+        try view.setUseMetal(false)
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        view.feed(text: "hello\(esc)]22;none\(esc)\\")
+        view.eventQueue.drain()
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let caret = try #require(view.caretView)
+        #expect(caret.superview === view)
+        #expect(!caret.isHidden && !caret.frame.isEmpty)
+
+        let caretCenter = CGPoint(x: caret.frame.midX, y: caret.frame.midY)
+        let rects = view.pointerCursorRects()
+        #expect(rects.contains { $0.contains(caretCenter) })
+    }
+
     @Test func resignKeyClearsStuckSelectionDragAndRestoresOsc22Cursor() throws {
         let view = makeView()
         let window = showInWindow(view)
