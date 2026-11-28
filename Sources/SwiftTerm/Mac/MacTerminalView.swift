@@ -2073,6 +2073,8 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// Over a link that a click can open, the view shows the pointing hand in
     /// place of this pointer. The view finds the link itself, with the terminal
     /// lock, after it calls this method, so an override does not do that check.
+    /// To change which links show the hand, override
+    /// ``pointerShowsHand(overLink:isExplicit:)``.
     ///
     /// The view refreshes the pointer when a modifier changes while it is the
     /// first responder, and in every view while the application receives the
@@ -2096,7 +2098,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     private func setPointer(at point: NSPoint, modifiers: NSEvent.ModifierFlags? = nil) {
         guard let hit = hitTest(convert(point, to: superview)), isTerminalPointerView(hit) else {
             clearHoverLink()
-            cursorLinkDecision = nil
+            pointerLinkDecision = nil
             return
         }
         // AppKit calls cursorUpdate on every mouse move over the view and on every display
@@ -2109,24 +2111,16 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
-    /// Whether the pointing hand shows only over links that SwiftTerm's default
-    /// opening policy accepts. When it is true, a link that the default policy
-    /// blocks, such as a local file that does not exist, keeps the text pointer.
-    ///
-    /// Set it to false when the delegate's `requestOpenLink` opens links that
-    /// the default policy blocks, for example paths on a remote host. The
-    /// pointing hand then shows over every link that a click activates.
-    public var usesDefaultLinkPolicyForCursor = true {
-        didSet { cursorLinkDecision = nil }
-    }
-    private var cursorLinkDecision: (link: String, explicit: Bool, directory: String?,
-                                     resolvesAgainstShell: Bool, allowed: Bool)?
+    /// The default policy's last answer for the link under the pointer, so
+    /// that the check does not run again on each mouse move over that link.
+    private var pointerLinkDecision: (link: String, explicit: Bool, directory: String?,
+                                      resolvesAgainstShell: Bool, allowed: Bool)?
 
     func pointerCursor(at point: NSPoint, modifiers: NSEvent.ModifierFlags) -> NSCursor {
         let cursor = pointerCursor(modifiers: modifiers)
         guard visibleRect.contains(point),
               point.x < getEffectiveWidth(size: bounds.size) else {
-            cursorLinkDecision = nil
+            pointerLinkDecision = nil
             return cursor
         }
         let hit = calculateMouseHit(at: point).grid
@@ -2148,26 +2142,45 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             link = linkForClick(at: hit, hasCommandModifier: command)
         }
         guard let link else {
-            cursorLinkDecision = nil
+            pointerLinkDecision = nil
             return cursor
         }
-        return cursorAllowsLink(link.link, isExplicit: link.isExplicit) ? .pointingHand : cursor
+        // A click does nothing on an OSC 8 link while OSC 8 links are off.
+        guard allowsLink(isExplicit: link.isExplicit) else { return cursor }
+        return pointerShowsHand(overLink: link.link, isExplicit: link.isExplicit) ? .pointingHand : cursor
     }
 
-    private func cursorAllowsLink(_ link: String, isExplicit: Bool) -> Bool {
-        guard allowsLink(isExplicit: isExplicit) else { return false }
-        guard usesDefaultLinkPolicyForCursor else { return true }
+    /// Whether the pointing hand shows over `link`, a link that a click on it
+    /// activates now. When it returns false, the view shows the pointer of
+    /// ``pointerCursor(modifiers:)``.
+    ///
+    /// The default asks SwiftTerm's default opening policy, and returns false
+    /// for a link that the policy blocks, such as a local file that does not
+    /// exist. Override it when the delegate's `requestOpenLink` opens links
+    /// that the default policy blocks, for example paths on a remote host.
+    /// Return true for those links, and call `super` for the others.
+    ///
+    /// The view calls it on the main thread, outside the terminal lock, on
+    /// each pointer update over a link, so it must be fast. It changes only
+    /// the pointer: a click still sends the link to `requestOpenLink`.
+    ///
+    /// - Parameters:
+    ///   - link: The target as the terminal output has it: the OSC 8 URI, or
+    ///     the text of a detected link.
+    ///   - isExplicit: True for an OSC 8 link, false for a detected link.
+    open func pointerShowsHand(overLink link: String, isExplicit: Bool) -> Bool {
         let directory = withTerminal { $0.hostCurrentDirectory }
-        if let cached = cursorLinkDecision, cached.link == link, cached.explicit == isExplicit,
+        if let cached = pointerLinkDecision, cached.link == link, cached.explicit == isExplicit,
            cached.directory == directory, cached.resolvesAgainstShell == resolvesLinksAgainstShellDirectory {
             return cached.allowed
         }
 
-        // Reuse the verdict while hovering; opening a link still checks it again.
+        // Keep the answer while the pointer stays on the link. Opening the
+        // link checks it again.
         let target = linkTarget(link, isExplicit: isExplicit)
         let allowed: Bool
         if case .deny = target.decision { allowed = false } else { allowed = true }
-        cursorLinkDecision = (link, isExplicit, directory, resolvesLinksAgainstShellDirectory, allowed)
+        pointerLinkDecision = (link, isExplicit, directory, resolvesLinksAgainstShellDirectory, allowed)
         return allowed
     }
 
@@ -2560,7 +2573,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     }
     
     public override func mouseExited(with event: NSEvent) {
-        cursorLinkDecision = nil
+        pointerLinkDecision = nil
         turnOffUrlPreview()
         if linkHighlightMode == .hover || linkHighlightMode == .hoverWithModifier {
             let oldRange = linkHighlightRange
