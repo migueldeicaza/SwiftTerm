@@ -3,26 +3,24 @@
 Let terminal applications select a native pointer shape with OSC 22.
 
 The core implements the
-[Kitty OSC 22 pointer-shapes protocol](https://sw.kovidgoyal.net/kitty/pointer-shapes/)
-with a bounded 16-entry stack per screen (normal and alternate), capability
-queries, and the CSS `none` extension for hiding the native pointer.
+[Kitty OSC 22 pointer-shapes protocol](https://sw.kovidgoyal.net/kitty/pointer-shapes/).
+Each screen has its own 16-entry stack.
+The core also adds CSS `none` so an application can hide the native pointer.
 
-Since `none` is an extension to the Kitty list, applications should query
-support before using it:
+Applications should query `none` before use because it extends the Kitty list:
 
 ```sh
-# Query support; an implementing host replies with OSC 22 ; 1 ST.
+# Query support; a supporting host replies with OSC 22 ; 1 ST.
 printf '\033]22;?none\033\\'
-# Push a hidden pointer over the application's previous shape.
+# Push a hidden pointer over the previous shape.
 printf '\033]22;>none\033\\'
-# Restore that shape.
+# Restore the previous shape.
 printf '\033]22;<\033\\'
 ```
 
 ## Supported shapes and aliases
 
-``MousePointerShape`` defines all 34 standard Kitty/W3C CSS pointer shapes plus
-`none` (35 cases total):
+``MousePointerShape`` defines 35 cases: the 34 Kitty/W3C CSS shapes plus `none`.
 
 - `default`, `context-menu`, `help`, `pointer`, `progress`, `wait`, `cell`,
   `crosshair`, `text`, `vertical-text`, `alias`, `copy`, `move`, `no-drop`,
@@ -33,8 +31,7 @@ printf '\033]22;<\033\\'
 - `zoom-in`, `zoom-out`
 - `none` (``MousePointerShape/hidden``, CSS extension)
 
-The core also accepts the 22 xterm/foot legacy aliases when parsing sets,
-pushes, and queries:
+The parser also accepts the 22 xterm and foot legacy aliases:
 
 | Alias | Canonical CSS shape | Alias | Canonical CSS shape |
 |---|---|---|---|
@@ -50,46 +47,48 @@ pushes, and queries:
 | `dnd-move` | `move` | `fleur` | `all-scroll` |
 | `dnd-no-drop` | `no-drop` | `crossed_circle` | `not-allowed` |
 
-Names are validated against raw ASCII `a-z`, `0-9`, `_`, and `-` bytes; invalid
-entries in a comma-separated list do not discard valid sibling items. Query
-replies for `__current__`, `__default__`, and `__grabbed__` always use the
-canonical CSS name (or `0` when unsupported or unset), and always use a 7-bit
-introducer (`ESC ] 22 ;`) terminated with BEL if the request ended with BEL or
-two-byte ST (`ESC \`) otherwise.
+The parser accepts only ASCII `a-z`, `0-9`, `_`, and `-` bytes in shape names.
+One invalid entry in a comma-separated list does not discard valid sibling items.
+Query replies for `__current__`, `__default__`, and `__grabbed__` use canonical
+CSS names, or `0` when unsupported or unset.
+Replies always use a 7-bit introducer (`ESC ] 22 ;`).
+They end with BEL if the request ended with BEL, or two-byte ST (`ESC \`)
+otherwise.
 
 ## Stack, placeholder, and payload rules
 
-- **Stack depth and placeholders:** Each screen holds up to 16 entries; pushing
-  onto a full stack removes the bottom entry. Pushing (`>a,b,c`) an unknown,
-  empty, or host-unsupported name—or an empty push (`OSC 22 ; > ST`)—pushes a
-  `nil` placeholder ("use the host's usual pointer") so stack depth stays exact
-  and subsequent pops (`<`) restore the previous shape.
-- **Set and empty-set:** Setting (`=name` or `name`) replaces the top entry (or
-  pushes onto an empty stack) when a single supported name is given; multiple
-  names, unknown names, or unsupported names are ignored. An empty set
-  (`OSC 22 ; ST`, `OSC 22 ; = ST`, or bare `OSC 22 ST`) replaces only the top
-  entry with `nil` (no-op on an empty stack), preserving entries pushed by outer
-  programs.
+- **Stack limit:** Each screen holds up to 16 entries. Pushing onto a full stack
+  removes the bottom entry.
+- **Placeholders:** Pushing (`>a,b,c`) an unknown, empty, or unsupported name
+  pushes a `nil` placeholder. An empty push (`OSC 22 ; > ST`) also pushes one
+  `nil` placeholder. Placeholders keep push and pop counts balanced.
+- **Set:** Setting (`=name` or `name`) replaces the top entry, or pushes onto an
+  empty stack, when the host supports the single name. Multiple names, unknown
+  names, and unsupported names do nothing.
+- **Empty set:** `OSC 22 ; ST`, `OSC 22 ; = ST`, and bare `OSC 22 ST` replace
+  only the top entry with `nil`. On an empty stack, they do nothing. Outer stack
+  entries remain intact.
 - **Empty query:** `OSC 22 ; ? ST` replies with `0`.
-- **Payload bound:** OSC 22 payloads larger than 4 KiB (4096 bytes) are ignored
-  without replying or mutating state.
+- **Payload cap:** Payloads larger than 4 KiB (4096 bytes) are ignored.
 - **Precedence:** Registered OSC 22 handlers (`registerOscHandler(code: 22)`)
-  retain precedence over the built-in handler.
+  run instead of the built-in handler.
 
 ## Screen lifetime and resets
 
-Pointer shape state is separate for the normal and alternate screens and is
-independent of mouse reporting and of the text caret.
+Pointer shape state is separate for the normal and alternate screens.
+It is independent of mouse reporting and of the text caret.
 
-- **Alternate screen lifetime:** Leaving the alternate screen with DECSET modes
-  `1047l` or `1049l` clears the alternate screen's pointer stack, and entering
-  `1049h` also clears any residual alternate-screen stack. Legacy mode `47`
-  preserves the alternate screen's contents and pointer stack across `47l`/`47h`.
-- **Full reset (RIS):** Clears both stacks before returning to the normal screen
-  and notifies the delegate at most once.
-- **Soft reset and shell prompts:** DECSTR (`CSI ! p`) and OSC `133;A` do not
-  clear pointer shapes.
-- **Host/process reset:** Call ``Terminal/resetMousePointerShapes()`` (holding
+- **Alternate screen lifetime:** Leaving the alternate screen with `1047l` or
+  `1049l` clears the alternate screen's pointer stack. Switching from the normal
+  screen to the alternate screen with `1049h` also clears any leftover
+  alternate-screen stack. If the alternate screen is already active, `1049h`
+  leaves its stack unchanged. Legacy mode `47` keeps the alternate screen's
+  contents and pointer stack across `47l` and `47h`.
+- **Full reset (RIS):** Clears both stacks before returning to the normal screen.
+  The delegate receives at most one notification.
+- **Soft reset and prompts:** DECSTR (`CSI ! p`) and OSC `133;A` do not clear
+  pointer shapes.
+- **Process exit:** Call ``Terminal/resetMousePointerShapes()`` (holding
   `terminalLock`) or ``TerminalView/resetMousePointerShapes()`` after a child or
   remote process exits. `LocalProcessTerminalView` and `HeadlessTerminal` call
   this automatically on process termination.
@@ -98,15 +97,15 @@ independent of mouse reporting and of the text caret.
 
 | Host | Supported shapes | Notes |
 |---|---|---|
-| macOS (`TerminalView`) | All 35 shapes (macOS 11+) | Uses system cursors (including macOS 15 `.frameResize`/`.columnResize`/`.rowResize`/`.zoomIn`/`.zoomOut`), outlined custom cursors where AppKit has none, and a view-scoped transparent `NSCursor` for `none`. Active local selection drags, Option block-selection preview, and Shift bypass restore the visible pointer. |
-| iPadOS (`TerminalView`) | `none`, `default`, `text`, `vertical-text`, `crosshair`, `cell`; plus all 14 resize shapes, `move`, and `all-scroll` on iOS 15+ | Wired through `UIPointerInteraction` (`regionFor`/`styleFor` and `UIPointerAccessory.arrow`). Local selection drags and held hardware Shift override `none`. |
-| Web / WASM (`SwiftTermWebWasm` + `TerminalInputController`) | All 35 shapes | Emits host event kind 15 (`pointerShape`), packs the active shape index into `swiftterm_terminal_pointer_modes` (`InputState.pointerShape`), and updates `surface.style.cursor` while keeping local selection drags and Shift visible. |
-| visionOS, tvOS, headless | None (default `false`) | Never claim to hide or change a native pointer. |
+| macOS (`TerminalView`) | All 35 shapes (macOS 11+) | Uses system cursors, macOS 15 resize and zoom cursors, outlined custom cursors, and a view-scoped transparent cursor for `none`. Selection drags, Option preview, and Shift bypass keep the pointer visible. |
+| iPadOS (`TerminalView`) | `none`, `default`, `text`, `vertical-text`, `crosshair`, `cell`; plus 14 resize shapes, `move`, and `all-scroll` on iOS 15+ | Uses `UIPointerInteraction` and iOS 15+ `UIPointerAccessory.arrow`. Local selection drags and uncaptured Shift reveal the beam over `none`. |
+| Web / WASM (`SwiftTermWebWasm` + `TerminalInputController`) | All 35 shapes | Emits host event kind 15 (`pointerShape`) and packs the active shape into `swiftterm_terminal_pointer_modes`. `TerminalInputController` updates `surface.style.cursor` and restores the host cursor on reset or dispose. |
+| visionOS, tvOS, headless | None (default `false`) | Never claim to change or hide a native pointer. |
 
-Custom hosts opt in by implementing
-``TerminalDelegate/supportsMousePointerShape(source:shape:)`` (called under
-`terminalLock`, without touching UI state) and applying the copied
-``Terminal/mousePointerShape`` from
-``TerminalDelegate/mousePointerShapeChanged(source:)`` on their UI thread. On
-macOS and iOS/visionOS, the lock-free copied state is available as
-``TerminalView/currentMousePointerShape``.
+Custom hosts opt in with
+``TerminalDelegate/supportsMousePointerShape(source:shape:)``.
+The core calls this method under `terminalLock`; do not touch UI state inside it.
+Apply ``Terminal/mousePointerShape`` on the UI thread when
+``TerminalDelegate/mousePointerShapeChanged(source:)`` fires.
+On macOS and iOS/visionOS, read ``TerminalView/currentMousePointerShape``
+without taking `terminalLock`.

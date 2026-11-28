@@ -575,5 +575,69 @@ struct MacPointerCursorTests {
         view.eventQueue.drain()
         #expect(NSCursor.current === NSCursor.iBeam)
     }
+
+    @Test func cursorRectsExcludeVisibleFindBarAndLegacyScroller() throws {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        view.scrollerStyle = .legacy
+        view.feed(text: "\(esc)]22;none\(esc)\\")
+        view.eventQueue.drain()
+
+        let showFind = NSMenuItem()
+        showFind.tag = Int(NSFindPanelAction.showFindPanel.rawValue)
+        view.performFindPanelAction(showFind)
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let bar = try #require(view.subviews.first { $0 is TerminalFindBarView })
+        let scroller = try #require(view.subviews.first { $0 is NSScroller })
+        #expect(!bar.isHidden && !bar.frame.isEmpty)
+        #expect(!scroller.isHidden && !scroller.frame.isEmpty)
+
+        let rects = view.pointerCursorRects()
+        #expect(!rects.isEmpty)
+        for rect in rects {
+            #expect(rect.intersection(bar.frame).isEmpty)
+            #expect(rect.intersection(scroller.frame).isEmpty)
+        }
+        // A point over the terminal text area is covered by one of the cursor rects.
+        let textPoint = CGPoint(x: 10, y: 10)
+        #expect(rects.contains { $0.contains(textPoint) })
+    }
+
+    @Test func resignKeyClearsStuckSelectionDragAndRestoresOsc22Cursor() throws {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        view.feed(text: "hello world\(esc)]22;none\(esc)\\")
+        view.eventQueue.drain()
+        let hidden = view.pointerCursor(modifiers: [])
+
+        let start = CGPoint(x: 20, y: view.frame.height - 20)
+        let moved = CGPoint(x: 120, y: view.frame.height - 20)
+        let down = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: start, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+            clickCount: 1, pressure: 1))
+        let drag = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: moved, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 2,
+            clickCount: 1, pressure: 1))
+
+        view.mouseDown(with: down)
+        view.mouseDragged(with: drag)
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.iBeam)
+
+        // Simulate lost mouseUp when the window resigns key status.
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+        #expect(view.pointerCursor(modifiers: []) === hidden)
+        #expect(NSCursor.current === hidden)
+    }
 }
 #endif

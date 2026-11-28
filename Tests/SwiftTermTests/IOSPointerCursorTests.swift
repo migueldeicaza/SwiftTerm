@@ -83,5 +83,33 @@ struct IOSPointerCursorTests {
         #expect(view.pointerInteraction(interaction, regionFor: request, defaultRegion: defaultRegion) == nil)
         #expect(view.pointerInteraction(interaction, styleFor: defaultRegion) == nil)
     }
+
+    @Test func hiddenOverrideRespectsShiftCaptureAndDisablingSelectionGesture() {
+        let view = makeView()
+        let interaction = UIPointerInteraction(delegate: view)
+        let defaultRegion = UIPointerRegion(rect: view.bounds, identifier: "default")
+
+        view.feed(text: "\(esc)[?1003h\(esc)]22;none\(esc)\\")
+        let hiddenStyle = view.pointerInteraction(interaction, styleFor: defaultRegion)
+        #expect(hiddenStyle != nil)
+
+        // When Shift is held without Shift capture, styleFor reveals a beam instead of hidden.
+        view.lastPointerModifiers = .shift
+        let revealedStyle = view.pointerInteraction(interaction, styleFor: defaultRegion)
+        #expect(revealedStyle != nil)
+        #expect(revealedStyle != hiddenStyle)
+
+        // When the app captures Shift (XTSHIFTESCAPE), Shift no longer reveals the beam.
+        view.feed(text: "\(esc)[>1s")
+        let capturedStyle = view.pointerInteraction(interaction, styleFor: defaultRegion)
+        #expect(capturedStyle == hiddenStyle)
+
+        // Disabling the selection pan gesture mid-drag clears the local drag override.
+        view.lastPointerModifiers = []
+        view.isLocalPointerSelectionDrag = true
+        #expect(view.pointerInteraction(interaction, styleFor: defaultRegion) != hiddenStyle)
+        view.disableSelectionPanGesture()
+        #expect(view.pointerInteraction(interaction, styleFor: defaultRegion) == hiddenStyle)
+    }
 }
 #endif

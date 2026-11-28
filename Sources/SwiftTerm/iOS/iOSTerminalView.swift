@@ -308,8 +308,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     private var activeCommandKeys: Set<UIKeyboardHIDUsage> = []
     private var shiftActive = false
     private var activeShiftKeys: Set<UIKeyboardHIDUsage> = []
-    private var lastPointerModifiers: UIKeyModifierFlags = []
-    private var isLocalPointerSelectionDrag = false
+    var lastPointerModifiers: UIKeyModifierFlags = []
+    var isLocalPointerSelectionDrag = false
     private var pointerInteraction: UIPointerInteraction?
     private var hoverGesture: UIHoverGestureRecognizer?
     private var didFinishSetup = false
@@ -1594,13 +1594,19 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 showContextMenu (forRegion: makeContextMenuRegionForSelection(), pos: calculateTapHit(gesture: gestureRecognizer).grid)
             }
             break
-        case .cancelled, .failed:
+        case .cancelled:
             if isLocalPointerSelectionDrag {
                 isLocalPointerSelectionDrag = false
                 invalidatePointerForHiddenOverrideIfNeeded()
             }
             stopSelectionTimer()
             withTerminal { _ in selection.active = false }
+        case .failed:
+            if isLocalPointerSelectionDrag {
+                isLocalPointerSelectionDrag = false
+                invalidatePointerForHiddenOverrideIfNeeded()
+            }
+            stopSelectionTimer()
         default:
             break
         }
@@ -1638,6 +1644,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
     
     func disableSelectionPanGesture() {
+        if isLocalPointerSelectionDrag {
+            isLocalPointerSelectionDrag = false
+            invalidatePointerForHiddenOverrideIfNeeded()
+        }
         guard let gesture = panSelectionGesture else {
             return
         }
@@ -1728,7 +1738,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         let beamWidth = cellDimension.width.isFinite ? max(cellDimension.width, 14) : 14
         switch shape {
         case .hidden:
-            if isLocalPointerSelectionDrag || shiftActive || lastPointerModifiers.contains(.shift) {
+            let tracking = allowMouseReporting && mouseModeState.withLock { $0 } != .off
+            let shiftBypasses = !tracking || !mouseShiftCaptureState.withLock { $0 }
+            let shiftReveals = shiftBypasses && (shiftActive || lastPointerModifiers.contains(.shift))
+            if isLocalPointerSelectionDrag || shiftReveals {
                 return UIPointerStyle(shape: .verticalBeam(length: beamHeight))
             }
             return .hidden()
@@ -3529,6 +3542,17 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
         let kittyFlags = terminalState.0
 
+        for press in presses {
+            guard let key = press.key else { continue }
+            if key.keyCode == .keyboardLeftShift || key.keyCode == .keyboardRightShift {
+                activeShiftKeys.insert(key.keyCode)
+                if !shiftActive {
+                    shiftActive = true
+                    invalidatePointerForHiddenOverrideIfNeeded()
+                }
+            }
+        }
+
         if _markedTextRange != nil {
             pendingKittyKeyEvent = nil
             for press in presses {
@@ -3556,13 +3580,6 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             guard let key = press.key else { continue }
             if key.keyCode == .keyboardLeftGUI || key.keyCode == .keyboardRightGUI {
                 activeCommandKeys.insert(key.keyCode)
-            }
-            if key.keyCode == .keyboardLeftShift || key.keyCode == .keyboardRightShift {
-                activeShiftKeys.insert(key.keyCode)
-                if !shiftActive {
-                    shiftActive = true
-                    invalidatePointerForHiddenOverrideIfNeeded()
-                }
             }
             if key.modifierFlags.contains(.command) || !activeCommandKeys.isEmpty {
                 commandActive = true
@@ -4006,6 +4023,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// Coalescing channel for idempotent notifications (io-gaps.md G6).
     nonisolated let eventQueue = TerminalEventQueue()
     nonisolated let programStatusState = Locked<[TerminalProgramStatus]>([])
+    nonisolated private let mouseModeState = Locked<Terminal.MouseMode>(.off)
+    nonisolated private let mouseShiftCaptureState = Locked(false)
     nonisolated private let mousePointerShapeState = Locked<MousePointerShape?>(nil)
 
     /// The active screen's OSC 22 pointer shape, or nil for the usual pointer.
@@ -4028,8 +4047,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             updateScroller()
             refreshProgramScrollGesture()
         case .mouseModeChanged:
-            // iOS has no tracking-area equivalent to update.
-            break
+            #if os(iOS)
+            invalidatePointerForHiddenOverrideIfNeeded()
+            #endif
         case .mousePointerShapeChanged:
             #if os(iOS)
             if #available(iOS 13.4, *) {
@@ -4132,6 +4152,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     
     nonisolated open func mouseModeChanged(source: Terminal) {
         let mouseMode = source.mouseMode
+        mouseModeState.withLock { $0 = mouseMode }
+        mouseShiftCaptureState.withLock { $0 = source.mouseShiftCapture }
+        eventQueue.post(.mouseModeChanged)
         onMain { [weak self] in
             guard let self else { return }
             self.refreshProgramScrollGesture(mouseMode: mouseMode)

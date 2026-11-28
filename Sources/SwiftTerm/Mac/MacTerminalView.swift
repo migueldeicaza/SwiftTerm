@@ -1114,6 +1114,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             stopRenderLoop()
 #endif
             stopWindowMouseMovedFallback()
+            cancelLocalSelectionDragIfNeeded()
             stopSelectionAutoScrollTimer()
             stopFocusNotifications()
             stopTextBlinking()
@@ -1200,6 +1201,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                 MainActor.assumeIsolated {
                     guard let self, let changedWindow,
                           self.window === changedWindow else { return }
+                    self.cancelLocalSelectionDragIfNeeded()
                     self.updateTerminalFocus()
                 }
             }
@@ -1312,6 +1314,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             useMetalRenderer = false
         }
 #endif
+        cancelLocalSelectionDragIfNeeded()
         stopSelectionAutoScrollTimer()
         stopWindowMouseMovedFallback()
         stopFocusNotifications()
@@ -1700,6 +1703,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                 scroller.isHidden = scrollerStyle == .overlay
                 overlayScrollerIndicator?.isHidden = true
                 overlayScrollerIndicator?.alphaValue = 0
+                window?.invalidateCursorRects(for: self)
             }
             overlayScrollerHideTimer?.invalidate()
             overlayScrollerHideTimer = nil
@@ -1981,6 +1985,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         overlayScrollerIndicator.alphaValue = 1
         overlayScrollerIndicator.needsDisplay = true
         overlayScrollerIndicator.displayIfNeeded()
+        window?.invalidateCursorRects(for: self)
         guard !overlayScrollerIsTracking else { return }
         overlayScrollerHideTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) {
             [weak self] _ in
@@ -2004,6 +2009,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                     guard let self, self.overlayScrollerFadeGeneration == generation else { return }
                     self.overlayScrollerIndicator.isHidden = true
                     self.scroller.isHidden = true
+                    self.window?.invalidateCursorRects(for: self)
                 }
             })
         } else {
@@ -2011,6 +2017,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             scroller.isHidden = true
             overlayScrollerIndicator.alphaValue = 0
             overlayScrollerIndicator.isHidden = true
+            window?.invalidateCursorRects(for: self)
         }
     }
 
@@ -2394,8 +2401,21 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         } else if pointerFlagsMonitor == nil {
             pointerFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
                 MainActor.assumeIsolated {
-                    for view in pointerFlagsViews.allObjects {
-                        view.refreshPointer(modifiers: event.modifierFlags)
+                    guard NSApp?.isActive == true else { return }
+                    let views = pointerFlagsViews.allObjects
+                    guard !views.isEmpty else {
+                        updatePointerFlagsMonitor()
+                        return
+                    }
+                    let screenLocation = NSEvent.mouseLocation
+                    let topmostWindowNumber = NSWindow.windowNumber(
+                        at: screenLocation,
+                        belowWindowWithWindowNumber: 0)
+                    for view in views {
+                        view.refreshPointer(
+                            modifiers: event.modifierFlags,
+                            topmostWindowNumber: topmostWindowNumber,
+                            screenLocation: screenLocation)
                     }
                     updatePointerFlagsMonitor()
                 }
@@ -2430,11 +2450,11 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// the terminal's text, since AppKit only reads the cursor rects again on
     /// the next move.
     ///
-    /// The view calls it when the mouse mode, the Shift capture or
-    /// `allowMouseReporting` changes, and on a modifier change while the
-    /// application receives the mouse. A subclass whose
-    /// ``pointerCursor(modifiers:)`` depends on other state calls it when that
-    /// state changes.
+    /// The view calls it when the mouse mode, the Shift capture, the OSC 22
+    /// pointer shape, `allowMouseReporting`, or a local selection drag changes,
+    /// and on `.flagsChanged` while the view is active in a window. A subclass
+    /// whose ``pointerCursor(modifiers:)`` depends on other state calls it when
+    /// that state changes.
     ///
     /// - Parameter modifiers: The modifier keys held now, passed to
     ///   ``pointerCursor(modifiers:)``. When `nil`, the view reads the keys
@@ -2449,15 +2469,37 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
+    private func refreshPointer(
+        modifiers: NSEvent.ModifierFlags,
+        topmostWindowNumber: Int,
+        screenLocation: NSPoint
+    ) {
+        guard let window else { return }
+        if pointerCursor(modifiers: []) != cursorRectPointer {
+            window.invalidateCursorRects(for: self)
+        }
+        guard window.windowNumber == topmostWindowNumber,
+              pointerIsOver(window, locationInWindow: window.convertPoint(fromScreen: screenLocation)) else {
+            return
+        }
+        setPointer(modifiers: modifiers)
+    }
+
     /// Whether the pointer is over this view's text where it shows: a visible
     /// window, no hidden ancestor, and no other window or view above it at that
     /// point, the view's own subviews included, such as the find bar, whose
     /// fields show their own pointer. The Metal surface and the overlay of
     /// composed text count as the text.
     private func pointerIsOver(_ window: NSWindow) -> Bool {
+        guard let location = pointerLocationInTopmostWindow(window) else {
+            return false
+        }
+        return pointerIsOver(window, locationInWindow: location)
+    }
+
+    private func pointerIsOver(_ window: NSWindow, locationInWindow location: NSPoint) -> Bool {
         guard window.isVisible, !isHiddenOrHasHiddenAncestor,
-              let contentView = window.contentView,
-              let location = pointerLocationInTopmostWindow(window) else {
+              let contentView = window.contentView else {
             return false
         }
         let point = contentView.superview?.convert(location, from: nil) ?? location
@@ -3461,6 +3503,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             bar.findBarDelegate = nil
         }
         findBar = nil
+        window?.invalidateCursorRects(for: self)
     }
 
     /// The provider changed: a showing bar is replaced by one from the new
@@ -3496,6 +3539,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             handleFindBarSearchChanged(bar)
         }
         bar.focusSearchField()
+        window?.invalidateCursorRects(for: self)
     }
 
     private func hideFindBar() {
@@ -3505,6 +3549,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         // selection stays, and so do highlights from the host's own search.
         clearSearchHighlights(owner: .findBar)
         window?.makeFirstResponder(self)
+        window?.invalidateCursorRects(for: self)
     }
 
     private func handleFindBarSearchChanged(_ bar: any TerminalFindBar) {
@@ -3809,13 +3854,37 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         return allowMouseReporting && !optionDragIsLocal && !shiftBypassesMouseReportingLocked(for: event)
     }
 
+    private func cancelLocalSelectionDragIfNeeded() {
+        let hadDragState = didSelectionDrag || optionDragIsLocal || pressSelectsBlock || heldOptionPress != nil
+        guard hadDragState else { return }
+        let wasSelectionDrag = didSelectionDrag || optionDragIsLocal
+        didSelectionDrag = false
+        optionDragIsLocal = false
+        pressSelectsBlock = false
+        heldOptionPress = nil
+        pointerPressPoint = nil
+        pointerPressGrid = nil
+        pointerPressScreenGrid = nil
+        pointerPressSnapshot.pressWasSemanticEligible = false
+        stopSelectionAutoScrollTimer()
+        autoScrollDelta = 0
+        lastSelectionDragPoint = nil
+        if wasSelectionDrag {
+            refreshPointer()
+        }
+    }
+
     open override func mouseDown(with event: NSEvent) {
+        let wasSelectionDrag = didSelectionDrag || optionDragIsLocal
         didSelectionDrag = false
         previousPressureStage = 0
         forceClickHandledForCurrentPress = false
         heldOptionPress = nil
         optionDragIsLocal = false
         pressSelectsBlock = event.modifierFlags.contains(.option) && event.clickCount == 1
+        if wasSelectionDrag {
+            refreshPointer(modifiers: event.modifierFlags)
+        }
         let shouldSendButtonPress = withTerminal { terminal in
             selectionRevisionAtGestureStart = selection.revision
             pointerPressSnapshot = SemanticPromptPointerSnapshot(
@@ -4577,10 +4646,70 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
     
+    private var cursorRectsSnapshot: [NSRect] = []
+
+    /// The rectangles inside `bounds` that show the terminal pointer.
+    /// Visible interactive controls such as the scroller and find bar are
+    /// excluded so AppKit keeps their standard pointers even when OSC 22
+    /// sets `none`.
+    func pointerCursorRects() -> [NSRect] {
+        var rects = [bounds]
+        for subview in subviews {
+            guard !subview.isHidden, !subview.frame.isEmpty else { continue }
+            if subview === markedTextOverlay || subview === progressBarView {
+                continue
+            }
+#if canImport(MetalKit)
+            if let metalView, subview === metalView {
+                continue
+            }
+#endif
+            let cut = subview.frame
+            var remaining: [NSRect] = []
+            remaining.reserveCapacity(rects.count + 3)
+            for rect in rects {
+                let inter = rect.intersection(cut)
+                if inter.isEmpty {
+                    remaining.append(rect)
+                    continue
+                }
+                if inter.minX > rect.minX {
+                    remaining.append(NSRect(x: rect.minX, y: rect.minY,
+                                            width: inter.minX - rect.minX, height: rect.height))
+                }
+                if rect.maxX > inter.maxX {
+                    remaining.append(NSRect(x: inter.maxX, y: rect.minY,
+                                            width: rect.maxX - inter.maxX, height: rect.height))
+                }
+                if inter.minY > rect.minY {
+                    remaining.append(NSRect(x: inter.minX, y: rect.minY,
+                                            width: inter.width, height: inter.minY - rect.minY))
+                }
+                if rect.maxY > inter.maxY {
+                    remaining.append(NSRect(x: inter.minX, y: inter.maxY,
+                                            width: inter.width, height: rect.maxY - inter.maxY))
+                }
+            }
+            rects = remaining
+        }
+        return rects
+    }
+
+    open override func layout() {
+        super.layout()
+        if window != nil, pointerCursorRects() != cursorRectsSnapshot {
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
     public override func resetCursorRects() {
         let cursor = pointerCursor(modifiers: [])
         cursorRectPointer = cursor
-        addCursorRect(bounds, cursor: cursor)
+        let rects = pointerCursorRects()
+        cursorRectsSnapshot = rects
+        for rect in rects {
+            addCursorRect(rect, cursor: cursor)
+        }
     }
     
     public func resetFontSize ()

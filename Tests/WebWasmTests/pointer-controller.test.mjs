@@ -371,6 +371,10 @@ test('surface cursor follows OSC 22 pointerShape, local selection drags, and Shi
   f.controller.refresh();
   assert.equal(f.surface.style.cursor, 'text');
 
+  // Textarea blur alone does not clear Shift held on the window.
+  f.input.emit('blur');
+  assert.equal(f.surface.style.cursor, 'text');
+
   // Window blur clears Shift state and restores the active shape.
   f.window.emit('blur');
   assert.equal(f.surface.style.cursor, 'none');
@@ -379,4 +383,29 @@ test('surface cursor follows OSC 22 pointerShape, local selection drags, and Shi
   f.state.pointerShape = '';
   f.controller.refresh();
   assert.equal(f.surface.style.cursor, '');
+});
+
+test('controller preserves host cursor as fallback and restores it on dispose', t => {
+  const f = fixture(t);
+  // Create a second controller on a surface that already has a host cursor.
+  f.surface.style.cursor = 'crosshair';
+  const controller2 = new (f.controller.constructor)(f.terminal, f.surface, f.input, {
+    geometry: () => f.geometry,
+  });
+  assert.equal(f.surface.style.cursor, 'crosshair');
+
+  f.state.pointerShape = 'none';
+  controller2.refresh();
+  assert.equal(f.surface.style.cursor, 'none');
+
+  f.state.pointerShape = '';
+  controller2.refresh();
+  assert.equal(f.surface.style.cursor, 'crosshair');
+
+  // Dispose restores the original host cursor even when 'none' is active.
+  f.state.pointerShape = 'none';
+  controller2.refresh();
+  assert.equal(f.surface.style.cursor, 'none');
+  controller2.dispose();
+  assert.equal(f.surface.style.cursor, 'crosshair');
 });

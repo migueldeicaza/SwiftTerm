@@ -43,11 +43,13 @@ export class TerminalInputController {
   private wheelRoute = '';
   private lastMotion = '';
   private shiftHeld = false;
+  private readonly defaultCursor: string;
   private readonly pendingReleases: Array<{ device: 'key'; event: TerminalKeyEvent } | { device: 'mouse'; event: TerminalMouseEvent }> = [];
   private lastClick?: { time: number; x: number; y: number; count: number };
 
   constructor(readonly terminal: SwiftTermTerminal, readonly surface: HTMLCanvasElement,
               readonly input: HTMLTextAreaElement, private readonly options: TerminalInputOptions) {
+    this.defaultCursor = surface.style?.cursor ?? '';
     this.keyboard = new KeyboardInputController(terminal, input, {
       canInput: this.prepareInput, onInput: this.inputReady, onError: this.error,
       onRelease: event => { this.pendingReleases.push({ device: 'key', event }); this.refresh(); },
@@ -66,7 +68,7 @@ export class TerminalInputController {
     input.addEventListener('focus', this.updateFocus, { signal });
     input.addEventListener('blur', this.blur, { signal });
     window.addEventListener('focus', this.updateFocus, { signal });
-    window.addEventListener('blur', this.blur, { signal });
+    window.addEventListener('blur', this.windowBlur, { signal });
     window.addEventListener('keydown', this.updateShift, { signal });
     window.addEventListener('keyup', this.updateShift, { signal });
     document.addEventListener('visibilitychange', this.visibility, { signal });
@@ -131,7 +133,7 @@ export class TerminalInputController {
     } else if (this.shiftHeld && (state.mouseMode === 'off' || !state.mouseShiftCapture) && (pointerShape !== '' || state.mouseMode !== 'off')) {
       cursor = 'text';
     } else {
-      cursor = pointerShape;
+      cursor = pointerShape || this.defaultCursor;
     }
     if (this.surface.style.cursor !== cursor) {
       this.surface.style.cursor = cursor;
@@ -145,9 +147,12 @@ export class TerminalInputController {
     }
   };
   private readonly blur = (): void => {
-    this.shiftHeld = false;
     this.lastClick = undefined; this.keyboard.reset(); this.endGesture(); this.updateFocus();
     this.attempt(() => this.updateCursor());
+  };
+  private readonly windowBlur = (): void => {
+    this.shiftHeld = false;
+    this.blur();
   };
   private readonly visibility = (): void => {
     if (document.hidden) {
@@ -325,6 +330,12 @@ export class TerminalInputController {
     try {
       this.endGesture(); this.keyboard.dispose();
       this.attempt(() => { this.terminal.setFocus(false); this.options.onInput?.(); });
-    } finally { this.disposed = true; this.listeners.abort(); }
+    } finally {
+      this.disposed = true;
+      this.listeners.abort();
+      if (this.surface.style && this.surface.style.cursor !== this.defaultCursor) {
+        this.surface.style.cursor = this.defaultCursor;
+      }
+    }
   }
 }
