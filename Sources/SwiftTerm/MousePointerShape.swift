@@ -94,6 +94,18 @@ extension Terminal {
         buffer.mousePointerShapes.last ?? nil
     }
 
+    /// Empties both pointer-shape stacks and notifies the delegate if the
+    /// active shape changes. Hold `terminalLock`, as for other direct terminal
+    /// operations.
+    public func resetMousePointerShapes() {
+        let previous = mousePointerShape
+        normalBuffer.mousePointerShapes.removeAll()
+        altBuffer.mousePointerShapes.removeAll()
+        if mousePointerShape != previous {
+            tdel?.mousePointerShapeChanged(source: self)
+        }
+    }
+
     private func supportsMousePointerShape(_ shape: MousePointerShape) -> Bool {
         tdel?.supportsMousePointerShape(source: self, shape: shape) ?? false
     }

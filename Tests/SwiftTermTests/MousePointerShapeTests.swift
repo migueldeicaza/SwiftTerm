@@ -275,14 +275,62 @@ struct MousePointerShapeTests {
         #expect(terminal.mousePointerShape == nil)
         terminal.feed(text: "\(esc)]22;none\(esc)\\\(esc)[?1003h\(esc)[?1003l\(esc)[2J")
         #expect(terminal.mousePointerShape == .hidden)
+        // 1049l clears the alternate screen's pointer stack.
         terminal.feed(text: "\(esc)[?1049l")
         #expect(terminal.mousePointerShape == .pointer)
         terminal.feed(text: "\(esc)[?1049h")
+        #expect(terminal.mousePointerShape == nil)
+
+        // 1047l also clears the alternate screen's pointer stack.
+        terminal.feed(text: "\(esc)]22;>none\(esc)\\\(esc)[?1047l")
+        #expect(terminal.mousePointerShape == .pointer)
+        terminal.feed(text: "\(esc)[?1047h")
+        #expect(terminal.mousePointerShape == nil)
+        terminal.feed(text: "\(esc)[?1047l")
+
+        // Mode 47 keeps the alternate stack across 47l/47h.
+        terminal.feed(text: "\(esc)[?47h\(esc)]22;>none\(esc)\\\(esc)[?47l")
+        #expect(terminal.mousePointerShape == .pointer)
+        terminal.feed(text: "\(esc)[?47h")
         #expect(terminal.mousePointerShape == .hidden)
+
+        // Entering 1049h clears any residual alt stack left behind by mode 47.
+        terminal.feed(text: "\(esc)[?47l\(esc)[?1049h")
+        #expect(terminal.mousePointerShape == nil)
+
         terminal.feed(text: "\(esc)c")
         #expect(terminal.mousePointerShape == nil)
         terminal.feed(text: "\(esc)[?1049h")
         #expect(terminal.mousePointerShape == nil)
+    }
+
+    @Test func resetMousePointerShapesAndRisNotifyOnce() {
+        let (terminal, delegate) = makeTerminal()
+        terminal.feed(text: "\(esc)]22;pointer\(esc)\\\(esc)[?47h\(esc)]22;none\(esc)\\")
+        delegate.changes.removeAll()
+
+        // Direct reset empties both stacks and notifies once.
+        terminal.resetMousePointerShapes()
+        #expect(terminal.mousePointerShape == nil)
+        #expect(delegate.changes == [nil])
+        terminal.feed(text: "\(esc)[?47l")
+        #expect(terminal.mousePointerShape == nil)
+        #expect(delegate.changes == [nil])
+
+        // RIS from an active alt screen with a non-nil normal screen notifies once (not twice).
+        terminal.feed(text: "\(esc)]22;pointer\(esc)\\\(esc)[?1049h\(esc)]22;none\(esc)\\")
+        delegate.changes.removeAll()
+        terminal.feed(text: "\(esc)c")
+        #expect(terminal.mousePointerShape == nil)
+        #expect(delegate.changes == [nil])
+
+        // RIS from an active alt screen whose active shape is nil (while normal has pointer)
+        // does not emit a spurious normal-screen notification.
+        terminal.feed(text: "\(esc)]22;pointer\(esc)\\\(esc)[?1049h")
+        delegate.changes.removeAll()
+        terminal.feed(text: "\(esc)c")
+        #expect(terminal.mousePointerShape == nil)
+        #expect(delegate.changes.isEmpty)
     }
 
     @Test func pushIsBoundedAndPlaceholdersCountAsEntries() {

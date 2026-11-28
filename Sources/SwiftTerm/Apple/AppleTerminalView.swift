@@ -5061,6 +5061,11 @@ extension TerminalView {
     public func programStatusProcessExited() {
         withTerminal { $0.programStatusProcessExited() }
     }
+
+    /// Empties both pointer-shape stacks after a remote or child process exits.
+    public func resetMousePointerShapes() {
+        withTerminal { $0.resetMousePointerShapes() }
+    }
          
     /**
      * Triggers a resize of the underlying terminal to the desired columsn and rows

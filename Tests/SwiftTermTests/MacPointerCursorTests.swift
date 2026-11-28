@@ -65,9 +65,29 @@ struct MacPointerCursorTests {
         view.feed(text: "\(esc)[?1049h")
         #expect(view.currentMousePointerShape == nil)
         #expect(view.pointerCursor(modifiers: []) === NSCursor.arrow)
+        view.feed(text: "\(esc)]22;pointer\(esc)\\")
+        #expect(view.currentMousePointerShape == .pointer)
         view.feed(text: "\(esc)[?1049l")
         #expect(view.currentMousePointerShape == .hidden)
+        view.feed(text: "\(esc)[?1049h")
+        #expect(view.currentMousePointerShape == nil)
+        view.feed(text: "\(esc)[?1049l")
         view.resetToInitialState()
+        #expect(view.currentMousePointerShape == nil)
+    }
+
+    @Test func resetMousePointerShapesAndProcessTerminationClearTheShape() {
+        let view = LocalProcessTerminalView(frame: CGRect(x: 0, y: 0, width: 400, height: 200))
+        view.heldModifierFlags = { [] }
+        view.feed(text: "\(esc)]22;none\(esc)\\")
+        #expect(view.currentMousePointerShape == .hidden)
+
+        view.resetMousePointerShapes()
+        #expect(view.currentMousePointerShape == nil)
+
+        view.feed(text: "\(esc)]22;none\(esc)\\")
+        #expect(view.currentMousePointerShape == .hidden)
+        view.processTerminated(view.process, exitCode: 1)
         #expect(view.currentMousePointerShape == nil)
     }
 

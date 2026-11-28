@@ -1379,6 +1379,7 @@ open class Terminal {
         if clearAlt {
             clearKittyImages(in: altBuffer, isAlternateBuffer: true)
             altBuffer.clear ()
+            altBuffer.mousePointerShapes.removeAll()
         }
         _buffer = normalBuffer
         kittyGraphicsState.activeIsAlternate = false
@@ -1386,11 +1387,14 @@ open class Terminal {
         if mousePointerShape != previousPointerShape { tdel?.mousePointerShapeChanged(source: self) }
     }
     
-    private func activateAltBuffer(fillAttr: Attribute?) {
+    private func activateAltBuffer(fillAttr: Attribute?, clearAltPointerShapes: Bool = false) {
         if buffer === altBuffer {
             return
         }
         let previousPointerShape = mousePointerShape
+        if clearAltPointerShapes {
+            altBuffer.mousePointerShapes.removeAll()
+        }
         semanticNoteAlternateScreenSwitch()
         altBuffer.x = normalBuffer.x
         altBuffer.y = normalBuffer.y
@@ -1442,10 +1446,8 @@ open class Terminal {
         _rows = max (options.rows, MINIMUM_ROWS)
         
         if isReset {
-            let previousPointerShape = mousePointerShape
             clearProgramStatus()
-            normalBuffer.mousePointerShapes.removeAll()
-            altBuffer.mousePointerShapes.removeAll()
+            resetMousePointerShapes()
             resetNormalBuffer()
             activateNormalBuffer(clearAlt: false)
             // A full reset also clears the alternate screen, even when it is not
@@ -1453,7 +1455,6 @@ open class Terminal {
             clearKittyImages(in: altBuffer, isAlternateBuffer: true)
             altBuffer.clear ()
             resetSemanticPromptState(clearingScreenMarks: true)
-            if mousePointerShape != previousPointerShape { tdel?.mousePointerShapeChanged(source: self) }
         } else {
             normalBuffer.resize(newCols: cols, newRows: rows)
             altBuffer.resize(newCols: cols, newRows: rows)
@@ -7400,7 +7401,7 @@ open class Terminal {
             case 47: // alt screen buffer
                 fallthrough
             case 1047: // alt screen buffer
-                activateAltBuffer (fillAttr: nil)
+                activateAltBuffer (fillAttr: nil, clearAltPointerShapes: par == 1049)
                 refresh (startRow: 0, endRow: rows - 1)
                 syncScrollArea ()
                 showCursor ()
