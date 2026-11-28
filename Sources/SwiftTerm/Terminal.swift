@@ -140,6 +140,15 @@ public protocol TerminalDelegate: AnyObject {
      * The default implementation ignores the mouse change
      */
     func mouseModeChanged (source: Terminal)
+
+    /// Whether the host can show `shape`. The default is false.
+    /// Called on the terminal's processing thread with `terminalLock` held.
+    /// It must not touch UI state.
+    func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool
+
+    /// The active screen's native pointer shape changed. The default does nothing.
+    /// Copy `mousePointerShape` here and apply UI changes on the host's UI thread.
+    func mousePointerShapeChanged(source: Terminal)
     
     /**
      * This method is invoked when a request to change the cursor style has been issued
@@ -1350,6 +1359,7 @@ open class Terminal {
         if buffer === normalBuffer {
             return
         }
+        let previousPointerShape = mousePointerShape
         semanticNoteAlternateScreenSwitch()
 
         // A full-screen program can sit over thousands of normal-buffer scrollback lines. While
@@ -1369,15 +1379,21 @@ open class Terminal {
         if clearAlt {
             clearKittyImages(in: altBuffer, isAlternateBuffer: true)
             altBuffer.clear ()
+            altBuffer.mousePointerShapes.removeAll()
         }
         _buffer = normalBuffer
         kittyGraphicsState.activeIsAlternate = false
         kittyGraphicsDidActivateScreen()
+        if mousePointerShape != previousPointerShape { tdel?.mousePointerShapeChanged(source: self) }
     }
     
-    private func activateAltBuffer(fillAttr: Attribute?) {
+    private func activateAltBuffer(fillAttr: Attribute?, clearAltPointerShapes: Bool = false) {
         if buffer === altBuffer {
             return
+        }
+        let previousPointerShape = mousePointerShape
+        if clearAltPointerShapes {
+            altBuffer.mousePointerShapes.removeAll()
         }
         semanticNoteAlternateScreenSwitch()
         altBuffer.x = normalBuffer.x
@@ -1393,6 +1409,7 @@ open class Terminal {
         kittyGraphicsState.activeIsAlternate = true
         clearKittyImages(in: altBuffer, isAlternateBuffer: true)
         kittyGraphicsDidActivateScreen()
+        if mousePointerShape != previousPointerShape { tdel?.mousePointerShapeChanged(source: self) }
     }
 
     private func resizeNormalBufferToCurrentGridIfNeeded() {
@@ -1430,6 +1447,7 @@ open class Terminal {
         
         if isReset {
             clearProgramStatus()
+            resetMousePointerShapes()
             resetNormalBuffer()
             activateNormalBuffer(clearAlt: false)
             // A full reset also clears the alternate screen, even when it is not
@@ -7383,7 +7401,7 @@ open class Terminal {
             case 47: // alt screen buffer
                 fallthrough
             case 1047: // alt screen buffer
-                activateAltBuffer (fillAttr: nil)
+                activateAltBuffer (fillAttr: nil, clearAltPointerShapes: par == 1049)
                 refresh (startRow: 0, endRow: rows - 1)
                 syncScrollArea ()
                 showCursor ()
@@ -10608,6 +10626,10 @@ final class ViewTerminal: Terminal {
 
 // Default implementations
 public extension TerminalDelegate {
+    func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool { false }
+
+    func mousePointerShapeChanged(source: Terminal) {}
+
     func clipboardReadRequest(source: Terminal, selection: String) -> Bool { false }
 
     func cursorStyleChanged (source: Terminal, newStyle: CursorStyle)

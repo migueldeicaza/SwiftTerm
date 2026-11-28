@@ -1114,6 +1114,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             stopRenderLoop()
 #endif
             stopWindowMouseMovedFallback()
+            cancelLocalSelectionDragIfNeeded()
             stopSelectionAutoScrollTimer()
             stopFocusNotifications()
             stopTextBlinking()
@@ -1200,6 +1201,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                 MainActor.assumeIsolated {
                     guard let self, let changedWindow,
                           self.window === changedWindow else { return }
+                    self.cancelLocalSelectionDragIfNeeded()
                     self.updateTerminalFocus()
                 }
             }
@@ -1312,6 +1314,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             useMetalRenderer = false
         }
 #endif
+        cancelLocalSelectionDragIfNeeded()
         stopSelectionAutoScrollTimer()
         stopWindowMouseMovedFallback()
         stopFocusNotifications()
@@ -1700,6 +1703,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                 scroller.isHidden = scrollerStyle == .overlay
                 overlayScrollerIndicator?.isHidden = true
                 overlayScrollerIndicator?.alphaValue = 0
+                window?.invalidateCursorRects(for: self)
             }
             overlayScrollerHideTimer?.invalidate()
             overlayScrollerHideTimer = nil
@@ -1981,6 +1985,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         overlayScrollerIndicator.alphaValue = 1
         overlayScrollerIndicator.needsDisplay = true
         overlayScrollerIndicator.displayIfNeeded()
+        window?.invalidateCursorRects(for: self)
         guard !overlayScrollerIsTracking else { return }
         overlayScrollerHideTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) {
             [weak self] _ in
@@ -2004,6 +2009,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                     guard let self, self.overlayScrollerFadeGeneration == generation else { return }
                     self.overlayScrollerIndicator.isHidden = true
                     self.scroller.isHidden = true
+                    self.window?.invalidateCursorRects(for: self)
                 }
             })
         } else {
@@ -2011,6 +2017,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             scroller.isHidden = true
             overlayScrollerIndicator.alphaValue = 0
             overlayScrollerIndicator.isHidden = true
+            window?.invalidateCursorRects(for: self)
         }
     }
 
@@ -2060,28 +2067,281 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         setPointer()
     }
 
-    /// The pointer shown over the terminal while `modifiers` are held: the
-    /// arrow while the application receives the mouse, as other terminals do,
-    /// and the I-beam for selecting text otherwise, including while Shift
-    /// bypasses mouse reporting. The cursor rect asks for it with no modifiers.
+    /// The pointer shown over the terminal while `modifiers` are held, in
+    /// priority order:
+    ///
+    /// 1. An active local selection drag: the crosshair for a block selection
+    ///    and the I-beam for a stream selection.
+    /// 2. Modifier preview:
+    ///    - When mouse reporting is off: Option previews the crosshair for
+    ///      block selection; otherwise Shift previews the I-beam (revealing the
+    ///      pointer over an OSC 22 shape such as `none`).
+    ///    - When mouse reporting is on and Shift bypasses it: Shift+Option
+    ///      previews the crosshair; Shift alone previews the I-beam.
+    /// 3. The active screen's OSC 22 pointer shape, if set.
+    /// 4. The default fallback: the arrow while the application receives the
+    ///    mouse, and the I-beam otherwise.
+    ///
+    /// The cursor rect asks for it with no modifiers.
     ///
     /// Override it to show another pointer. AppKit's cursor callbacks call it
     /// on the main thread, so it must not take the terminal lock, and it must
     /// return shared cursors such as `NSCursor.arrow`, since the view compares
     /// them by identity to skip work when nothing changed.
     ///
-    /// The view refreshes the pointer when a modifier changes only while the
-    /// application receives the mouse. An override that uses `modifiers` while
-    /// mouse reporting is off, such as a pointing hand while Command is held
-    /// over a link, calls ``refreshPointer(modifiers:)`` to apply it before the
-    /// next mouse move. AppKit sends `flagsChanged(with:)` only to the first
-    /// responder, so an override of it covers only the focused view. To cover
-    /// every view, as with split panes, use a local `NSEvent` monitor for
-    /// `.flagsChanged`, as the view does while the application receives the mouse.
+    /// The view refreshes the pointer on `.flagsChanged` while it is active in
+    /// a window. An override whose pointer depends on other state calls
+    /// ``refreshPointer(modifiers:)`` when that state changes.
     open func pointerCursor(modifiers: NSEvent.ModifierFlags) -> NSCursor {
-        guard allowMouseReporting && currentMouseMode != .off else { return .iBeam }
-        let shiftSelects = modifiers.contains(.shift) && !mouseShiftCaptureState.withLock { $0 }
-        return shiftSelects ? .iBeam : .arrow
+        if didSelectionDrag || optionDragIsLocal {
+            return (pressSelectsBlock || optionDragIsLocal) ? .crosshair : .iBeam
+        }
+        let tracking = allowMouseReporting && currentMouseMode != .off
+        let shiftBypasses = !mouseShiftCaptureState.withLock { $0 }
+        if !tracking {
+            if modifiers.contains(.option) { return .crosshair }
+            if modifiers.contains(.shift) { return .iBeam }
+        } else if shiftBypasses {
+            if modifiers.contains(.shift) {
+                return modifiers.contains(.option) ? .crosshair : .iBeam
+            }
+        }
+        if let shape = currentMousePointerShape {
+            return PointerCursors.cursor(for: shape)
+        }
+        return tracking ? .arrow : .iBeam
+    }
+
+    @MainActor
+    private enum PointerCursors {
+        // A transparent cursor is scoped to this view's cursor rect. Unlike
+        // NSCursor.hide(), it cannot leave the process-wide hide count unbalanced.
+        static let hidden = NSCursor(
+            image: NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+                NSGraphicsContext.current?.cgContext.clear(rect)
+                return true
+            }, hotSpot: .zero)
+
+        static let help = makeBadgeCursor(symbolName: "questionmark.circle.fill")
+        static let progress = makeBadgeCursor(symbolName: "hourglass")
+        static let wait = makeCenteredSymbolCursor(symbolName: "hourglass")
+        static let cell = makeCellCursor()
+        static let move = makeCenteredSymbolCursor(symbolName: "arrow.up.and.down.and.arrow.left.and.right")
+        static let neswResizeFallback = makeCenteredSymbolCursor(symbolName: "arrow.up.right.and.arrow.down.left")
+        static let nwseResizeFallback = makeCenteredSymbolCursor(symbolName: "arrow.up.left.and.arrow.down.right")
+        static let zoomInFallback = makeCenteredSymbolCursor(symbolName: "plus.magnifyingglass")
+        static let zoomOutFallback = makeCenteredSymbolCursor(symbolName: "minus.magnifyingglass")
+
+        @MainActor
+        @available(macOS 15, *)
+        private enum MacOS15Cursors {
+            static let columnResize = NSCursor.columnResize
+            static let rowResize = NSCursor.rowResize
+            static let nResize = NSCursor.frameResize(position: .top, directions: .outward)
+            static let eResize = NSCursor.frameResize(position: .right, directions: .outward)
+            static let sResize = NSCursor.frameResize(position: .bottom, directions: .outward)
+            static let wResize = NSCursor.frameResize(position: .left, directions: .outward)
+            static let neResize = NSCursor.frameResize(position: .topRight, directions: .outward)
+            static let nwResize = NSCursor.frameResize(position: .topLeft, directions: .outward)
+            static let seResize = NSCursor.frameResize(position: .bottomRight, directions: .outward)
+            static let swResize = NSCursor.frameResize(position: .bottomLeft, directions: .outward)
+            static let ewResize = NSCursor.frameResize(position: .left, directions: .all)
+            static let nsResize = NSCursor.frameResize(position: .top, directions: .all)
+            static let neswResize = NSCursor.frameResize(position: .topRight, directions: .all)
+            static let nwseResize = NSCursor.frameResize(position: .topLeft, directions: .all)
+            static let zoomIn = NSCursor.zoomIn
+            static let zoomOut = NSCursor.zoomOut
+        }
+
+        static func cursor(for shape: MousePointerShape) -> NSCursor {
+            switch shape {
+            case .defaultShape: return .arrow
+            case .contextMenu: return .contextualMenu
+            case .help: return help
+            case .pointer: return .pointingHand
+            case .progress: return progress
+            case .wait: return wait
+            case .cell: return cell
+            case .crosshair: return .crosshair
+            case .text: return .iBeam
+            case .verticalText: return .iBeamCursorForVerticalLayout
+            case .alias: return .dragLink
+            case .copy: return .dragCopy
+            case .move: return move
+            case .noDrop: return .operationNotAllowed
+            case .notAllowed: return .operationNotAllowed
+            case .grab: return .openHand
+            case .grabbing: return .closedHand
+            case .allScroll: return move
+            case .colResize:
+                if #available(macOS 15, *) { return MacOS15Cursors.columnResize }
+                return .resizeLeftRight
+            case .rowResize:
+                if #available(macOS 15, *) { return MacOS15Cursors.rowResize }
+                return .resizeUpDown
+            case .nResize:
+                if #available(macOS 15, *) { return MacOS15Cursors.nResize }
+                return .resizeUp
+            case .eResize:
+                if #available(macOS 15, *) { return MacOS15Cursors.eResize }
+                return .resizeRight
+            case .sResize:
+                if #available(macOS 15, *) { return MacOS15Cursors.sResize }
+                return .resizeDown
+            case .wResize:
+                if #available(macOS 15, *) { return MacOS15Cursors.wResize }
+                return .resizeLeft
+            case .neResize:
+                if #available(macOS 15, *) { return MacOS15Cursors.neResize }
+                return neswResizeFallback
+            case .nwResize:
+                if #available(macOS 15, *) { return MacOS15Cursors.nwResize }
+                return nwseResizeFallback
+            case .seResize:
+                if #available(macOS 15, *) { return MacOS15Cursors.seResize }
+                return nwseResizeFallback
+            case .swResize:
+                if #available(macOS 15, *) { return MacOS15Cursors.swResize }
+                return neswResizeFallback
+            case .ewResize:
+                if #available(macOS 15, *) { return MacOS15Cursors.ewResize }
+                return .resizeLeftRight
+            case .nsResize:
+                if #available(macOS 15, *) { return MacOS15Cursors.nsResize }
+                return .resizeUpDown
+            case .neswResize:
+                if #available(macOS 15, *) { return MacOS15Cursors.neswResize }
+                return neswResizeFallback
+            case .nwseResize:
+                if #available(macOS 15, *) { return MacOS15Cursors.nwseResize }
+                return nwseResizeFallback
+            case .zoomIn:
+                if #available(macOS 15, *) { return MacOS15Cursors.zoomIn }
+                return zoomInFallback
+            case .zoomOut:
+                if #available(macOS 15, *) { return MacOS15Cursors.zoomOut }
+                return zoomOutFallback
+            case .hidden:
+                return hidden
+            }
+        }
+
+        private static let outlineOffsets: [NSPoint] = [
+            NSPoint(x: -1, y: -1), NSPoint(x: 0, y: -1), NSPoint(x: 1, y: -1),
+            NSPoint(x: -1, y: 0),                         NSPoint(x: 1, y: 0),
+            NSPoint(x: -1, y: 1),  NSPoint(x: 0, y: 1),  NSPoint(x: 1, y: 1),
+        ]
+
+        private static func tintedSymbol(_ symbol: NSImage, size: NSSize, color: NSColor) -> NSImage {
+            NSImage(size: size, flipped: false) { rect in
+                symbol.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+                color.setFill()
+                rect.fill(using: .sourceAtop)
+                return true
+            }
+        }
+
+        private static func aspectFitRect(for sourceSize: NSSize, inside bounds: NSRect) -> NSRect {
+            guard sourceSize.width > 0, sourceSize.height > 0 else { return bounds }
+            let scale = min(bounds.width / sourceSize.width, bounds.height / sourceSize.height)
+            let width = sourceSize.width * scale
+            let height = sourceSize.height * scale
+            return NSRect(
+                x: bounds.midX - width / 2,
+                y: bounds.midY - height / 2,
+                width: width,
+                height: height)
+        }
+
+        private static func drawOutlinedSymbol(_ symbol: NSImage, in bounds: NSRect) {
+            let drawRect = aspectFitRect(for: symbol.size, inside: bounds)
+            let white = tintedSymbol(symbol, size: drawRect.size, color: .white)
+            let black = tintedSymbol(symbol, size: drawRect.size, color: .black)
+            for offset in outlineOffsets {
+                let shifted = drawRect.offsetBy(dx: offset.x, dy: offset.y)
+                white.draw(in: shifted, from: .zero, operation: .sourceOver,
+                           fraction: 1, respectFlipped: true, hints: nil)
+            }
+            black.draw(in: drawRect, from: .zero, operation: .sourceOver,
+                       fraction: 1, respectFlipped: true, hints: nil)
+        }
+
+        private static func configuredSymbol(_ symbolName: String, pointSize: CGFloat) -> NSImage? {
+            guard let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) else {
+                return nil
+            }
+            let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
+            return base.withSymbolConfiguration(config) ?? base
+        }
+
+        private static func makeCenteredSymbolCursor(symbolName: String) -> NSCursor {
+            guard let symbol = configuredSymbol(symbolName, pointSize: 13) else {
+                return .arrow
+            }
+            let canvas = NSSize(width: 18, height: 18)
+            let image = NSImage(size: canvas, flipped: false) { _ in
+                drawOutlinedSymbol(symbol, in: NSRect(x: 1.5, y: 1.5, width: 15, height: 15))
+                return true
+            }
+            return NSCursor(image: image, hotSpot: NSPoint(x: 9, y: 9))
+        }
+
+        private static func makeBadgeCursor(symbolName: String) -> NSCursor {
+            guard let symbol = configuredSymbol(symbolName, pointSize: 9) else {
+                return .arrow
+            }
+            let arrow = NSCursor.arrow
+            let arrowImage = arrow.image
+            let arrowSize = arrowImage.size
+            let hotSpot = arrow.hotSpot
+            let badgeRect = NSRect(x: hotSpot.x + 9, y: hotSpot.y + 11, width: 10, height: 10)
+            let canvas = NSSize(
+                width: max(arrowSize.width, badgeRect.maxX + 2),
+                height: max(arrowSize.height, badgeRect.maxY + 2))
+            let image = NSImage(size: canvas, flipped: true) { _ in
+                arrowImage.draw(
+                    in: NSRect(origin: .zero, size: arrowSize),
+                    from: .zero,
+                    operation: .sourceOver,
+                    fraction: 1,
+                    respectFlipped: true,
+                    hints: nil)
+                drawOutlinedSymbol(symbol, in: badgeRect)
+                return true
+            }
+            return NSCursor(image: image, hotSpot: hotSpot)
+        }
+
+        private static func makeCellCursor() -> NSCursor {
+            let canvas = NSSize(width: 18, height: 18)
+            let image = NSImage(size: canvas, flipped: false) { _ in
+                let center: CGFloat = 9
+                let halfArm: CGFloat = 1.5
+                let halfSpan: CGFloat = 7
+                let path = NSBezierPath()
+                path.move(to: NSPoint(x: center - halfArm, y: center - halfSpan))
+                path.line(to: NSPoint(x: center + halfArm, y: center - halfSpan))
+                path.line(to: NSPoint(x: center + halfArm, y: center - halfArm))
+                path.line(to: NSPoint(x: center + halfSpan, y: center - halfArm))
+                path.line(to: NSPoint(x: center + halfSpan, y: center + halfArm))
+                path.line(to: NSPoint(x: center + halfArm, y: center + halfArm))
+                path.line(to: NSPoint(x: center + halfArm, y: center + halfSpan))
+                path.line(to: NSPoint(x: center - halfArm, y: center + halfSpan))
+                path.line(to: NSPoint(x: center - halfArm, y: center + halfArm))
+                path.line(to: NSPoint(x: center - halfSpan, y: center + halfArm))
+                path.line(to: NSPoint(x: center - halfSpan, y: center - halfArm))
+                path.line(to: NSPoint(x: center - halfArm, y: center - halfArm))
+                path.close()
+                NSColor.white.setFill()
+                path.fill()
+                NSColor.black.setStroke()
+                path.lineWidth = 1
+                path.lineJoinStyle = .miter
+                path.stroke()
+                return true
+            }
+            return NSCursor(image: image, hotSpot: NSPoint(x: 9, y: 9))
+        }
     }
 
     /// Reads the keys held now unless given, since an event's flags can miss a
@@ -2119,12 +2379,12 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         return window.convertPoint(fromScreen: location)
     }
 
-    /// The terminal views whose pointer follows Shift: those in a window while
-    /// the application receives the mouse. AppKit sends `flagsChanged` only to
-    /// the first responder, and the pointer can be over another terminal view,
-    /// so one local monitor serves them all, and each view checks whether the
-    /// pointer is over it. The set holds the views weakly, so a view that goes
-    /// away with its window leaves it without a deinit.
+    /// The terminal views whose pointer follows modifier keys: those active in
+    /// a window. AppKit sends `flagsChanged` only to the first responder, and
+    /// the pointer can be over another terminal view, so one local monitor
+    /// serves them all, and each view checks whether the pointer is over it.
+    /// The set holds the views weakly, so a view that goes away with its window
+    /// leaves it without a deinit.
     @MainActor
     private static let pointerFlagsViews = NSHashTable<TerminalView>.weakObjects()
 
@@ -2141,8 +2401,21 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         } else if pointerFlagsMonitor == nil {
             pointerFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
                 MainActor.assumeIsolated {
-                    for view in pointerFlagsViews.allObjects {
-                        view.refreshPointer(modifiers: event.modifierFlags)
+                    guard NSApp?.isActive == true else { return }
+                    let views = pointerFlagsViews.allObjects
+                    guard !views.isEmpty else {
+                        updatePointerFlagsMonitor()
+                        return
+                    }
+                    let screenLocation = NSEvent.mouseLocation
+                    let topmostWindowNumber = NSWindow.windowNumber(
+                        at: screenLocation,
+                        belowWindowWithWindowNumber: 0)
+                    for view in views {
+                        view.refreshPointer(
+                            modifiers: event.modifierFlags,
+                            topmostWindowNumber: topmostWindowNumber,
+                            screenLocation: screenLocation)
                     }
                     updatePointerFlagsMonitor()
                 }
@@ -2165,7 +2438,6 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 
     private func updatePointerFlagsFollowing() {
         let follows = window != nil && uiShutdownState == .active
-            && allowMouseReporting && currentMouseMode != .off
         if follows {
             TerminalView.pointerFlagsViews.add(self)
         } else {
@@ -2178,11 +2450,11 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// the terminal's text, since AppKit only reads the cursor rects again on
     /// the next move.
     ///
-    /// The view calls it when the mouse mode, the Shift capture or
-    /// `allowMouseReporting` changes, and on a modifier change while the
-    /// application receives the mouse. A subclass whose
-    /// ``pointerCursor(modifiers:)`` depends on other state calls it when that
-    /// state changes.
+    /// The view calls it when the mouse mode, the Shift capture, the OSC 22
+    /// pointer shape, `allowMouseReporting`, or a local selection drag changes,
+    /// and on `.flagsChanged` while the view is active in a window. A subclass
+    /// whose ``pointerCursor(modifiers:)`` depends on other state calls it when
+    /// that state changes.
     ///
     /// - Parameter modifiers: The modifier keys held now, passed to
     ///   ``pointerCursor(modifiers:)``. When `nil`, the view reads the keys
@@ -2197,15 +2469,37 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
+    private func refreshPointer(
+        modifiers: NSEvent.ModifierFlags,
+        topmostWindowNumber: Int,
+        screenLocation: NSPoint
+    ) {
+        guard let window else { return }
+        if pointerCursor(modifiers: []) != cursorRectPointer {
+            window.invalidateCursorRects(for: self)
+        }
+        guard window.windowNumber == topmostWindowNumber,
+              pointerIsOver(window, locationInWindow: window.convertPoint(fromScreen: screenLocation)) else {
+            return
+        }
+        setPointer(modifiers: modifiers)
+    }
+
     /// Whether the pointer is over this view's text where it shows: a visible
     /// window, no hidden ancestor, and no other window or view above it at that
     /// point, the view's own subviews included, such as the find bar, whose
     /// fields show their own pointer. The Metal surface and the overlay of
     /// composed text count as the text.
     private func pointerIsOver(_ window: NSWindow) -> Bool {
+        guard let location = pointerLocationInTopmostWindow(window) else {
+            return false
+        }
+        return pointerIsOver(window, locationInWindow: location)
+    }
+
+    private func pointerIsOver(_ window: NSWindow, locationInWindow location: NSPoint) -> Bool {
         guard window.isVisible, !isHiddenOrHasHiddenAncestor,
-              let contentView = window.contentView,
-              let location = pointerLocationInTopmostWindow(window) else {
+              let contentView = window.contentView else {
             return false
         }
         let point = contentView.superview?.convert(location, from: nil) ?? location
@@ -3209,6 +3503,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             bar.findBarDelegate = nil
         }
         findBar = nil
+        window?.invalidateCursorRects(for: self)
     }
 
     /// The provider changed: a showing bar is replaced by one from the new
@@ -3244,6 +3539,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             handleFindBarSearchChanged(bar)
         }
         bar.focusSearchField()
+        window?.invalidateCursorRects(for: self)
     }
 
     private func hideFindBar() {
@@ -3253,6 +3549,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         // selection stays, and so do highlights from the host's own search.
         clearSearchHighlights(owner: .findBar)
         window?.makeFirstResponder(self)
+        window?.invalidateCursorRects(for: self)
     }
 
     private func handleFindBarSearchChanged(_ bar: any TerminalFindBar) {
@@ -3557,13 +3854,37 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         return allowMouseReporting && !optionDragIsLocal && !shiftBypassesMouseReportingLocked(for: event)
     }
 
+    private func cancelLocalSelectionDragIfNeeded() {
+        let hadDragState = didSelectionDrag || optionDragIsLocal || pressSelectsBlock || heldOptionPress != nil
+        guard hadDragState else { return }
+        let wasSelectionDrag = didSelectionDrag || optionDragIsLocal
+        didSelectionDrag = false
+        optionDragIsLocal = false
+        pressSelectsBlock = false
+        heldOptionPress = nil
+        pointerPressPoint = nil
+        pointerPressGrid = nil
+        pointerPressScreenGrid = nil
+        pointerPressSnapshot.pressWasSemanticEligible = false
+        stopSelectionAutoScrollTimer()
+        autoScrollDelta = 0
+        lastSelectionDragPoint = nil
+        if wasSelectionDrag {
+            refreshPointer()
+        }
+    }
+
     open override func mouseDown(with event: NSEvent) {
+        let wasSelectionDrag = didSelectionDrag || optionDragIsLocal
         didSelectionDrag = false
         previousPressureStage = 0
         forceClickHandledForCurrentPress = false
         heldOptionPress = nil
         optionDragIsLocal = false
         pressSelectsBlock = event.modifierFlags.contains(.option) && event.clickCount == 1
+        if wasSelectionDrag {
+            refreshPointer(modifiers: event.modifierFlags)
+        }
         let shouldSendButtonPress = withTerminal { terminal in
             selectionRevisionAtGestureStart = selection.revision
             pointerPressSnapshot = SemanticPromptPointerSnapshot(
@@ -3734,6 +4055,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             // The press was the view's own, not one that the application
             // got as a mouse report.
             let pressWasLocal = pointerPressSnapshot.pressWasSemanticEligible || optionDragIsLocal
+            let wasSelectionDrag = didSelectionDrag || optionDragIsLocal
             didSelectionDrag = false
             pointerPressSnapshot.pressWasSemanticEligible = false
             pointerPressPoint = nil
@@ -3748,6 +4070,9 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             }
             if pressWasLocal {
                 endUserSelectionGesture ()
+            }
+            if wasSelectionDrag {
+                refreshPointer(modifiers: event.modifierFlags)
             }
         }
         stopSelectionAutoScrollTimer()
@@ -3872,7 +4197,11 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         if dragInfo.handled {
             return
         }
+        let wasSelectionDrag = didSelectionDrag
         didSelectionDrag = true
+        if !wasSelectionDrag {
+            refreshPointer(modifiers: event.modifierFlags)
+        }
         lastSelectionDragPoint = point
         autoScrollDelta = 0
         let screenRow = dragInfo.hit.row - dragInfo.displayYDisp
@@ -3910,7 +4239,10 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         withTerminal { terminal in
             selection.selectWordOrExpression(at: pressLocation, in: terminal.displayBuffer)
         }
-        didSelectionDrag = false
+        if didSelectionDrag {
+            didSelectionDrag = false
+            refreshPointer(modifiers: event.modifierFlags)
+        }
         stopSelectionAutoScrollTimer()
         autoScrollDelta = 0
         lastSelectionDragPoint = nil
@@ -4314,10 +4646,64 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
     
+    private var cursorRectsSnapshot: [NSRect] = []
+
+    /// The rectangles inside `bounds` that show the terminal pointer.
+    ///
+    /// This function removes only the scroller, the overlay scroller
+    /// indicator, and the find bar, so AppKit keeps their standard pointers
+    /// even when OSC 22 sets `none`. Other subviews, such as `caretView` on
+    /// the Core Graphics path, stay inside the rects.
+    func pointerCursorRects() -> [NSRect] {
+        var rects = [bounds]
+        let controls: [NSView?] = [scroller, overlayScrollerIndicator, findBar]
+        for case let control? in controls where control.superview === self && !control.isHidden && !control.frame.isEmpty {
+            let cut = control.frame
+            var remaining: [NSRect] = []
+            remaining.reserveCapacity(rects.count + 3)
+            for rect in rects {
+                let inter = rect.intersection(cut)
+                if inter.isEmpty {
+                    remaining.append(rect)
+                    continue
+                }
+                if inter.minX > rect.minX {
+                    remaining.append(NSRect(x: rect.minX, y: rect.minY,
+                                            width: inter.minX - rect.minX, height: rect.height))
+                }
+                if rect.maxX > inter.maxX {
+                    remaining.append(NSRect(x: inter.maxX, y: rect.minY,
+                                            width: rect.maxX - inter.maxX, height: rect.height))
+                }
+                if inter.minY > rect.minY {
+                    remaining.append(NSRect(x: inter.minX, y: rect.minY,
+                                            width: inter.width, height: inter.minY - rect.minY))
+                }
+                if rect.maxY > inter.maxY {
+                    remaining.append(NSRect(x: inter.minX, y: inter.maxY,
+                                            width: inter.width, height: rect.maxY - inter.maxY))
+                }
+            }
+            rects = remaining
+        }
+        return rects
+    }
+
+    open override func layout() {
+        super.layout()
+        if window != nil, pointerCursorRects() != cursorRectsSnapshot {
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
     public override func resetCursorRects() {
         let cursor = pointerCursor(modifiers: [])
         cursorRectPointer = cursor
-        addCursorRect(bounds, cursor: cursor)
+        let rects = pointerCursorRects()
+        cursorRectsSnapshot = rects
+        for rect in rects {
+            addCursorRect(rect, cursor: cursor)
+        }
     }
     
     public func resetFontSize ()
@@ -4435,6 +4821,14 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// terminal lock.
     nonisolated private let mouseShiftCaptureState = Locked(false)
 
+    nonisolated private let mousePointerShapeState = Locked<MousePointerShape?>(nil)
+
+    /// The active screen's OSC 22 pointer shape, or nil for the usual pointer.
+    /// This copied read does not take the terminal lock.
+    public var currentMousePointerShape: MousePointerShape? {
+        mousePointerShapeState.withLock { $0 }
+    }
+
     /// The mouse reporting mode the program in the terminal last asked for,
     /// `.off` when it has none. Hosts that give a click their own meaning, such
     /// as a control-click context menu, can check it to leave the click to the
@@ -4463,6 +4857,8 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             } else {
                 deregisterTrackingInterest()
             }
+            pointerRuleChanged()
+        case .mousePointerShapeChanged:
             pointerRuleChanged()
         case .bell:
             deliverBell()
@@ -4534,6 +4930,15 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         mouseModeState.withLock { $0 = source.mouseMode }
         mouseShiftCaptureState.withLock { $0 = source.mouseShiftCapture }
         eventQueue.post(.mouseModeChanged)
+    }
+
+    nonisolated open func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool {
+        true
+    }
+
+    nonisolated open func mousePointerShapeChanged(source: Terminal) {
+        mousePointerShapeState.withLock { $0 = source.mousePointerShape }
+        eventQueue.post(.mousePointerShapeChanged)
     }
     
     public nonisolated func setTerminalTitle(source: Terminal, title: String) {
