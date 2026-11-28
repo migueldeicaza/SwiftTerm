@@ -30,6 +30,99 @@ struct MacPointerCursorTests {
         #expect(view.pointerCursor(modifiers: []) === NSCursor.iBeam)
     }
 
+    @Test func all35ShapesMapToStableCachedCursors() {
+        let view = makeView()
+        #expect(MousePointerShape.allCases.count == 35)
+        for shape in MousePointerShape.allCases {
+            view.feed(text: "\(esc)]22;\(shape.rawValue)\(esc)\\")
+            #expect(view.currentMousePointerShape == shape)
+            let first = view.pointerCursor(modifiers: [])
+            let second = view.pointerCursor(modifiers: [])
+            #expect(first === second)
+            #expect(first.image.size.width > 0 && first.image.size.height > 0)
+        }
+        // Verify key standard system cursor mappings.
+        view.feed(text: "\(esc)]22;default\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.arrow)
+        view.feed(text: "\(esc)]22;context-menu\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.contextualMenu)
+        view.feed(text: "\(esc)]22;alias\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.dragLink)
+        view.feed(text: "\(esc)]22;copy\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.dragCopy)
+        view.feed(text: "\(esc)]22;grab\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.openHand)
+        view.feed(text: "\(esc)]22;grabbing\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.closedHand)
+        view.feed(text: "\(esc)]22;vertical-text\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.iBeamCursorForVerticalLayout)
+        view.feed(text: "\(esc)]22;not-allowed\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.operationNotAllowed)
+        view.feed(text: "\(esc)]22;no-drop\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.operationNotAllowed)
+    }
+
+    @Test func osc22SelectsShapesAndRestoresThemWithoutMouseTracking() throws {
+        let view = makeView()
+        view.feed(text: "\(esc)]22;pointer\(esc)\\")
+        #expect(view.currentMousePointerShape == .pointer)
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.pointingHand)
+        view.feed(text: "\(esc)]22;>none\(esc)\\")
+        let hidden = view.pointerCursor(modifiers: [])
+        #expect(view.currentMousePointerShape == .hidden)
+        #expect(hidden !== NSCursor.arrow && hidden !== NSCursor.iBeam)
+        #expect(view.pointerCursor(modifiers: []) === hidden)
+        let image = try #require(hidden.image.tiffRepresentation)
+        let bitmap = try #require(NSBitmapImageRep(data: image))
+        #expect(bitmap.pixelsWide > 0 && bitmap.pixelsHigh > 0)
+        for y in 0..<bitmap.pixelsHigh {
+            for x in 0..<bitmap.pixelsWide {
+                #expect(bitmap.colorAt(x: x, y: y)?.alphaComponent == 0)
+            }
+        }
+        view.feed(text: "\(esc)]22;<\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.pointingHand)
+        view.feed(text: "\(esc)]22;\(esc)\\")
+        #expect(view.currentMousePointerShape == nil)
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.iBeam)
+    }
+
+    @Test func osc22RespectsLocalSelectionAndScreenSwitches() {
+        let view = makeView()
+        view.feed(text: "\(esc)[?1003h\(esc)]22;none\(esc)\\")
+        let hidden = view.pointerCursor(modifiers: [])
+        #expect(view.pointerCursor(modifiers: .shift) === NSCursor.iBeam)
+        view.feed(text: "\(esc)[>1s")
+        #expect(view.pointerCursor(modifiers: .shift) === hidden)
+        view.feed(text: "\(esc)[?1049h")
+        #expect(view.currentMousePointerShape == nil)
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.arrow)
+        view.feed(text: "\(esc)]22;pointer\(esc)\\")
+        #expect(view.currentMousePointerShape == .pointer)
+        view.feed(text: "\(esc)[?1049l")
+        #expect(view.currentMousePointerShape == .hidden)
+        view.feed(text: "\(esc)[?1049h")
+        #expect(view.currentMousePointerShape == nil)
+        view.feed(text: "\(esc)[?1049l")
+        view.resetToInitialState()
+        #expect(view.currentMousePointerShape == nil)
+    }
+
+    @Test func resetMousePointerShapesAndProcessTerminationClearTheShape() {
+        let view = LocalProcessTerminalView(frame: CGRect(x: 0, y: 0, width: 400, height: 200))
+        view.heldModifierFlags = { [] }
+        view.feed(text: "\(esc)]22;none\(esc)\\")
+        #expect(view.currentMousePointerShape == .hidden)
+
+        view.resetMousePointerShapes()
+        #expect(view.currentMousePointerShape == nil)
+
+        view.feed(text: "\(esc)]22;none\(esc)\\")
+        #expect(view.currentMousePointerShape == .hidden)
+        view.processTerminated(view.process, exitCode: 1)
+        #expect(view.currentMousePointerShape == nil)
+    }
+
     @Test func mouseReportingShowsTheArrow() {
         let view = makeView()
         view.feed(text: "\(esc)[?1000h\(esc)[?1006h")
@@ -107,6 +200,164 @@ struct MacPointerCursorTests {
         return window
     }
 
+    @Test func osc22UpdatesAStationaryPointerAndFullResetRestoresIt() {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        NSCursor.iBeam.set()
+        view.feed(text: "\(esc)]22;none\(esc)\\")
+        view.eventQueue.drain()
+        #expect(NSCursor.current === view.pointerCursor(modifiers: []))
+        #expect(view.currentMousePointerShape == .hidden)
+        view.resetToInitialState()
+        view.eventQueue.drain()
+        #expect(NSCursor.current === NSCursor.iBeam)
+    }
+
+    @Test func osc22DoesNotHideThePointerOutsideItsView() {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer { window.orderOut(nil) }
+        view.pointerLocationInTopmostWindow = { _ in nil }
+        NSCursor.arrow.set()
+        view.feed(text: "\(esc)]22;none\(esc)\\")
+        view.eventQueue.drain()
+        #expect(view.currentMousePointerShape == .hidden)
+        #expect(NSCursor.current === NSCursor.arrow)
+    }
+
+    @Test func shiftAndOptionPreviewLocalSelectionOverOsc22WithoutTracking() {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        // Even before OSC 22, Option previews crosshair for block selection.
+        #expect(view.followsPointerFlags)
+        #expect(view.pointerCursor(modifiers: .option) === NSCursor.crosshair)
+        view.refreshPointer(modifiers: .option)
+        #expect(NSCursor.current === NSCursor.crosshair)
+        view.refreshPointer(modifiers: [])
+        #expect(NSCursor.current === NSCursor.iBeam)
+
+        view.feed(text: "\(esc)]22;none\(esc)\\")
+        view.eventQueue.drain()
+        let hidden = view.pointerCursor(modifiers: [])
+        #expect(view.followsPointerFlags)
+        #expect(view.pointerCursor(modifiers: .shift) === NSCursor.iBeam)
+        #expect(view.pointerCursor(modifiers: .option) === NSCursor.crosshair)
+
+        view.refreshPointer(modifiers: .shift)
+        #expect(NSCursor.current === NSCursor.iBeam)
+        view.refreshPointer(modifiers: .option)
+        #expect(NSCursor.current === NSCursor.crosshair)
+        view.refreshPointer(modifiers: [])
+        #expect(NSCursor.current === hidden)
+
+        view.feed(text: "\(esc)]22;\(esc)\\")
+        view.eventQueue.drain()
+        #expect(view.followsPointerFlags)
+    }
+
+    @Test func shiftOptionPreviewsCrosshairWhileTrackingUnlessShiftCaptured() {
+        let view = makeView()
+        view.feed(text: "\(esc)[?1003h\(esc)]22;none\(esc)\\")
+        let hidden = view.pointerCursor(modifiers: [])
+        #expect(view.pointerCursor(modifiers: .option) === hidden)
+        #expect(view.pointerCursor(modifiers: .shift) === NSCursor.iBeam)
+        #expect(view.pointerCursor(modifiers: [.shift, .option]) === NSCursor.crosshair)
+
+        view.feed(text: "\(esc)[>1s")
+        #expect(view.pointerCursor(modifiers: .shift) === hidden)
+        #expect(view.pointerCursor(modifiers: [.shift, .option]) === hidden)
+    }
+
+    @Test func plainClickDoesNotFlashIBeamButSelectionDragDoes() throws {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        view.feed(text: "hello world\r\nsecond line\(esc)]22;none\(esc)\\")
+        view.eventQueue.drain()
+        let hidden = view.pointerCursor(modifiers: [])
+        #expect(NSCursor.current === hidden)
+
+        let start = CGPoint(x: 20, y: view.frame.height - 20)
+        let moved = CGPoint(x: 120, y: view.frame.height - 20)
+        let down = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: start, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+            clickCount: 1, pressure: 1))
+        let drag = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: moved, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 2,
+            clickCount: 1, pressure: 1))
+        let up = try #require(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: moved, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 3,
+            clickCount: 1, pressure: 0))
+
+        // Plain mouseDown without crossing drag threshold keeps hidden cursor.
+        view.mouseDown(with: down)
+        #expect(view.pointerCursor(modifiers: []) === hidden)
+        #expect(NSCursor.current === hidden)
+
+        // Crossing drag threshold reveals I-beam.
+        view.mouseDragged(with: drag)
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.iBeam)
+        #expect(NSCursor.current === NSCursor.iBeam)
+
+        // mouseUp returns to hidden cursor.
+        view.mouseUp(with: up)
+        #expect(view.pointerCursor(modifiers: []) === hidden)
+        #expect(NSCursor.current === hidden)
+    }
+
+    @Test func optionDragDuringTrackingPromotesToLocalCrosshairAndRestoresOsc22() throws {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        view.feed(text: "0123456789\r\nabcdefghij\(esc)[?1003h\(esc)[?1006h\(esc)]22;none\(esc)\\")
+        view.eventQueue.drain()
+        let hidden = view.pointerCursor(modifiers: [])
+        #expect(NSCursor.current === hidden)
+
+        let start = CGPoint(x: 20, y: view.frame.height - 20)
+        let moved = CGPoint(x: 120, y: view.frame.height - 40)
+        let down = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: start, modifierFlags: .option, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+            clickCount: 1, pressure: 1))
+        let drag = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: moved, modifierFlags: .option, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 2,
+            clickCount: 1, pressure: 1))
+        let up = try #require(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: moved, modifierFlags: .option, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 3,
+            clickCount: 1, pressure: 0))
+
+        view.mouseDown(with: down)
+        #expect(view.pointerCursor(modifiers: []) === hidden)
+
+        view.mouseDragged(with: drag)
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.crosshair)
+        #expect(NSCursor.current === NSCursor.crosshair)
+
+        view.mouseUp(with: up)
+        #expect(view.pointerCursor(modifiers: []) === hidden)
+        #expect(NSCursor.current === hidden)
+    }
+
     @Test func mouseModeChangeUpdatesThePointerAtOnce() {
         let view = makeView()
         let window = showInWindow(view)
@@ -164,7 +415,7 @@ struct MacPointerCursorTests {
         #expect(NSCursor.current === NSCursor.arrow)
     }
 
-    @Test func theViewFollowsShiftOnlyWhileReportingInAWindow() {
+    @Test func theViewFollowsModifierFlagsWhileActiveInAWindow() {
         let view = makeView()
         view.feed(text: "\(esc)[?1000h")
         view.eventQueue.drain()
@@ -176,15 +427,11 @@ struct MacPointerCursorTests {
 
         view.feed(text: "\(esc)[?1000l")
         view.eventQueue.drain()
-        #expect(!view.followsPointerFlags)
-
-        view.feed(text: "\(esc)[?1000h")
-        view.eventQueue.drain()
-        view.allowMouseReporting = false
-        #expect(!view.followsPointerFlags)
-
-        view.allowMouseReporting = true
         #expect(view.followsPointerFlags)
+
+        view.allowMouseReporting = false
+        #expect(view.followsPointerFlags)
+
         view.removeFromSuperview()
         #expect(!view.followsPointerFlags)
     }
@@ -356,6 +603,91 @@ struct MacPointerCursorTests {
         view.feed(text: "\(esc)[?1000h")
         view.eventQueue.drain()
         #expect(NSCursor.current === NSCursor.iBeam)
+    }
+
+    @Test func cursorRectsExcludeVisibleFindBarAndLegacyScroller() throws {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        view.scrollerStyle = .legacy
+        view.feed(text: "\(esc)]22;none\(esc)\\")
+        view.eventQueue.drain()
+
+        let showFind = NSMenuItem()
+        showFind.tag = Int(NSFindPanelAction.showFindPanel.rawValue)
+        view.performFindPanelAction(showFind)
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let bar = try #require(view.subviews.first { $0 is TerminalFindBarView })
+        let scroller = try #require(view.subviews.first { $0 is NSScroller })
+        #expect(!bar.isHidden && !bar.frame.isEmpty)
+        #expect(!scroller.isHidden && !scroller.frame.isEmpty)
+
+        let rects = view.pointerCursorRects()
+        #expect(!rects.isEmpty)
+        for rect in rects {
+            #expect(rect.intersection(bar.frame).isEmpty)
+            #expect(rect.intersection(scroller.frame).isEmpty)
+        }
+        // A point over the terminal text area is covered by one of the cursor rects.
+        let textPoint = CGPoint(x: 10, y: 10)
+        #expect(rects.contains { $0.contains(textPoint) })
+    }
+
+    @Test func cursorRectsCoverCoreGraphicsCaretView() throws {
+        let view = makeView()
+        try view.setUseMetal(false)
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        view.feed(text: "hello\(esc)]22;none\(esc)\\")
+        view.eventQueue.drain()
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let caret = try #require(view.caretView)
+        #expect(caret.superview === view)
+        #expect(!caret.isHidden && !caret.frame.isEmpty)
+
+        let caretCenter = CGPoint(x: caret.frame.midX, y: caret.frame.midY)
+        let rects = view.pointerCursorRects()
+        #expect(rects.contains { $0.contains(caretCenter) })
+    }
+
+    @Test func resignKeyClearsStuckSelectionDragAndRestoresOsc22Cursor() throws {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        view.feed(text: "hello world\(esc)]22;none\(esc)\\")
+        view.eventQueue.drain()
+        let hidden = view.pointerCursor(modifiers: [])
+
+        let start = CGPoint(x: 20, y: view.frame.height - 20)
+        let moved = CGPoint(x: 120, y: view.frame.height - 20)
+        let down = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: start, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+            clickCount: 1, pressure: 1))
+        let drag = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: moved, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 2,
+            clickCount: 1, pressure: 1))
+
+        view.mouseDown(with: down)
+        view.mouseDragged(with: drag)
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.iBeam)
+
+        // Simulate lost mouseUp when the window resigns key status.
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+        #expect(view.pointerCursor(modifiers: []) === hidden)
+        #expect(NSCursor.current === hidden)
     }
 }
 #endif

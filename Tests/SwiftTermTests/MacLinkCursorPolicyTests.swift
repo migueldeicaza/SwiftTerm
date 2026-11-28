@@ -62,6 +62,25 @@ struct MacLinkCursorPolicyTests {
         #expect(view.pointerCursor(at: point, modifiers: .command) === NSCursor.iBeam)
         #expect(view.linkHighlightRange == nil)
     }
+
+    @Test func osc22NoneAndSelectionDragCoexistWithLinkCursor() throws {
+        let view = TerminalView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+        view.feed(text: "https://example.com/path\u{1b}]22;none\u{1b}\\")
+        let cell = try #require(view.cellDimension)
+        let point = NSPoint(x: cell.width * 2, y: view.bounds.maxY - cell.height / 2)
+        let hidden = view.pointerCursor(modifiers: [])
+
+        // In default hoverWithModifier mode, OSC 22 none stays hidden without Command,
+        // and shows pointingHand when Command makes a click open the link.
+        view.linkHighlightMode = .hoverWithModifier
+        #expect(view.pointerCursor(at: point, modifiers: []) === hidden)
+        #expect(view.pointerCursor(at: point, modifiers: .command) === NSCursor.pointingHand)
+
+        // During an active local selection drag, the selection cursor wins over link hover.
+        view.didSelectionDrag = true
+        #expect(view.pointerCursor(at: point, modifiers: .command) === NSCursor.iBeam)
+        view.didSelectionDrag = false
+    }
 }
 
 /// Opens local files itself, as a host that resolves them on a remote host

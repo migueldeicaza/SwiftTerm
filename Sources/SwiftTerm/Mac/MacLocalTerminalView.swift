@@ -574,6 +574,7 @@ open class LocalProcessTerminalView: TerminalView, TerminalViewDelegate {
 
     open func processTerminated(_ source: LocalProcess, exitCode: Int32?) {
         programStatusProcessExited()
+        resetMousePointerShapes()
         processDelegate?.processTerminated(source: self, exitCode: exitCode)
     }
 
