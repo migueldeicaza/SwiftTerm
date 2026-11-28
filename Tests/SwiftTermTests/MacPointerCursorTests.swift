@@ -527,6 +527,35 @@ struct MacPointerCursorTests {
         #expect(NSCursor.current === NSCursor.arrow)
     }
 
+    @Test func movingOntoTheFindBarRemovesTheHoverUnderline() throws {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer { window.orderOut(nil) }
+        view.linkHighlightMode = .hover
+        view.feed(text: "https://example.com/path")
+        let cell = try #require(view.cellDimension)
+        let link = view.convert(CGPoint(x: cell.width * 2, y: view.bounds.maxY - cell.height / 2), to: nil)
+        view.mouseMoved(with: try mouseMove(to: link, in: window))
+        #expect(view.linkHighlightRange != nil)
+
+        let showFind = NSMenuItem()
+        showFind.tag = Int(NSFindPanelAction.showFindPanel.rawValue)
+        view.performFindPanelAction(showFind)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let bar = try #require(view.subviews.first { $0 is TerminalFindBarView })
+        let field = try #require(searchField(in: bar))
+        let center = field.convert(CGPoint(x: field.bounds.midX, y: field.bounds.midY), to: nil)
+        view.mouseMoved(with: try mouseMove(to: center, in: window))
+        #expect(view.linkHighlightRange == nil)
+    }
+
+    private func mouseMove(to location: CGPoint, in window: NSWindow) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(
+            with: .mouseMoved, location: location, modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 1, clickCount: 0, pressure: 0))
+    }
+
     @Test func shiftOverComposedTextShowsTheIBeam() throws {
         let view = makeView()
         let window = showInWindow(view)

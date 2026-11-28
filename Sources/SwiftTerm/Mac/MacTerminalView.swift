@@ -2064,7 +2064,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     
     public override func cursorUpdate(with event: NSEvent)
     {
-        setPointer()
+        setPointer(at: convert(event.locationInWindow, from: nil))
     }
 
     /// The pointer shown over the terminal while `modifiers` are held, in
@@ -2088,6 +2088,13 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// on the main thread, so it must not take the terminal lock, and it must
     /// return shared cursors such as `NSCursor.arrow`, since the view compares
     /// them by identity to skip work when nothing changed.
+    ///
+    /// Over a link that a click can open, the view shows the pointing hand in
+    /// place of this pointer, except during an active local selection drag.
+    /// The view finds the link itself, with the terminal lock, after it calls
+    /// this method, so an override does not do that check. To change which
+    /// links show the hand, override
+    /// ``pointerShowsHand(overLink:isExplicit:)``.
     ///
     /// The view refreshes the pointer on `.flagsChanged` while it is active in
     /// a window. An override whose pointer depends on other state calls
@@ -2346,16 +2353,97 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 
     /// Reads the keys held now unless given, since an event's flags can miss a
     /// Shift held since before the cursor update AppKit sends after a rect change.
-    private func setPointer(modifiers: NSEvent.ModifierFlags? = nil) {
-        let modifiers = modifiers ?? heldModifierFlags()
+    /// Over a subview that shows its own pointer, such as the find bar, it
+    /// leaves the pointer alone and removes the hover underline, since the
+    /// pointer is no longer over the link.
+    private func setPointer(at point: NSPoint, modifiers: NSEvent.ModifierFlags? = nil) {
+        guard let hit = hitTest(convert(point, to: superview)), isTerminalPointerView(hit) else {
+            clearHoverLink()
+            pointerLinkDecision = nil
+            return
+        }
         // AppKit calls cursorUpdate on every mouse move over the view and on every display
         // cycle that re-evaluates cursor rects. With a customized pointer (size or
         // colour in Accessibility settings) each set() re-renders the cursor image,
         // so setting the cursor that is already current is expensive. Skip it.
-        let cursor = pointerCursor(modifiers: modifiers)
+        let cursor = pointerCursor(at: point, modifiers: modifiers ?? heldModifierFlags())
         if NSCursor.current != cursor {
             cursor.set()
         }
+    }
+
+    /// The default policy's last answer for the link under the pointer, so
+    /// that the check does not run again on each mouse move over that link.
+    private var pointerLinkDecision: (link: String, explicit: Bool, directory: String?,
+                                      resolvesAgainstShell: Bool, allowed: Bool)?
+
+    func pointerCursor(at point: NSPoint, modifiers: NSEvent.ModifierFlags) -> NSCursor {
+        let cursor = pointerCursor(modifiers: modifiers)
+        guard !didSelectionDrag, !optionDragIsLocal,
+              visibleRect.contains(point),
+              point.x < getEffectiveWidth(size: bounds.size) else {
+            pointerLinkDecision = nil
+            return cursor
+        }
+        let hit = calculateMouseHit(at: point).grid
+        let command = modifiers.contains(.command)
+        let link: (link: String, params: [String: String], isExplicit: Bool)?
+        switch updateHoverLink(at: hit, commandOverride: command) {
+        case .looked(let match):
+            // Use the match of the hover update: the implicit-link regex
+            // runs at most once for each pointer update.
+            link = match.flatMap { match in
+                withTerminal { _ in
+                    linkVisibleForClick(match: match, hasCommandModifier: command)
+                        ? resolvedLinkLocked(match: match, at: hit) : nil
+                }
+            }
+        case .skipped:
+            // No hover underline, so an implicit link cannot be visible:
+            // linkForClick looks up explicit links only.
+            link = linkForClick(at: hit, hasCommandModifier: command)
+        }
+        guard let link else {
+            pointerLinkDecision = nil
+            return cursor
+        }
+        // A click does nothing on an OSC 8 link while OSC 8 links are off.
+        guard allowsLink(isExplicit: link.isExplicit) else { return cursor }
+        return pointerShowsHand(overLink: link.link, isExplicit: link.isExplicit) ? .pointingHand : cursor
+    }
+
+    /// Whether the pointing hand shows over `link`, a link that a click on it
+    /// activates now. When it returns false, the view shows the pointer of
+    /// ``pointerCursor(modifiers:)``.
+    ///
+    /// The default asks SwiftTerm's default opening policy, and returns false
+    /// for a link that the policy blocks, such as a local file that does not
+    /// exist. Override it when the delegate's `requestOpenLink` opens links
+    /// that the default policy blocks, for example paths on a remote host.
+    /// Return true for those links, and call `super` for the others.
+    ///
+    /// The view calls it on the main thread, outside the terminal lock, on
+    /// each pointer update over a link, so it must be fast. It changes only
+    /// the pointer: a click still sends the link to `requestOpenLink`.
+    ///
+    /// - Parameters:
+    ///   - link: The target as the terminal output has it: the OSC 8 URI, or
+    ///     the text of a detected link.
+    ///   - isExplicit: True for an OSC 8 link, false for a detected link.
+    open func pointerShowsHand(overLink link: String, isExplicit: Bool) -> Bool {
+        let directory = withTerminal { $0.hostCurrentDirectory }
+        if let cached = pointerLinkDecision, cached.link == link, cached.explicit == isExplicit,
+           cached.directory == directory, cached.resolvesAgainstShell == resolvesLinksAgainstShellDirectory {
+            return cached.allowed
+        }
+
+        // Keep the answer while the pointer stays on the link. Opening the
+        // link checks it again.
+        let target = linkTarget(link, isExplicit: isExplicit)
+        let allowed: Bool
+        if case .deny = target.decision { allowed = false } else { allowed = true }
+        pointerLinkDecision = (link, isExplicit, directory, resolvesLinksAgainstShellDirectory, allowed)
+        return allowed
     }
 
     /// The cursor the rect was last built with, so that a change of the rule
@@ -2464,8 +2552,8 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         if pointerCursor(modifiers: []) != cursorRectPointer {
             window.invalidateCursorRects(for: self)
         }
-        if pointerIsOver(window) {
-            setPointer(modifiers: modifiers)
+        if let point = pointerLocation(over: window) {
+            setPointer(at: point, modifiers: modifiers)
         }
     }
 
@@ -2479,40 +2567,42 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             window.invalidateCursorRects(for: self)
         }
         guard window.windowNumber == topmostWindowNumber,
-              pointerIsOver(window, locationInWindow: window.convertPoint(fromScreen: screenLocation)) else {
+              let point = pointerLocation(
+                over: window,
+                locationInWindow: window.convertPoint(fromScreen: screenLocation)
+              ) else {
             return
         }
-        setPointer(modifiers: modifiers)
+        setPointer(at: point, modifiers: modifiers)
     }
 
-    /// Whether the pointer is over this view's text where it shows: a visible
-    /// window, no hidden ancestor, and no other window or view above it at that
-    /// point, the view's own subviews included, such as the find bar, whose
-    /// fields show their own pointer. The Metal surface and the overlay of
-    /// composed text count as the text.
-    private func pointerIsOver(_ window: NSWindow) -> Bool {
+    /// The pointer location over terminal text in the topmost window.
+    /// Find controls supply their own pointer; Metal, the caret, and composed
+    /// text count as terminal text.
+    private func pointerLocation(over window: NSWindow) -> NSPoint? {
         guard let location = pointerLocationInTopmostWindow(window) else {
-            return false
+            return nil
         }
-        return pointerIsOver(window, locationInWindow: location)
+        return pointerLocation(over: window, locationInWindow: location)
     }
 
-    private func pointerIsOver(_ window: NSWindow, locationInWindow location: NSPoint) -> Bool {
+    private func pointerLocation(over window: NSWindow, locationInWindow location: NSPoint) -> NSPoint? {
         guard window.isVisible, !isHiddenOrHasHiddenAncestor,
               let contentView = window.contentView else {
-            return false
+            return nil
         }
         let point = contentView.superview?.convert(location, from: nil) ?? location
-        guard let hit = contentView.hitTest(point) else { return false }
-        if hit === self || hit === markedTextOverlay {
-            return true
-        }
+        guard let hit = contentView.hitTest(point), isTerminalPointerView(hit) else { return nil }
+        return convert(location, from: nil)
+    }
+
+    private func isTerminalPointerView(_ hit: NSView) -> Bool {
+        if hit === self || hit === markedTextOverlay || hit === caretView { return true }
 #if canImport(MetalKit)
-        if let metalView, hit === metalView {
-            return true
-        }
-#endif
+        return hit === metalView
+#else
         return false
+#endif
     }
     
     func makeFirstResponder ()
@@ -2626,13 +2716,13 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     func startTracking ()
     {
         if tracking == nil {
-            var options: NSTrackingArea.Options = [.activeAlways, .mouseEnteredAndExited]
+            var options: NSTrackingArea.Options = [.activeAlways, .mouseEnteredAndExited, .cursorUpdate, .inVisibleRect]
             if #available(macOS 26, *) {
                 // See the Tahoe WindowServer workaround above.
             } else {
                 options.insert(.mouseMoved)
             }
-            tracking = NSTrackingArea (rect: frame, options: options, owner: self, userInfo: [:])
+            tracking = NSTrackingArea (rect: .zero, options: options, owner: self, userInfo: [:])
             addTrackingArea(tracking!)
         }
         startWindowMouseMovedFallback()
@@ -2695,7 +2785,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         if commandActive {
             return true
         }
-        if linkHighlightMode == .hover {
+        if linkHighlightMode == .hover || linkHighlightMode == .always {
             return true
         }
         if linkHighlightMode == .hoverWithModifier && commandActive {
@@ -2779,9 +2869,11 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
         keyboardRouter.flagsChanged(event)
         super.flagsChanged(with: event)
+        refreshPointer(modifiers: event.modifierFlags)
     }
     
     public override func mouseExited(with event: NSEvent) {
+        pointerLinkDecision = nil
         turnOffUrlPreview()
         if linkHighlightMode == .hover || linkHighlightMode == .hoverWithModifier {
             let oldRange = linkHighlightRange
@@ -4343,27 +4435,23 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
-    func updateHoverLink(at position: Position, commandOverride: Bool? = nil)
+    /// The result of a hover update: `.skipped` when the highlight mode does
+    /// not underline links under the pointer now, otherwise the match that the
+    /// update found, so that the caller does not look up the link again.
+    enum HoverLinkLookup {
+        case skipped
+        case looked(Terminal.LinkMatch?)
+    }
+
+    @discardableResult
+    func updateHoverLink(at position: Position, commandOverride: Bool? = nil) -> HoverLinkLookup
     {
         let hoverModes: [LinkHighlightMode] = [.hover, .hoverWithModifier]
-        guard hoverModes.contains(linkHighlightMode) else {
-            if linkHighlightRange != nil {
-                let oldRange = linkHighlightRange
-                linkHighlightRange = nil
-                invalidateLinkHighlight(oldRange: oldRange, newRange: nil)
-                frameDriver.markDirty()
-            }
-            return
-        }
         let effectiveCommandActive = commandOverride ?? commandActive
-        if linkHighlightMode == .hoverWithModifier && !effectiveCommandActive {
-            if linkHighlightRange != nil {
-                let oldRange = linkHighlightRange
-                linkHighlightRange = nil
-                invalidateLinkHighlight(oldRange: oldRange, newRange: nil)
-                frameDriver.markDirty()
-            }
-            return
+        guard hoverModes.contains(linkHighlightMode),
+              linkHighlightMode != .hoverWithModifier || effectiveCommandActive else {
+            clearHoverLink()
+            return .skipped
         }
         let match = withTerminal { terminal in
             terminal.linkMatch(at: .buffer(position), mode: .explicitAndImplicit)
@@ -4375,6 +4463,17 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             invalidateLinkHighlight(oldRange: oldRange, newRange: newRange)
             frameDriver.markDirty()
         }
+        return .looked(match)
+    }
+
+    /// Removes the hover underline, if there is one.
+    func clearHoverLink()
+    {
+        guard linkHighlightRange != nil else { return }
+        let oldRange = linkHighlightRange
+        linkHighlightRange = nil
+        invalidateLinkHighlight(oldRange: oldRange, newRange: nil)
+        frameDriver.markDirty()
     }
 
     func currentMouseHit() -> Position?
@@ -4387,14 +4486,14 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     }
     
     public override func mouseMoved(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
         if #available(macOS 26, *) {
             // On macOS 26 movement arrives via `acceptsMouseMovedEvents`, which delivers
             // to the first responder regardless of the pointer's location. Ignore moves
             // outside our bounds so we do not report cells the pointer is not over.
-            let point = convert(event.locationInWindow, from: nil)
             if !bounds.contains(point) { return }
         }
-        let hit = calculateMouseHit(with: event)
+        let hit = calculateMouseHit(at: point)
         if commandActive {
             if let payload = getPayload(for: event) as? String {
                 previewUrl (payload: payload)
@@ -4403,7 +4502,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             }
             reportLink(at: hit.grid)
         }
-        updateHoverLink(at: hit.grid)
+        setPointer(at: point, modifiers: event.modifierFlags)
         
         if withTerminal({ $0.mouseMode.sendMotionEvent() }) {
             let flags = encodeMouseEvent(with: event, overwriteRelease: true)
