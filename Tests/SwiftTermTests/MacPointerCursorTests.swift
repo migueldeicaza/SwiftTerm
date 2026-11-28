@@ -30,6 +30,38 @@ struct MacPointerCursorTests {
         #expect(view.pointerCursor(modifiers: []) === NSCursor.iBeam)
     }
 
+    @Test func all35ShapesMapToStableCachedCursors() {
+        let view = makeView()
+        #expect(MousePointerShape.allCases.count == 35)
+        for shape in MousePointerShape.allCases {
+            view.feed(text: "\(esc)]22;\(shape.rawValue)\(esc)\\")
+            #expect(view.currentMousePointerShape == shape)
+            let first = view.pointerCursor(modifiers: [])
+            let second = view.pointerCursor(modifiers: [])
+            #expect(first === second)
+            #expect(first.image.size.width > 0 && first.image.size.height > 0)
+        }
+        // Verify key standard system cursor mappings.
+        view.feed(text: "\(esc)]22;default\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.arrow)
+        view.feed(text: "\(esc)]22;context-menu\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.contextualMenu)
+        view.feed(text: "\(esc)]22;alias\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.dragLink)
+        view.feed(text: "\(esc)]22;copy\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.dragCopy)
+        view.feed(text: "\(esc)]22;grab\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.openHand)
+        view.feed(text: "\(esc)]22;grabbing\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.closedHand)
+        view.feed(text: "\(esc)]22;vertical-text\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.iBeamCursorForVerticalLayout)
+        view.feed(text: "\(esc)]22;not-allowed\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.operationNotAllowed)
+        view.feed(text: "\(esc)]22;no-drop\(esc)\\")
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.operationNotAllowed)
+    }
+
     @Test func osc22SelectsShapesAndRestoresThemWithoutMouseTracking() throws {
         let view = makeView()
         view.feed(text: "\(esc)]22;pointer\(esc)\\")
