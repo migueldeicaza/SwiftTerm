@@ -197,6 +197,111 @@ struct MacPointerCursorTests {
         #expect(NSCursor.current === NSCursor.arrow)
     }
 
+    @Test func shiftRevealsIBeamOverOsc22WithoutTrackingAndFollowsFlags() {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        view.feed(text: "\(esc)]22;none\(esc)\\")
+        view.eventQueue.drain()
+        let hidden = view.pointerCursor(modifiers: [])
+        #expect(view.followsPointerFlags)
+        #expect(view.pointerCursor(modifiers: .shift) === NSCursor.iBeam)
+
+        view.refreshPointer(modifiers: .shift)
+        #expect(NSCursor.current === NSCursor.iBeam)
+        view.refreshPointer(modifiers: [])
+        #expect(NSCursor.current === hidden)
+
+        view.feed(text: "\(esc)]22;\(esc)\\")
+        view.eventQueue.drain()
+        #expect(!view.followsPointerFlags)
+    }
+
+    @Test func plainClickDoesNotFlashIBeamButSelectionDragDoes() throws {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        view.feed(text: "hello world\r\nsecond line\(esc)]22;none\(esc)\\")
+        view.eventQueue.drain()
+        let hidden = view.pointerCursor(modifiers: [])
+        #expect(NSCursor.current === hidden)
+
+        let start = CGPoint(x: 20, y: view.frame.height - 20)
+        let moved = CGPoint(x: 120, y: view.frame.height - 20)
+        let down = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: start, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+            clickCount: 1, pressure: 1))
+        let drag = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: moved, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 2,
+            clickCount: 1, pressure: 1))
+        let up = try #require(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: moved, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 3,
+            clickCount: 1, pressure: 0))
+
+        // Plain mouseDown without crossing drag threshold keeps hidden cursor.
+        view.mouseDown(with: down)
+        #expect(view.pointerCursor(modifiers: []) === hidden)
+        #expect(NSCursor.current === hidden)
+
+        // Crossing drag threshold reveals I-beam.
+        view.mouseDragged(with: drag)
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.iBeam)
+        #expect(NSCursor.current === NSCursor.iBeam)
+
+        // mouseUp returns to hidden cursor.
+        view.mouseUp(with: up)
+        #expect(view.pointerCursor(modifiers: []) === hidden)
+        #expect(NSCursor.current === hidden)
+    }
+
+    @Test func optionDragDuringTrackingPromotesToLocalCrosshairAndRestoresOsc22() throws {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        view.feed(text: "0123456789\r\nabcdefghij\(esc)[?1003h\(esc)[?1006h\(esc)]22;none\(esc)\\")
+        view.eventQueue.drain()
+        let hidden = view.pointerCursor(modifiers: [])
+        #expect(NSCursor.current === hidden)
+
+        let start = CGPoint(x: 20, y: view.frame.height - 20)
+        let moved = CGPoint(x: 120, y: view.frame.height - 40)
+        let down = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: start, modifierFlags: .option, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+            clickCount: 1, pressure: 1))
+        let drag = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: moved, modifierFlags: .option, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 2,
+            clickCount: 1, pressure: 1))
+        let up = try #require(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: moved, modifierFlags: .option, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 3,
+            clickCount: 1, pressure: 0))
+
+        view.mouseDown(with: down)
+        #expect(view.pointerCursor(modifiers: []) === hidden)
+
+        view.mouseDragged(with: drag)
+        #expect(view.pointerCursor(modifiers: []) === NSCursor.crosshair)
+        #expect(NSCursor.current === NSCursor.crosshair)
+
+        view.mouseUp(with: up)
+        #expect(view.pointerCursor(modifiers: []) === hidden)
+        #expect(NSCursor.current === hidden)
+    }
+
     @Test func mouseModeChangeUpdatesThePointerAtOnce() {
         let view = makeView()
         let window = showInWindow(view)

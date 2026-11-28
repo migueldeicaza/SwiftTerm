@@ -2060,28 +2060,41 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         setPointer()
     }
 
-    /// The pointer shown over the terminal while `modifiers` are held: the
-    /// arrow while the application receives the mouse, as other terminals do,
-    /// and the I-beam for selecting text otherwise, including while Shift
-    /// bypasses mouse reporting. The cursor rect asks for it with no modifiers.
+    /// The pointer shown over the terminal while `modifiers` are held, in
+    /// priority order:
+    ///
+    /// 1. An active local selection drag: the crosshair for a block selection
+    ///    and the I-beam for a stream selection.
+    /// 2. Shift when mouse reporting is off or Shift bypasses mouse reporting:
+    ///    the I-beam, revealing the pointer over an OSC 22 shape such as `none`.
+    /// 3. The active screen's OSC 22 pointer shape, if set.
+    /// 4. The default fallback: the arrow while the application receives the
+    ///    mouse, and the I-beam otherwise.
+    ///
+    /// The cursor rect asks for it with no modifiers.
     ///
     /// Override it to show another pointer. AppKit's cursor callbacks call it
     /// on the main thread, so it must not take the terminal lock, and it must
     /// return shared cursors such as `NSCursor.arrow`, since the view compares
     /// them by identity to skip work when nothing changed.
     ///
-    /// The view refreshes the pointer when a modifier changes only while the
-    /// application receives the mouse. An override that uses `modifiers` while
-    /// mouse reporting is off, such as a pointing hand while Command is held
-    /// over a link, calls ``refreshPointer(modifiers:)`` to apply it before the
-    /// next mouse move. AppKit sends `flagsChanged(with:)` only to the first
-    /// responder, so an override of it covers only the focused view. To cover
-    /// every view, as with split panes, use a local `NSEvent` monitor for
-    /// `.flagsChanged`, as the view does while the application receives the mouse.
+    /// The view refreshes the pointer when a modifier changes while the
+    /// application receives the mouse or an OSC 22 pointer shape is active. An
+    /// override that uses `modifiers` in other states, such as a pointing hand
+    /// while Command is held over a link, calls ``refreshPointer(modifiers:)``
+    /// to apply it before the next mouse move. AppKit sends `flagsChanged(with:)`
+    /// only to the first responder, so an override of it covers only the focused
+    /// view. To cover every view, as with split panes, use a local `NSEvent`
+    /// monitor for `.flagsChanged`.
     open func pointerCursor(modifiers: NSEvent.ModifierFlags) -> NSCursor {
+        if didSelectionDrag || optionDragIsLocal {
+            return (pressSelectsBlock || optionDragIsLocal) ? .crosshair : .iBeam
+        }
         let tracking = allowMouseReporting && currentMouseMode != .off
-        let shiftSelects = tracking && modifiers.contains(.shift) && !mouseShiftCaptureState.withLock { $0 }
-        if shiftSelects { return .iBeam }
+        let shiftBypasses = !mouseShiftCaptureState.withLock { $0 }
+        if modifiers.contains(.shift) && (!tracking || shiftBypasses) {
+            return .iBeam
+        }
         switch currentMousePointerShape {
         case .defaultShape: return .arrow
         case .text: return .iBeam
@@ -2181,7 +2194,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 
     private func updatePointerFlagsFollowing() {
         let follows = window != nil && uiShutdownState == .active
-            && allowMouseReporting && currentMouseMode != .off
+            && ((allowMouseReporting && currentMouseMode != .off) || currentMousePointerShape != nil)
         if follows {
             TerminalView.pointerFlagsViews.add(self)
         } else {
@@ -3750,6 +3763,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             // The press was the view's own, not one that the application
             // got as a mouse report.
             let pressWasLocal = pointerPressSnapshot.pressWasSemanticEligible || optionDragIsLocal
+            let wasSelectionDrag = didSelectionDrag || optionDragIsLocal
             didSelectionDrag = false
             pointerPressSnapshot.pressWasSemanticEligible = false
             pointerPressPoint = nil
@@ -3764,6 +3778,9 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             }
             if pressWasLocal {
                 endUserSelectionGesture ()
+            }
+            if wasSelectionDrag {
+                refreshPointer(modifiers: event.modifierFlags)
             }
         }
         stopSelectionAutoScrollTimer()
@@ -3888,7 +3905,11 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         if dragInfo.handled {
             return
         }
+        let wasSelectionDrag = didSelectionDrag
         didSelectionDrag = true
+        if !wasSelectionDrag {
+            refreshPointer(modifiers: event.modifierFlags)
+        }
         lastSelectionDragPoint = point
         autoScrollDelta = 0
         let screenRow = dragInfo.hit.row - dragInfo.displayYDisp
@@ -3926,7 +3947,10 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         withTerminal { terminal in
             selection.selectWordOrExpression(at: pressLocation, in: terminal.displayBuffer)
         }
-        didSelectionDrag = false
+        if didSelectionDrag {
+            didSelectionDrag = false
+            refreshPointer(modifiers: event.modifierFlags)
+        }
         stopSelectionAutoScrollTimer()
         autoScrollDelta = 0
         lastSelectionDragPoint = nil
