@@ -104,12 +104,25 @@ struct ImmutableFontReference: @unchecked Sendable {
     var value: TTFont { storage }
 }
 
+/// Immutable `CTFont` array captured once on the main actor so per-run
+/// primary-font checks do not allocate.
+struct ImmutableCTFontList: @unchecked Sendable {
+    let values: [CTFont]
+
+    @MainActor
+    init (_ fonts: [CTFont]) {
+        values = fonts.map { ImmutableFontReference($0 as TTFont).value as CTFont }
+    }
+}
+
 /// The four immutable fonts used by one frame.
 struct FrameFontSet: Sendable {
     private let normalReference: ImmutableFontReference
     private let boldReference: ImmutableFontReference
     private let italicReference: ImmutableFontReference
     private let boldItalicReference: ImmutableFontReference
+    private let unCascadedPrimaryFaces: ImmutableCTFontList
+    let cascadeSignature: UInt64
 
     @MainActor
     init (_ fonts: TerminalView.FontSet) {
@@ -117,6 +130,8 @@ struct FrameFontSet: Sendable {
         boldReference = ImmutableFontReference(fonts.bold)
         italicReference = ImmutableFontReference(fonts.italic)
         boldItalicReference = ImmutableFontReference(fonts.boldItalic)
+        unCascadedPrimaryFaces = ImmutableCTFontList(fonts.unCascadedPrimaryFaces)
+        cascadeSignature = fonts.cascadeSignature
     }
 
     var normal: TTFont { normalReference.value }
@@ -124,11 +139,17 @@ struct FrameFontSet: Sendable {
     var italic: TTFont { italicReference.value }
     var boldItalic: TTFont { boldItalicReference.value }
 
-    /// True when `font` is one of the frame's fonts; false for a font
-    /// CoreText substituted from its fallback cascade.
+    /// True when `font` is one of the frame's primary fonts (including an
+    /// un-cascaded primary face resolved from a styled face's cascade); false
+    /// for a font CoreText substituted from a fallback cascade.
     func contains (_ font: CTFont) -> Bool {
-        CFEqual(font, normal) || CFEqual(font, bold)
-            || CFEqual(font, italic) || CFEqual(font, boldItalic)
+        FontCascade.isPrimaryFace(
+            font,
+            normal: normal as CTFont,
+            bold: bold as CTFont,
+            italic: italic as CTFont,
+            boldItalic: boldItalic as CTFont,
+            unCascadedPrimaryFaces: unCascadedPrimaryFaces.values)
     }
 
     func underlinePosition () -> CGFloat {
@@ -274,6 +295,7 @@ final class FrameCaptureCache {
         let current = [view.fontSet.normal, view.fontSet.bold,
                        view.fontSet.italic, view.fontSet.boldItalic]
         if let cachedFonts,
+           cachedFonts.cascadeSignature == view.fontSet.cascadeSignature,
            sourceFonts.count == current.count,
            zip(sourceFonts, current).allSatisfy({ $0.0.isEqual($0.1) }) {
             return cachedFonts
@@ -481,6 +503,10 @@ final class CoreGraphicsRenderCache {
 
     func clearColors() {
         cgColors.removeAll(keepingCapacity: true)
+    }
+
+    func clearLines() {
+        ctLines.removeAll(keepingCapacity: true)
     }
 
     /// Only short segments are cached. They are isolated BiDi cells whose
@@ -846,6 +872,7 @@ struct SnapshotRenderContext {
         identityHasher.combine(fonts.bold.hash)
         identityHasher.combine(fonts.italic.hash)
         identityHasher.combine(fonts.boldItalic.hash)
+        identityHasher.combine(fonts.cascadeSignature)
         identityHasher.combine(glyphFallbackProvider?.cacheIdentity ?? 0)
         identityHasher.combine(effectiveForegroundColor.hash)
         identityHasher.combine(effectiveBackgroundColor.hash)
@@ -1735,6 +1762,7 @@ extension TerminalView {
         self.urlAttributes = [:]
         self.colors = Array(repeating: nil, count: 256)
         self.trueColors = [:]
+        coreGraphicsRenderCache.clearLines()
     }
     
     // This is invoked when the font changes to recompute state
@@ -3219,12 +3247,18 @@ extension CoreGraphicsPaintHost {
                                               renderingScale: 1)
     }
 
-    /// True when `font` is one of the view's fonts; false for a font
-    /// CoreText substituted from its fallback cascade.
+    /// True when `font` is one of the view's primary fonts (including an
+    /// un-cascaded primary face resolved from a styled face's cascade); false
+    /// for a font CoreText substituted from a fallback cascade.
     func isPrimaryFont (_ font: CTFont) -> Bool
     {
-        CFEqual(font, fontSet.normal) || CFEqual(font, fontSet.bold)
-            || CFEqual(font, fontSet.italic) || CFEqual(font, fontSet.boldItalic)
+        FontCascade.isPrimaryFace(
+            font,
+            normal: fontSet.normal as CTFont,
+            bold: fontSet.bold as CTFont,
+            italic: fontSet.italic as CTFont,
+            boldItalic: fontSet.boldItalic as CTFont,
+            unCascadedPrimaryFaces: fontSet.unCascadedPrimaryFaces)
     }
 
     /// Policy-aware variant for host glyph-fallback runs: applies the run's
