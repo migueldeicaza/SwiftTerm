@@ -27,6 +27,38 @@ variants on iOS, use `setFonts(normal:bold:italic:boldItalic:)`.
 
 Call `resetFontSize()` to return to the default font.
 
+### Fallback Fonts
+
+When the primary terminal font lacks a glyph (for example CJK characters, mathematical symbols, or secondary scripts), CoreText normally falls straight through to the system default cascade list. Set ``TerminalView/fallbackFonts`` to insert an ordered list of preferred fallback fonts ahead of the system cascade:
+
+```swift
+// macOS
+terminalView.font = NSFont(name: "SF Mono", size: 14)!
+terminalView.fallbackFonts = [
+    NSFont(name: "Hiragino Sans", size: 14)!,
+    NSFont(name: "Apple Symbols", size: 14)!,
+]
+
+// iOS / visionOS
+terminalView.font = UIFont(name: "Menlo", size: 14)!
+terminalView.fallbackFonts = [
+    UIFont(name: "PingFang SC", size: 14)!,
+    UIFont(name: "Apple Symbols", size: 14)!,
+]
+```
+
+``TerminalRenderView/fallbackFonts`` exposes the same property on macOS, iOS, and visionOS when drawing external frames (see <doc:ExternalRendering>).
+
+Key behaviors:
+
+- **Ordered resolution with CoreText shaping:** CoreText searches `fallbackFonts` in order before any caller-supplied `kCTFontCascadeListAttribute` on ``TerminalView/font`` and the OS default cascade list. Multi-scalar grapheme clusters (combining marks, emoji ZWJ sequences, flags, and BiDi text) continue to shape natively through CoreText on both the Core Graphics and Metal renderers.
+- **Automatic sizing and style derivation:** Each fallback font is automatically resized to match `font.pointSize`, and matching bold, italic, and bold-italic variants are derived for styled terminal cells. On styled cells, SwiftTerm checks the primary font's regular face before stepping into `fallbackFonts`, and falls back to a fallback font's regular face if it has no bold or italic variant.
+- **Preserved across font updates and zoom:** Changing `font`, calling `resetFontSize()` on macOS, or calling `setFonts(normal:bold:italic:boldItalic:)` on iOS keeps the current `fallbackFonts` and reapplies them at the new primary font's point size. Reading `font` returns your unmodified base font, and setting `fallbackFonts = []` restores the original font and any cascade list you attached to it.
+- **No terminal resize:** Cell metrics are calculated strictly from the primary font. Updating `fallbackFonts` invalidates renderer caches and redraws immediately without changing the grid dimensions or sending a resize (`SIGWINCH`).
+- **Full descriptor support:** Because `fallbackFonts` accepts `NSFont` / `UIFont` instances rather than name strings, fonts registered at runtime with `CTFontManagerRegisterFontsForURL`, variable-font instances, and fonts with custom OpenType feature settings work directly and are distinguished by their full CoreText descriptors.
+
+> Note: ``TerminalView/fallbackFonts`` complements ``TerminalView/glyphFallbackProvider``. Use `fallbackFonts` for general Unicode script and symbol fallback with standard CoreText shaping, and ``TerminalGlyphFallbackProvider`` when you need per-codepoint cell placement policies (such as ``TerminalGlyphPlacementPolicy`` for Nerd Font icons). When both are set, a glyph claimed by `glyphFallbackProvider` that is missing from the primary style face is still handled by the provider ahead of `fallbackFonts`.
+
 ## Colors
 
 ### Foreground and Background

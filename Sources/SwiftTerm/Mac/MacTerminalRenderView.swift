@@ -53,11 +53,16 @@ open class TerminalRenderView: NSView, CaretHost {
     }
 
     /// Ordered fallback fonts consulted when the primary terminal font lacks a
-    /// glyph, ahead of the system default cascade list.
+    /// glyph, ahead of any caller-supplied cascade list on ``font`` and the
+    /// system default cascade list.
     ///
-    /// Each fallback font is automatically resized to match `font.pointSize`, and
-    /// bold/italic variants are derived for styled terminal cells. Changing this
-    /// property does not change terminal cell metrics.
+    /// Each fallback font is automatically resized to match `font.pointSize`,
+    /// and bold/italic variants are derived for styled terminal cells.
+    /// `fallbackFonts` is preserved across ``font`` updates. Changing this
+    /// property invalidates caches and schedules a redraw without changing
+    /// ``cellSize`` or firing ``onGridSizeChange``.
+    ///
+    /// See ``TerminalView/fallbackFonts`` and <doc:Customization>.
     public var fallbackFonts: [NSFont] = [] {
         didSet {
             applyFallbackFontsChange()
