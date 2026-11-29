@@ -286,8 +286,8 @@ extension TerminalLinkRequest {
     ///
     /// Uses the same policy as ``openDefault(_:)``: for a request from a
     /// ``TerminalView``, this honors the view's OSC 7 directory, remote-host
-    /// rule, `resolvesLinksAgainstShellDirectory`, and `enableOsc8Hyperlinks`
-    /// (returning `false` if the view is gone). For a request created with the
+    /// rule, `resolvesLinksAgainstShellDirectory`, `localLinkResolver`, and
+    /// `enableOsc8Hyperlinks` (returning `false` if the view is gone). For a request created with the
     /// public initializer, OSC 8 targets must have a scheme and detected relative
     /// paths resolve against the current process directory.
     ///

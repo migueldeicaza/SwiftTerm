@@ -500,8 +500,9 @@ open class LocalProcessTerminalView: TerminalView, TerminalViewDelegate {
      * to check it with SwiftTerm's policy and open it. The default implementation
      * checks the link and calls ``requestOpenLink(source:link:params:)`` with
      * the approved URL.
-     * Set `usesDefaultLinkPolicyForPreview` to false to show the original
-     * target in the Command-hover preview when using your own link handling.
+     * If you open links that the default policy blocks, also override
+     * `pointerShowsHand(overLink:isExplicit:)` to return true for them, so
+     * that the pointer and the Command-hover preview agree with your handler.
      */
     open func requestOpenLink (source: TerminalView, request: TerminalLinkRequest)
     {

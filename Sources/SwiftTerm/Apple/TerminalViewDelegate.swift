@@ -94,9 +94,10 @@ public protocol TerminalViewDelegate: AnyObject {
      * of the link, for example a relative path that you resolved.
      * A later call uses the session context at that time. Resolve a relative
      * path first if it must refer to the file at click time. If your app opens
-     * the link itself, it must check the untrusted target. Set the view's
-     * `usesDefaultLinkPolicyForPreview` to false to show the original target
-     * in the macOS Command-hover preview.
+     * the link itself, it must check the untrusted target. On macOS, override
+     * the view's `pointerShowsHand(overLink:isExplicit:)` to return true for
+     * links that your app opens and the default policy blocks. The pointer and
+     * the Command-hover preview then do not show them as blocked.
      *
      * The default implementation calls ``requestOpenLink(source:link:params:)``.
      * On macOS, it checks the link first and gives that method the approved URL.

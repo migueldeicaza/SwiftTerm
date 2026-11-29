@@ -34,6 +34,11 @@ struct TerminalLinkOpeningTests {
 
     private final class CustomLinkLocalProcessView: LocalProcessTerminalView {
         var openedLinks: [String] = []
+        var showsHand: Bool?
+
+        override func pointerShowsHand(overLink link: String, isExplicit: Bool) -> Bool {
+            showsHand ?? super.pointerShowsHand(overLink: link, isExplicit: isExplicit)
+        }
 
         override func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
             openedLinks.append(request.link)
@@ -91,7 +96,7 @@ struct TerminalLinkOpeningTests {
         #expect(delegate.requests.map(\.isExplicit) == [isExplicit])
     }
 
-    @Test func customDelegatePreviewDoesNotResolveOrBlockTheLink() {
+    @Test func previewMarksTheLinksThatTheDefaultPolicyBlocks() {
         let view = TerminalView(frame: .zero)
         let delegate = Delegate()
         view.terminalDelegate = delegate
@@ -100,16 +105,11 @@ struct TerminalLinkOpeningTests {
             calls += 1
             return nil
         }
-        view.previewUrl(payload: ";report.txt")
-        #expect(calls == 1)
-        #expect(view.urlPreview?.stringValue == "report.txt (blocked)")
-        view.usesDefaultLinkPolicyForPreview = false
-        #expect(view.urlPreview == nil)
         withExtendedLifetime(delegate) {
             view.previewUrl(payload: ";report.txt")
-            #expect(view.urlPreview?.stringValue == "report.txt")
-            view.previewUrl(payload: ";src/report\u{202E}.txt")
-            #expect(view.urlPreview?.stringValue == "src/report\\u{202E}.txt")
+            // The preview asks the pointer hook, which uses the stored answer.
+            #expect(calls == 1)
+            #expect(view.urlPreview?.stringValue == "report.txt (blocked)")
             view.activateLink("report.txt", params: [:], isExplicit: true)
         }
         #expect(calls == 1)
@@ -153,17 +153,41 @@ struct TerminalLinkOpeningTests {
         #expect(view.urlPreview?.stringValue == "report.txt (blocked)")
     }
 
-    @Test func localProcessSubclassCanPreviewOriginalTargets() {
+    @Test func pointerHookChangesThePreviewVerdict() throws {
         let view = CustomLinkLocalProcessView(frame: .zero)
-        view.usesDefaultLinkPolicyForPreview = false
+        view.showsHand = true
+        var calls = 0
         view.localLinkResolver = { _, _ in
-            Issue.record("No resolution for the plain preview or custom handler")
+            calls += 1
             return nil
         }
+        // The host opens the link, so the preview shows the original target.
         view.previewUrl(payload: ";report.txt")
         #expect(view.urlPreview?.stringValue == "report.txt")
+        #expect(calls == 1)
+        view.removePreviewUrl()
+        view.previewUrl(payload: ";src/report\u{202E}.txt")
+        #expect(view.urlPreview?.stringValue == "src/report\\u{202E}.txt")
         view.activateLink("report.txt", params: [:], isExplicit: true)
         #expect(view.openedLinks == ["report.txt"])
+
+        // The host blocks a link that the default policy opens.
+        let (directory, file) = try makeTemporaryFile()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        view.localLinkResolver = { _, _ in file }
+        view.showsHand = false
+        view.previewUrl(payload: ";report.txt")
+        #expect(view.urlPreview?.stringValue == file.resolvingSymlinksInPath().path + " (blocked)")
+    }
+
+    @Test func newResolverClearsThePointerDecision() throws {
+        let (directory, file) = try makeTemporaryFile()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let view = TerminalView(frame: .zero)
+        view.localLinkResolver = { _, _ in nil }
+        #expect(!view.pointerShowsHand(overLink: "report.txt", isExplicit: false))
+        view.localLinkResolver = { _, _ in file }
+        #expect(view.pointerShowsHand(overLink: "report.txt", isExplicit: false))
     }
 
     @Test func legacyDelegateReceivesTheCheckedURL() throws {

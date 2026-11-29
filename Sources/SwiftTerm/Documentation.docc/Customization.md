@@ -285,12 +285,14 @@ When a click/tap lands on an active link, ``TerminalView`` calls
   Text that is also a URL, such as `Makefile:12`, `README:12` or `custom:123`,
   still falls back to confirmation for a custom scheme when the resolver returns nil.
   The resolver is not called for URLs, or when OSC 7 names a different host.
-  It runs on the main actor, including for the OSC 8 preview when
-  `usesDefaultLinkPolicyForPreview` is true, so it must be fast. If your
-  delegate handles links itself, set `usesDefaultLinkPolicyForPreview` to false
-  to show the original target without resolution or a blocked verdict.
-  The default preview marks blocked targets and caches resolution until it closes or
-  the resolver or shell directory changes. Filesystem changes alone do not
+  It runs on the main actor, also for the pointer over a link and for the
+  OSC 8 preview, so it must be fast. It must not call `withTerminal`, because
+  `isAllowedByDefaultPolicy(_:)` can run while the terminal lock is held.
+  If your delegate opens links that the default policy blocks, override
+  `pointerShowsHand(overLink:isExplicit:)` to return true for them. The
+  pointer then shows the hand, and the preview shows the original target
+  without a blocked mark. The pointer and the preview keep the result while
+  they stay on the link, or until the resolver or shell directory changes. Filesystem changes alone do not
   refresh it; a click always resolves and checks the target again.
 - A custom delegate can give `openDefault` a rewrite of the link. For an OSC 8
   target, a rewrite must be a URL with a scheme, such as a `file://` URL.

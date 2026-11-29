@@ -2462,7 +2462,13 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     ///
     /// The view calls it on the main thread, outside the terminal lock, on
     /// each pointer update over a link, so it must be fast. It changes only
-    /// the pointer: a click still sends the link to `requestOpenLink`.
+    /// the pointer and the preview: a click still sends the link to
+    /// `requestOpenLink`.
+    ///
+    /// The Command-hover preview of an OSC 8 link also uses it. When it returns
+    /// false, the preview marks the target "(blocked)". When it returns true
+    /// for a link that the default policy blocks, the preview shows the
+    /// original target, because the default target can be wrong.
     ///
     /// - Parameters:
     ///   - link: The target as the terminal output has it: the OSC 8 URI, or
@@ -4437,15 +4443,21 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             if let cached = urlPreviewTarget, cached.link == target, cached.directory == directory {
                 url = cached.display
             } else {
-                if usesDefaultLinkPolicyForPreview {
-                    // linkTarget takes the nonrecursive terminal lock; call outside withTerminal.
-                    let resolved = linkTarget(target, isExplicit: true)
-                    if case .deny = resolved.decision {
-                        url = resolved.displayString + " (blocked)"
-                    } else {
-                        url = resolved.displayString
-                    }
+                // linkTarget takes the nonrecursive terminal lock; call outside withTerminal.
+                let resolved = linkTarget(target, isExplicit: true)
+                let allowedByDefault: Bool
+                if case .deny = resolved.decision { allowedByDefault = false } else { allowedByDefault = true }
+                // The preview and the pointer give the same verdict. Store the
+                // default answer first, so that the default pointerShowsHand
+                // does not call the resolver again.
+                pointerLinkDecision = (target, true, directory, resolvesLinksAgainstShellDirectory, allowedByDefault)
+                if !pointerShowsHand(overLink: target, isExplicit: true) {
+                    url = resolved.displayString + " (blocked)"
+                } else if allowedByDefault {
+                    url = resolved.displayString
                 } else {
+                    // The host opens a link that the default policy blocks,
+                    // so the default target can be wrong. Show the original.
                     url = UntrustedTerminalLink(target).originalDisplayString
                 }
                 // Cache the display until the preview or session changes.
@@ -5352,12 +5364,16 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// "custom:123" can also be a URL: when you return nil for it, SwiftTerm
     /// handles it as a URL with a custom scheme.
     ///
-    /// The view calls the resolver on the main thread, including for the OSC 8
-    /// preview while the Command key is down if `usesDefaultLinkPolicyForPreview`
-    /// is true.
-    /// Keep the resolver fast and do not block.
-    /// Preview resolution is cached until it closes or the resolver or shell
-    /// directory changes. Clicks always resolve and check the file again.
+    /// The view calls the resolver on the main thread: on a click, from
+    /// `TerminalLinkRequest.isAllowedByDefaultPolicy(_:)`, and from the default
+    /// ``pointerShowsHand(overLink:isExplicit:)``. The last one runs when the
+    /// pointer moves onto a detected link while the Command key is down, and
+    /// for the OSC 8 preview. Keep the resolver fast and do not block. Do not
+    /// call `withTerminal` or `getTerminal()` from it: a host that calls
+    /// `isAllowedByDefaultPolicy(_:)` from a callback can hold the terminal lock.
+    /// The pointer and the preview keep the result while they stay on the link,
+    /// or until the resolver or shell directory changes. Clicks always resolve
+    /// and check the file again.
     /// To resolve a path with an async step, implement
     /// `requestOpenLink(source:request:)` and call `request.openDefault(_:)` later.
     @MainActor
@@ -5366,19 +5382,6 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             removePreviewUrl()
             pointerLinkDecision = nil
             refreshPointer()
-        }
-    }
-
-    /// Whether the Command-hover preview of an OSC 8 link shows the target
-    /// and blocked status from SwiftTerm's default opening policy. The default
-    /// is true. Set this to false if your link handler opens links itself to
-    /// show their original targets without resolving them or applying a verdict.
-    /// This setting applies only to previews.
-    public var usesDefaultLinkPolicyForPreview = true {
-        didSet {
-            if usesDefaultLinkPolicyForPreview != oldValue {
-                removePreviewUrl()
-            }
         }
     }
 }
