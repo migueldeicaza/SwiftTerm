@@ -124,43 +124,43 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         let bold: UIFont
         let italic: UIFont
         let boldItalic: UIFont
+        let baseNormal: UIFont
+        let baseBold: UIFont
+        let baseItalic: UIFont
+        let baseBoldItalic: UIFont
+        let unCascadedPrimaryFaces: [CTFont]
+        let cascadeSignature: UInt64
         
         static var defaultFont: UIFont {
             UIFont.monospacedSystemFont (ofSize: 12, weight: .regular)
         }
         
-        public init(font baseFont: UIFont) {
-            self.normal = baseFont
-            if let boldDescriptor = baseFont.fontDescriptor.withSymbolicTraits ([.traitBold]) {
-                self.bold = UIFont (descriptor: boldDescriptor, size: 0)
-            } else {
-                self.bold = baseFont
-            }
-            
-            if let italicDescriptor = baseFont.fontDescriptor.withSymbolicTraits ([.traitItalic]) {
-                self.italic = UIFont (descriptor: italicDescriptor, size: 0)
-            } else {
-                self.italic = baseFont
-            }
-            
-            if let boldItalicDescriptor = baseFont.fontDescriptor.withSymbolicTraits ([.traitItalic, .traitBold]) {
-                self.boldItalic = UIFont (descriptor: boldItalicDescriptor, size: 0)
-            } else {
-                if self.italic != baseFont {
-                    self.boldItalic = self.italic
-                } else if self.bold != baseFont {
-                    self.boldItalic = self.bold
-                } else {
-                    self.boldItalic = baseFont
-                }
-            }
+        public init(font baseFont: UIFont, fallbackFonts: [UIFont] = []) {
+            let resolved = FontCascade.buildFaces(from: baseFont, fallbackFonts: fallbackFonts)
+            self.baseNormal = resolved.baseNormal
+            self.baseBold = resolved.baseBold
+            self.baseItalic = resolved.baseItalic
+            self.baseBoldItalic = resolved.baseBoldItalic
+            self.normal = resolved.normal
+            self.bold = resolved.bold
+            self.italic = resolved.italic
+            self.boldItalic = resolved.boldItalic
+            self.unCascadedPrimaryFaces = resolved.unCascadedPrimaryFaces
+            self.cascadeSignature = resolved.cascadeSignature
         }
         
-        public init (normal: UIFont, bold: UIFont, italic: UIFont, boldItalic: UIFont) {
-            self.normal = normal
-            self.bold = bold
-            self.italic = italic
-            self.boldItalic = boldItalic
+        public init (normal: UIFont, bold: UIFont, italic: UIFont, boldItalic: UIFont, fallbackFonts: [UIFont] = []) {
+            let resolved = FontCascade.buildFaces(normal: normal, bold: bold, italic: italic, boldItalic: boldItalic, fallbackFonts: fallbackFonts)
+            self.baseNormal = resolved.baseNormal
+            self.baseBold = resolved.baseBold
+            self.baseItalic = resolved.baseItalic
+            self.baseBoldItalic = resolved.baseBoldItalic
+            self.normal = resolved.normal
+            self.bold = resolved.bold
+            self.italic = resolved.italic
+            self.boldItalic = resolved.boldItalic
+            self.unCascadedPrimaryFaces = resolved.unCascadedPrimaryFaces
+            self.cascadeSignature = resolved.cascadeSignature
         }
         
         // Expected by the shared rendering code
@@ -510,13 +510,46 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// API instead
     public var font: UIFont {
         get {
-            return fontSet.normal
+            return fontSet.baseNormal
         }
         set {
-            fontSet = FontSet (font: newValue)
+            fontSet = FontSet (font: newValue, fallbackFonts: fallbackFonts)
             resetFont()
             selectNone()
         }
+    }
+
+    /// Ordered fallback fonts consulted when the primary terminal font lacks a
+    /// glyph, ahead of any caller-supplied cascade list on ``font`` and the
+    /// system default cascade list.
+    ///
+    /// Each fallback font is automatically resized to match `font.pointSize`,
+    /// and bold/italic variants are derived for styled terminal cells.
+    /// `fallbackFonts` is preserved across ``font`` changes and
+    /// ``setFonts(normal:bold:italic:boldItalic:)``. Changing this property
+    /// invalidates renderer caches and triggers a redraw without altering
+    /// terminal cell metrics or grid dimensions.
+    ///
+    /// For per-codepoint symbol placement policies (such as Nerd Font icons),
+    /// see ``glyphFallbackProvider``. For full details, see <doc:Customization>.
+    public var fallbackFonts: [UIFont] = [] {
+        didSet {
+            applyFallbackFontsChange()
+        }
+    }
+
+    private func applyFallbackFontsChange () {
+        fontSet = FontSet (normal: fontSet.baseNormal,
+                           bold: fontSet.baseBold,
+                           italic: fontSet.baseItalic,
+                           boldItalic: fontSet.baseBoldItalic,
+                           fallbackFonts: fallbackFonts)
+        resetCaches ()
+        if terminal != nil {
+            withTerminal { $0.updateFullScreen () }
+        }
+        invalidateTerminalContents ()
+        setNeedsDisplay (bounds)
     }
     
     /// Sets the various fonts to be used by the terminal to render text, their size is ignored
@@ -526,7 +559,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     ///  - italic: The font used for italic text
     ///  - boldItalic: The font used for text that is both bold and italic.
     public func setFonts (normal: UIFont, bold: UIFont, italic: UIFont, boldItalic: UIFont) {
-        fontSet = FontSet (normal: normal, bold: bold, italic: italic, boldItalic: boldItalic)
+        fontSet = FontSet (normal: normal, bold: bold, italic: italic, boldItalic: boldItalic, fallbackFonts: fallbackFonts)
         resetFont ()
         selectNone ()
     }

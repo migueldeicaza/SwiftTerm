@@ -145,8 +145,9 @@ filled and blinks only when `hasFocus` is true. Call `resetCaretBlink()` when
 the user types, so that the caret stays visible.
 
 The view has the appearance properties of `TerminalView`, for example `font`,
-`lineSpacing`, `nativeForegroundColor`, `nativeBackgroundColor`, `caretColor`,
-`minimumContrastRatio` and `bidiHostPolicy`. Call `setUseMetal(_:)` to draw
+``TerminalRenderView/fallbackFonts``, `lineSpacing`, `nativeForegroundColor`,
+`nativeBackgroundColor`, `caretColor`, `minimumContrastRatio` and
+`bidiHostPolicy` (see <doc:Customization> for font fallback details). Call `setUseMetal(_:)` to draw
 with the Metal renderer. If the device has no Metal support, the method
 throws ``MetalError`` and the view continues with Core Graphics. With Metal,
 `metalTextBlending` selects how glyph coverage is blended, as described in

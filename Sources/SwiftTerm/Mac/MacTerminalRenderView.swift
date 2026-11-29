@@ -50,10 +50,27 @@ open class TerminalRenderView: NSView, CaretHost {
 
     /// The font for the terminal text. Bold and italic variants come from it.
     public var font: NSFont {
-        get { fontSet.normal }
+        get { fontSet.baseNormal }
         set {
-            fontSet = TerminalView.FontSet(font: newValue)
+            fontSet = TerminalView.FontSet(font: newValue, fallbackFonts: fallbackFonts)
             updateMetrics()
+        }
+    }
+
+    /// Ordered fallback fonts consulted when the primary terminal font lacks a
+    /// glyph, ahead of any caller-supplied cascade list on ``font`` and the
+    /// system default cascade list.
+    ///
+    /// Each fallback font is automatically resized to match `font.pointSize`,
+    /// and bold/italic variants are derived for styled terminal cells.
+    /// `fallbackFonts` is preserved across ``font`` updates. Changing this
+    /// property invalidates caches and schedules a redraw without changing
+    /// ``cellSize`` or firing ``onGridSizeChange``.
+    ///
+    /// See ``TerminalView/fallbackFonts`` and <doc:Customization>.
+    public var fallbackFonts: [NSFont] = [] {
+        didSet {
+            applyFallbackFontsChange()
         }
     }
 
@@ -264,7 +281,7 @@ open class TerminalRenderView: NSView, CaretHost {
     private nonisolated let frameSignal: FrameDriverSignal
     private var caretView: CaretView!
     private var lastGrid: (columns: Int, rows: Int) = (0, 0)
-    private var cachedFonts: (source: NSFont, fonts: FrameFontSet)?
+    private var cachedFonts: (source: NSFont, cascadeSignature: UInt64, fonts: FrameFontSet)?
     private var cachedAppearance: (key: [NSColor], name: NSAppearance.Name, value: FrameAppearance)?
 
     /// Creates a view with no frame source.
@@ -378,8 +395,16 @@ open class TerminalRenderView: NSView, CaretHost {
         return CGSize(width: max(1, snappedWidth), height: max(min(snappedHeight, 8192), 1))
     }
 
+    private func applyFallbackFontsChange () {
+        fontSet = TerminalView.FontSet(font: fontSet.baseNormal, fallbackFonts: fallbackFonts)
+        cachedFonts = nil
+        coreGraphicsRenderCache.clearLines()
+        invalidateAll()
+    }
+
     private func updateMetrics () {
         cachedFonts = nil
+        coreGraphicsRenderCache.clearLines()
         cellDimension = computeCellDimension()
         caretView?.frame.size = cellDimension
         caretView?.updateCursorStyle()
@@ -395,11 +420,13 @@ open class TerminalRenderView: NSView, CaretHost {
     }
 
     func frameFonts () -> FrameFontSet {
-        if let cachedFonts, cachedFonts.source.isEqual(fontSet.normal) {
+        if let cachedFonts,
+           cachedFonts.cascadeSignature == fontSet.cascadeSignature,
+           cachedFonts.source.isEqual(fontSet.normal) {
             return cachedFonts.fonts
         }
         let fonts = FrameFontSet(fontSet)
-        cachedFonts = (fontSet.normal, fonts)
+        cachedFonts = (fontSet.normal, fontSet.cascadeSignature, fonts)
         return fonts
     }
 

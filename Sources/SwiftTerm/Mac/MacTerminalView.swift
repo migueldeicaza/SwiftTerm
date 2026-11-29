@@ -217,6 +217,9 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         let bold: NSFont
         let italic: NSFont
         let boldItalic: NSFont
+        let baseNormal: NSFont
+        let unCascadedPrimaryFaces: [CTFont]
+        let cascadeSignature: UInt64
         
         static var defaultFont: NSFont {
             if #available(macOS 10.15, *)  {
@@ -226,11 +229,15 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             }
         }
         
-        public init(font baseFont: NSFont, fontSize: CGFloat? = nil) {
-            self.normal = baseFont
-            self.bold = NSFontManager.shared.convert(baseFont, toHaveTrait: [.boldFontMask])
-            self.italic = NSFontManager.shared.convert(baseFont, toHaveTrait: [.italicFontMask])
-            self.boldItalic = NSFontManager.shared.convert(baseFont, toHaveTrait: [.italicFontMask, .boldFontMask])
+        public init(font baseFont: NSFont, fontSize: CGFloat? = nil, fallbackFonts: [NSFont] = []) {
+            let resolved = FontCascade.buildFaces(from: baseFont, fallbackFonts: fallbackFonts)
+            self.baseNormal = resolved.baseNormal
+            self.normal = resolved.normal
+            self.bold = resolved.bold
+            self.italic = resolved.italic
+            self.boldItalic = resolved.boldItalic
+            self.unCascadedPrimaryFaces = resolved.unCascadedPrimaryFaces
+            self.cascadeSignature = resolved.cascadeSignature
         }
 
         // Expected by the shared rendering code
@@ -538,7 +545,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     private var markedSelectedRange: NSRange = NSRange(location: NSNotFound, length: 0)
     private var markedTextOverlay: DictationOverlayTextView?
     /// The measured advance of each cluster the overlay has shown, for `font`.
-    private var markedTextAdvanceCache: (font: NSFont, advances: [String: CGFloat])?
+    private var markedTextAdvanceCache: (font: NSFont, cascadeSignature: UInt64, advances: [String: CGFloat])?
     /// Line 1 of the marked-text overlay, in view coordinates, for `firstRect`.
     /// It is not the caret's rect when line 1 starts on the row below the caret.
     private var markedTextFirstLineRect: NSRect?
@@ -591,13 +598,43 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// The font to use to render the terminal
     public var font: NSFont {
         get {
-            return fontSet.normal
+            return fontSet.baseNormal
         }
         set {
-            fontSet = FontSet (font: newValue)
+            fontSet = FontSet (font: newValue, fallbackFonts: fallbackFonts)
             resetFont()
             selectNone()
         }
+    }
+
+    /// Ordered fallback fonts consulted when the primary terminal font lacks a
+    /// glyph, ahead of any caller-supplied cascade list on ``font`` and the
+    /// system default cascade list.
+    ///
+    /// Each fallback font is automatically resized to match `font.pointSize`,
+    /// and bold/italic variants are derived for styled terminal cells.
+    /// `fallbackFonts` is preserved across ``font`` changes and
+    /// ``resetFontSize()``. Changing this property invalidates renderer caches
+    /// and triggers a redraw without altering terminal cell metrics or grid
+    /// dimensions.
+    ///
+    /// For per-codepoint symbol placement policies (such as Nerd Font icons),
+    /// see ``glyphFallbackProvider``. For full details, see <doc:Customization>.
+    public var fallbackFonts: [NSFont] = [] {
+        didSet {
+            applyFallbackFontsChange()
+        }
+    }
+
+    private func applyFallbackFontsChange () {
+        fontSet = FontSet (font: fontSet.baseNormal, fallbackFonts: fallbackFonts)
+        markedTextAdvanceCache = nil
+        resetCaches ()
+        if terminal != nil {
+            withTerminal { $0.updateFullScreen () }
+        }
+        invalidateTerminalContents ()
+        needsDisplay = true
     }
     
     public init(frame: CGRect, font: NSFont?) {
@@ -3063,7 +3100,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         let display = NSMutableAttributedString(attributedString: markedTextStorage)
         let fullRange = NSRange(location: 0, length: display.length)
         display.addAttributes([
-            .font: font,
+            .font: fontSet.normal,
             .foregroundColor: caretColors.foreground,
             .paragraphStyle: para,
         ], range: fullRange)
@@ -3168,7 +3205,9 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         // again, so measure each distinct cluster once. Core Text cannot measure
         // it instead: it adds spacing between Latin and CJK runs and picks other
         // fallback fonts than the overlay's text view.
-        var advances = markedTextAdvanceCache.flatMap { $0.font == font ? $0.advances : nil } ?? [:]
+        var advances = markedTextAdvanceCache.flatMap {
+            $0.cascadeSignature == fontSet.cascadeSignature && $0.font == fontSet.normal ? $0.advances : nil
+        } ?? [:]
         var firstColumns: Int?
         let string = text.string as NSString
         string.enumerateSubstrings(in: NSRange(location: 0, length: string.length),
@@ -3198,7 +3237,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                               value: CGFloat(columns) * cellWidth - advance,
                               range: range)
         }
-        markedTextAdvanceCache = (font, advances)
+        markedTextAdvanceCache = (fontSet.normal, fontSet.cascadeSignature, advances)
         return firstColumns ?? 0
     }
 
@@ -4812,7 +4851,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     {
         // Recompute metrics and redraw, but unlike the font setter do not
         // clear the active selection
-        fontSet = FontSet (font: FontSet.defaultFont)
+        fontSet = FontSet (font: FontSet.defaultFont, fallbackFonts: fallbackFonts)
         resetFont ()
     }
     

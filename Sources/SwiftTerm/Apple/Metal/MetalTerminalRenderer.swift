@@ -669,6 +669,7 @@ struct CacheSignature: Hashable {
     let cols: Int
     let fontName: String
     let fontSize: Double
+    let fontCascadeSignature: UInt64
     let isAltBuffer: Bool
     let kittyStamp: KittyCacheStamp
     let bidiHostPolicy: BidiHostPolicy
@@ -1775,6 +1776,7 @@ final class MetalTerminalRenderer {
                                        cols: snapshot.cols,
                                        fontName: context.fonts.normal.fontName,
                                        fontSize: Double(context.fonts.normal.pointSize),
+                                       fontCascadeSignature: context.fonts.cascadeSignature,
                                        isAltBuffer: snapshot.isAltBuffer,
                                        kittyStamp: kittyStamp,
                                        bidiHostPolicy: context.bidiHostPolicy,
@@ -1799,6 +1801,9 @@ final class MetalTerminalRenderer {
                 rasterFontRegistry.removeAll()
                 colorCapableRasterFonts.removeAll(keepingCapacity: true)
                 scaledFontCache.removeAll()
+            }
+            if signature.fontCascadeSignature != cacheSignature?.fontCascadeSignature {
+                shaperCache.removeAll()
             }
             if signature.fontSmoothing != cacheSignature?.fontSmoothing {
                 glyphBitmapResultCache.removeAll()
@@ -2972,7 +2977,8 @@ final class MetalTerminalRenderer {
                 let fallbackTag: UInt64 = attributes[SwiftTermGlyphPolicyKey] != nil
                     ? UInt64(bitPattern: Int64(ObjectIdentifier(runFont).hashValue)) : 0
                 guard let shaped = shaperCache.shape(text: text, font: runFont as CTFont,
-                                                     fallbackTag: fallbackTag) else {
+                                                     fallbackTag: fallbackTag,
+                                                     cascadeSignature: context.fonts.cascadeSignature) else {
                     return
                 }
                 shapedRuns.append(ShapedRun(attributes: attributes,
@@ -3714,7 +3720,7 @@ final class MetalTerminalRenderer {
         }
     }
 
-    private struct ShaperKey: Hashable {
+    struct ShaperKey: Hashable {
         let fontName: String
         let fontSize: CGFloat
         let text: String
@@ -3722,16 +3728,19 @@ final class MetalTerminalRenderer {
         /// size but are different fonts (for example after the host reloads
         /// its font and bumps the provider generation). 0 for ordinary runs.
         let fallbackTag: UInt64
+        /// Distinguishes fonts with the same PostScript name and size that
+        /// carry different cascade lists (`fallbackFonts` or caller cascades).
+        let cascadeSignature: UInt64
     }
 
-    private struct ShaperGlyphRun {
+    struct ShaperGlyphRun {
         let font: CTFont
         let glyphs: [CGGlyph]
         let positions: [CGPoint]
         let stringIndices: [CFIndex]
     }
 
-    private struct ShaperRun {
+    struct ShaperRun {
         let glyphRuns: [ShaperGlyphRun]
         let glyphCount: Int
     }
@@ -3749,7 +3758,7 @@ final class MetalTerminalRenderer {
         let runs: [ShapedRun]
     }
 
-    private final class ShaperCache {
+    final class ShaperCache {
         private let maxEntries: Int
         private var cache: [ShaperKey: ShaperRun] = [:]
         private var order: [ShaperKey] = []
@@ -3758,14 +3767,20 @@ final class MetalTerminalRenderer {
             self.maxEntries = maxEntries
         }
 
-        func shape(text: String, font: CTFont, fallbackTag: UInt64 = 0) -> ShaperRun? {
+        func removeAll() {
+            cache.removeAll(keepingCapacity: true)
+            order.removeAll(keepingCapacity: true)
+        }
+
+        func shape(text: String, font: CTFont, fallbackTag: UInt64 = 0, cascadeSignature: UInt64 = 0) -> ShaperRun? {
             guard !text.isEmpty else {
                 return nil
             }
             let key = ShaperKey(fontName: CTFontCopyPostScriptName(font) as String,
                                 fontSize: CTFontGetSize(font),
                                 text: text,
-                                fallbackTag: fallbackTag)
+                                fallbackTag: fallbackTag,
+                                cascadeSignature: cascadeSignature)
             if let cached = cache[key] {
                 return cached
             }
