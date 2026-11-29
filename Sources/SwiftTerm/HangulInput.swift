@@ -78,6 +78,9 @@ enum HangulInput {
         mutating func reset() {
             state = nil
         }
+
+        /// A deletion began a resyllabification and the insertion that ends it has not come yet.
+        var isPending: Bool { state != nil }
     }
 
     private static let syllableBase = 0xAC00
@@ -199,10 +202,13 @@ enum HangulInput {
 
     /// Returns the same edit when UIKit has already composed the following
     /// syllable. The leading consonant must be the consonant moved from the
-    /// final position of `base`.
+    /// final position of `base`. A real resyllabification always gives a
+    /// syllable without a final, so a syllable with a final (such as 늕 after
+    /// 는, or 굯 after 국) is a compound final and not a match.
     static func resyllabificationEdit(base: Character, followingSyllable: Character) -> ResyllabificationEdit? {
         guard let prefix = resyllabificationPrefix(base: base),
               let followingComponents = syllableComponents(of: followingSyllable),
+              followingComponents.finalIndex == 0,
               followingComponents.leadingIndex == prefix.movedLeadingIndex else {
             return nil
         }

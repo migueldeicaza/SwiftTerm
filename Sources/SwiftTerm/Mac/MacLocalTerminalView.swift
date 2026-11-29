@@ -614,6 +614,7 @@ open class LocalProcessTerminalView: TerminalView, TerminalViewDelegate {
 
     open func processTerminated(_ source: LocalProcess, exitCode: Int32?) {
         programStatusProcessExited()
+        resetMousePointerShapes()
         // A process that exits mid-report never sends its removal. A drain
         // that timed out can leave one output batch in flight, and a report in
         // it arrives after this, so later reports are dropped until the next

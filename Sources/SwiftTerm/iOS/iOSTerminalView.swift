@@ -124,43 +124,43 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         let bold: UIFont
         let italic: UIFont
         let boldItalic: UIFont
+        let baseNormal: UIFont
+        let baseBold: UIFont
+        let baseItalic: UIFont
+        let baseBoldItalic: UIFont
+        let unCascadedPrimaryFaces: [CTFont]
+        let cascadeSignature: UInt64
         
         static var defaultFont: UIFont {
             UIFont.monospacedSystemFont (ofSize: 12, weight: .regular)
         }
         
-        public init(font baseFont: UIFont) {
-            self.normal = baseFont
-            if let boldDescriptor = baseFont.fontDescriptor.withSymbolicTraits ([.traitBold]) {
-                self.bold = UIFont (descriptor: boldDescriptor, size: 0)
-            } else {
-                self.bold = baseFont
-            }
-            
-            if let italicDescriptor = baseFont.fontDescriptor.withSymbolicTraits ([.traitItalic]) {
-                self.italic = UIFont (descriptor: italicDescriptor, size: 0)
-            } else {
-                self.italic = baseFont
-            }
-            
-            if let boldItalicDescriptor = baseFont.fontDescriptor.withSymbolicTraits ([.traitItalic, .traitBold]) {
-                self.boldItalic = UIFont (descriptor: boldItalicDescriptor, size: 0)
-            } else {
-                if self.italic != baseFont {
-                    self.boldItalic = self.italic
-                } else if self.bold != baseFont {
-                    self.boldItalic = self.bold
-                } else {
-                    self.boldItalic = baseFont
-                }
-            }
+        public init(font baseFont: UIFont, fallbackFonts: [UIFont] = []) {
+            let resolved = FontCascade.buildFaces(from: baseFont, fallbackFonts: fallbackFonts)
+            self.baseNormal = resolved.baseNormal
+            self.baseBold = resolved.baseBold
+            self.baseItalic = resolved.baseItalic
+            self.baseBoldItalic = resolved.baseBoldItalic
+            self.normal = resolved.normal
+            self.bold = resolved.bold
+            self.italic = resolved.italic
+            self.boldItalic = resolved.boldItalic
+            self.unCascadedPrimaryFaces = resolved.unCascadedPrimaryFaces
+            self.cascadeSignature = resolved.cascadeSignature
         }
         
-        public init (normal: UIFont, bold: UIFont, italic: UIFont, boldItalic: UIFont) {
-            self.normal = normal
-            self.bold = bold
-            self.italic = italic
-            self.boldItalic = boldItalic
+        public init (normal: UIFont, bold: UIFont, italic: UIFont, boldItalic: UIFont, fallbackFonts: [UIFont] = []) {
+            let resolved = FontCascade.buildFaces(normal: normal, bold: bold, italic: italic, boldItalic: boldItalic, fallbackFonts: fallbackFonts)
+            self.baseNormal = resolved.baseNormal
+            self.baseBold = resolved.baseBold
+            self.baseItalic = resolved.baseItalic
+            self.baseBoldItalic = resolved.baseBoldItalic
+            self.normal = resolved.normal
+            self.bold = resolved.bold
+            self.italic = resolved.italic
+            self.boldItalic = resolved.boldItalic
+            self.unCascadedPrimaryFaces = resolved.unCascadedPrimaryFaces
+            self.cascadeSignature = resolved.cascadeSignature
         }
         
         // Expected by the shared rendering code
@@ -194,6 +194,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// You can change this property at any time; the renderer picks up the
     /// new mode on the next frame.
     public var metalBufferingMode: MetalBufferingMode = .perRowPersistent
+
+    /// Controls how monochrome glyph coverage is blended by the Metal renderer.
+    public var metalTextBlending: MetalTextBlending = .native {
+        didSet {
+            guard metalTextBlending != oldValue else { return }
+            withTerminal { $0.updateFullScreen() }
+            frameDriver.markDirty()
+        }
+    }
     
     /**
      * Whether mouse events are sent to the application running in the terminal once it has
@@ -263,6 +272,13 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
+    /// Controls how a touch on a link activates it.
+    ///
+    /// A finger cannot hover, so the ``linkHighlightMode`` rules that apply to
+    /// pointer clicks never accept a touch. This property sets the touch
+    /// behavior. Pointer clicks (a mouse or a trackpad) do not use it.
+    public var touchLinkActivation: TouchLinkActivation = .tap
+
     /// The color used to draw link text and its underline, or `nil` (the
     /// default) to draw each link in its cell's own foreground color.
     ///
@@ -290,6 +306,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     private var lastReportedLink: String?
     var commandActive = false
     private var activeCommandKeys: Set<UIKeyboardHIDUsage> = []
+    private var shiftActive = false
+    private var activeShiftKeys: Set<UIKeyboardHIDUsage> = []
+    var lastPointerModifiers: UIKeyModifierFlags = []
+    var isLocalPointerSelectionDrag = false
     private var pointerInteraction: UIPointerInteraction?
     private var hoverGesture: UIHoverGestureRecognizer?
     private var didFinishSetup = false
@@ -370,6 +390,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     let textBuilder = SnapshotTextBuilder()
 
     nonisolated let diagnosticsState = Locked(TerminalView.Diagnostics())
+    /// Counts the output batches fed to the terminal. Unlike the diagnostics it is never
+    /// reset, so the text input can tell whether output arrived since a backspace.
+    nonisolated let outputGeneration = Locked(0)
 #if canImport(MetalKit)
     var metalView: MTKView?
     private var metalDrawDelegate: MetalMainActorDrawDelegate?
@@ -418,11 +441,51 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     
     // We use this as temporary storage for UITextInput, which we send to the terminal on demand
     var textInputStorage: String = ""
+    /// True while `textInputStorage` holds placeholder spaces for text the program wrote,
+    /// not typed text: see `seedTextInputPlaceholder`. The next typed text replaces it.
+    var textInputStorageIsPlaceholder = false
+    /// Backspaces sent since the program last wrote output, which the screen may not show
+    /// yet. Any output is taken to echo them all, since a program answers in order.
+    private var backspacesSinceOutput = 0
+    private var outputGenerationAtLastBackspace = 0
     var pendingAutoPeriodDeleteWasSpace: Bool = false
-    private var koreanResyllabificationTransaction = HangulInput.ResyllabificationTransaction()
+    var koreanResyllabificationTransaction = HangulInput.ResyllabificationTransaction()
 
     func resetKoreanResyllabificationTransaction() {
         koreanResyllabificationTransaction.reset()
+    }
+
+    var koreanResyllabificationIsPending: Bool { koreanResyllabificationTransaction.isPending }
+
+    private var currentOutputGeneration: Int { outputGeneration.withLock { $0 } }
+
+    /// Backspaces sent that the screen does not show yet.
+    var unechoedBackspaceCount: Int {
+        currentOutputGeneration == outputGenerationAtLastBackspace ? backspacesSinceOutput : 0
+    }
+
+    /// Sends `count` backspaces and counts them as not yet echoed. The generation is read
+    /// before sending: a host that echoes inside `send` moves it, and that echo must count.
+    private func sendCountedBackspaces(_ count: Int, _ sendOne: () -> Void) {
+        guard count > 0 else { return }
+        let generation = currentOutputGeneration
+        if generation != outputGenerationAtLastBackspace {
+            backspacesSinceOutput = 0
+            outputGenerationAtLastBackspace = generation
+        }
+        backspacesSinceOutput += count
+        for _ in 0..<count {
+            sendOne()
+        }
+    }
+
+    func sendCountedBackspaceKeys(_ count: Int) {
+        sendCountedBackspaces(count) { sendBackspaceKey() }
+    }
+
+    /// A raw DEL, as `replace` has always sent, without the key encoding.
+    func sendCountedRawBackspaces(_ count: Int) {
+        sendCountedBackspaces(count) { send([0x7f]) }
     }
 
     // This tracks the marked text, part of the UITextInput protocol, which is used to flag temporary data entry, that might
@@ -451,13 +514,46 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// API instead
     public var font: UIFont {
         get {
-            return fontSet.normal
+            return fontSet.baseNormal
         }
         set {
-            fontSet = FontSet (font: newValue)
+            fontSet = FontSet (font: newValue, fallbackFonts: fallbackFonts)
             resetFont()
             selectNone()
         }
+    }
+
+    /// Ordered fallback fonts consulted when the primary terminal font lacks a
+    /// glyph, ahead of any caller-supplied cascade list on ``font`` and the
+    /// system default cascade list.
+    ///
+    /// Each fallback font is automatically resized to match `font.pointSize`,
+    /// and bold/italic variants are derived for styled terminal cells.
+    /// `fallbackFonts` is preserved across ``font`` changes and
+    /// ``setFonts(normal:bold:italic:boldItalic:)``. Changing this property
+    /// invalidates renderer caches and triggers a redraw without altering
+    /// terminal cell metrics or grid dimensions.
+    ///
+    /// For per-codepoint symbol placement policies (such as Nerd Font icons),
+    /// see ``glyphFallbackProvider``. For full details, see <doc:Customization>.
+    public var fallbackFonts: [UIFont] = [] {
+        didSet {
+            applyFallbackFontsChange()
+        }
+    }
+
+    private func applyFallbackFontsChange () {
+        fontSet = FontSet (normal: fontSet.baseNormal,
+                           bold: fontSet.baseBold,
+                           italic: fontSet.baseItalic,
+                           boldItalic: fontSet.baseBoldItalic,
+                           fallbackFonts: fallbackFonts)
+        resetCaches ()
+        if terminal != nil {
+            withTerminal { $0.updateFullScreen () }
+        }
+        invalidateTerminalContents ()
+        setNeedsDisplay (bounds)
     }
     
     /// Sets the various fonts to be used by the terminal to render text, their size is ignored
@@ -467,7 +563,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     ///  - italic: The font used for italic text
     ///  - boldItalic: The font used for text that is both bold and italic.
     public func setFonts (normal: UIFont, bold: UIFont, italic: UIFont, boldItalic: UIFont) {
-        fontSet = FontSet (normal: normal, bold: bold, italic: italic, boldItalic: boldItalic)
+        fontSet = FontSet (normal: normal, bold: bold, italic: italic, boldItalic: boldItalic, fallbackFonts: fallbackFonts)
         resetFont ()
         selectNone ()
     }
@@ -1053,14 +1149,43 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
+    /// Returns the link at a point in the view's coordinates, or nil when the
+    /// point is not on a link.
+    ///
+    /// The lookup finds OSC 8 links and links that SwiftTerm detects in the
+    /// text. It ignores ``linkHighlightMode``, the hover state and the modifier
+    /// keys. Use it with ``touchLinkActivation`` set to `.none` to show your
+    /// own menu or to use your own gesture for links.
+    public func linkRequest(at point: CGPoint) -> TerminalLinkRequest?
+    {
+        let hit = calculateTapHit(point: point).grid
+        return withTerminal { _ in linkAtPositionLocked(hit) }.map {
+            TerminalLinkRequest(link: $0.link, params: $0.params, isExplicit: $0.isExplicit)
+        }
+    }
+
+    /// The link that a single tap activates, or nil.
+    func linkRequestForTap(at point: CGPoint, touchType: UITouch.TouchType?) -> TerminalLinkRequest?
+    {
+        let hit = calculateTapHit(point: point).grid
+        if let result = linkForClick(at: hit, hasCommandModifier: commandActive) {
+            return TerminalLinkRequest(link: result.link, params: result.params, isExplicit: result.isExplicit)
+        }
+        guard TerminalTapPolicy.touchActivatesLink(
+            tapActivates: touchLinkActivation == .tap, isPointer: touchType == .indirectPointer) else {
+            return nil
+        }
+        return linkRequest(at: point)
+    }
+
     @objc func singleTap (_ gestureRecognizer: UITapGestureRecognizer)
     {
         guard gestureRecognizer.view != nil,
               gestureRecognizer.state == .ended else { return }
 
         let tapHit = calculateTapHit(gesture: gestureRecognizer).grid
-        if let result = linkForClick(at: tapHit, hasCommandModifier: commandActive) {
-            let request = TerminalLinkRequest(link: result.link, params: result.params, isExplicit: result.isExplicit)
+        let touchType = (gestureRecognizer as? TerminalTapGestureRecognizer)?.touchType
+        if let request = linkRequestForTap(at: gestureRecognizer.location(in: self), touchType: touchType) {
             terminalDelegate?.requestOpenLink(source: self, request: request)
             return
         }
@@ -1431,6 +1556,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         
         switch gestureRecognizer.state {
         case .began:
+            isLocalPointerSelectionDrag = true
+            invalidatePointerForHiddenOverrideIfNeeded()
             beginUserSelectionGesture()
             let hit = calculateTapHit(gesture: gestureRecognizer).grid
             let extended = withTerminal { _ -> Bool in
@@ -1483,6 +1610,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 }
             }
         case .ended:
+            if isLocalPointerSelectionDrag {
+                isLocalPointerSelectionDrag = false
+                invalidatePointerForHiddenOverrideIfNeeded()
+            }
             stopSelectionTimer()
             if withTerminal({ _ in selection.active }) {
                 endUserSelectionGesture()
@@ -1490,8 +1621,18 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             }
             break
         case .cancelled:
+            if isLocalPointerSelectionDrag {
+                isLocalPointerSelectionDrag = false
+                invalidatePointerForHiddenOverrideIfNeeded()
+            }
             stopSelectionTimer()
             withTerminal { _ in selection.active = false }
+        case .failed:
+            if isLocalPointerSelectionDrag {
+                isLocalPointerSelectionDrag = false
+                invalidatePointerForHiddenOverrideIfNeeded()
+            }
+            stopSelectionTimer()
         default:
             break
         }
@@ -1529,6 +1670,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
     
     func disableSelectionPanGesture() {
+        if isLocalPointerSelectionDrag {
+            isLocalPointerSelectionDrag = false
+            invalidatePointerForHiddenOverrideIfNeeded()
+        }
         guard let gesture = panSelectionGesture else {
             return
         }
@@ -1542,7 +1687,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         longPress.minimumPressDuration = 0.7
         addGestureRecognizer(longPress)
         
-        let singleTap = UITapGestureRecognizer (target: self, action: #selector(singleTap(_:)))
+        let singleTap = TerminalTapGestureRecognizer (target: self, action: #selector(singleTap(_:)))
         addGestureRecognizer(singleTap)
         
         let doubleTap = UITapGestureRecognizer (target: self, action: #selector(doubleTap(_:)))
@@ -1587,10 +1732,115 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     public func pointerInteraction(_ interaction: UIPointerInteraction, regionFor request: UIPointerRegionRequest, defaultRegion: UIPointerRegion) -> UIPointerRegion?
     {
         lastPointerLocation = request.location
+        #if os(iOS)
+        let hadShift = lastPointerModifiers.contains(.shift)
+        lastPointerModifiers = request.modifiers
+        if hadShift != request.modifiers.contains(.shift) {
+            invalidatePointerForHiddenOverrideIfNeeded()
+        }
+        #endif
         reportLinkIfNeeded(at: request.location, modifiers: request.modifiers, force: false)
         updateLinkHighlightIfNeeded(at: request.location, modifiers: request.modifiers, force: false)
+        #if os(iOS)
+        return currentMousePointerShape != nil ? defaultRegion : nil
+        #else
         return nil
+        #endif
     }
+
+    #if os(iOS)
+    private func invalidatePointerForHiddenOverrideIfNeeded() {
+        guard currentMousePointerShape == .hidden else { return }
+        if #available(iOS 13.4, *) {
+            pointerInteraction?.invalidate()
+        }
+    }
+
+    @available(iOS 13.4, *)
+    public func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle?
+    {
+        guard let shape = currentMousePointerShape else { return nil }
+        let beamHeight = cellDimension.height.isFinite ? max(cellDimension.height, 14) : 14
+        let beamWidth = cellDimension.width.isFinite ? max(cellDimension.width, 14) : 14
+        switch shape {
+        case .hidden:
+            let tracking = allowMouseReporting && mouseModeState.withLock { $0 } != .off
+            let shiftBypasses = !tracking || !mouseShiftCaptureState.withLock { $0 }
+            let shiftReveals = shiftBypasses && (shiftActive || lastPointerModifiers.contains(.shift))
+            if isLocalPointerSelectionDrag || shiftReveals {
+                return UIPointerStyle(shape: .verticalBeam(length: beamHeight))
+            }
+            return .hidden()
+        case .text:
+            return UIPointerStyle(shape: .verticalBeam(length: beamHeight))
+        case .verticalText:
+            return UIPointerStyle(shape: .horizontalBeam(length: beamWidth))
+        case .crosshair, .cell:
+            return UIPointerStyle(shape: .path(Self.makePlusPointerPath()))
+        case .defaultShape:
+            if #available(iOS 15, *) {
+                return .system()
+            }
+            return nil
+        case .nResize, .eResize, .sResize, .wResize,
+             .neResize, .nwResize, .seResize, .swResize,
+             .ewResize, .nsResize, .neswResize, .nwseResize,
+             .colResize, .rowResize, .move, .allScroll:
+            if #available(iOS 15, *) {
+                return Self.makeAccessoryPointerStyle(for: shape)
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    @available(iOS 15, *)
+    private static func makeAccessoryPointerStyle(for shape: MousePointerShape) -> UIPointerStyle? {
+        let positions: [UIPointerAccessory.Position]
+        switch shape {
+        case .nResize: positions = [.top]
+        case .eResize: positions = [.right]
+        case .sResize: positions = [.bottom]
+        case .wResize: positions = [.left]
+        case .neResize: positions = [.topRight]
+        case .nwResize: positions = [.topLeft]
+        case .seResize: positions = [.bottomRight]
+        case .swResize: positions = [.bottomLeft]
+        case .ewResize, .colResize: positions = [.left, .right]
+        case .nsResize, .rowResize: positions = [.top, .bottom]
+        case .neswResize: positions = [.topRight, .bottomLeft]
+        case .nwseResize: positions = [.topLeft, .bottomRight]
+        case .move, .allScroll: positions = [.top, .right, .bottom, .left]
+        default: return nil
+        }
+        let style = UIPointerStyle.system()
+        style.accessories = positions.map { UIPointerAccessory.arrow($0) }
+        return style
+    }
+
+    private static func makePlusPointerPath() -> UIBezierPath {
+        let halfArm: CGFloat = 1
+        let halfSpan: CGFloat = 7
+        let path = UIBezierPath()
+        path.move(to: CGPoint(x: -halfArm, y: -halfSpan))
+        path.addLine(to: CGPoint(x: halfArm, y: -halfSpan))
+        path.addLine(to: CGPoint(x: halfArm, y: -halfArm))
+        path.addLine(to: CGPoint(x: halfSpan, y: -halfArm))
+        path.addLine(to: CGPoint(x: halfSpan, y: halfArm))
+        path.addLine(to: CGPoint(x: halfArm, y: halfArm))
+        path.addLine(to: CGPoint(x: halfArm, y: halfSpan))
+        path.addLine(to: CGPoint(x: -halfArm, y: halfSpan))
+        path.addLine(to: CGPoint(x: -halfArm, y: halfArm))
+        path.addLine(to: CGPoint(x: -halfSpan, y: halfArm))
+        path.addLine(to: CGPoint(x: -halfSpan, y: -halfArm))
+        path.addLine(to: CGPoint(x: -halfArm, y: -halfArm))
+        path.close()
+        return path
+    }
+    #else
+    private func invalidatePointerForHiddenOverrideIfNeeded() {}
+    #endif
 
     @objc func handleHover (_ gestureRecognizer: UIHoverGestureRecognizer)
     {
@@ -2468,9 +2718,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// Whether the delete key has anything to act on.
     ///
     /// `open` rather than `public` because the answer belongs to the embedder: this
-    /// reports the input-session shadow, which is empty at an ordinary shell prompt,
-    /// while `deleteBackward()` — already `open` — sends a backspace in that same state.
-    /// A host that knows its far side always has something to delete can say so.
+    /// reports the input-session shadow: what was typed, or after a delete that emptied it,
+    /// placeholder spaces for the text left of the cursor (`seedTextInputPlaceholder`). It is
+    /// empty at a fresh prompt and at the start of a row, while `deleteBackward()`, already
+    /// `open`, sends a backspace in that same state. A host that knows its far side always
+    /// has something to delete can say so.
     open var hasText: Bool {
         return !textInputStorage.isEmpty
     }
@@ -2534,8 +2786,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         return " "
     }
 
-    private func commitTextInput(_ text: String, applyModifiers: Bool) {
+    func commitTextInput(_ text: String, applyModifiers: Bool) {
+        // Read before the drop: deleting the only typed character, a space, leaves the
+        // placeholder in the buffer, and the drop's reset clears the flag.
         let hadPendingAutoPeriodDelete = pendingAutoPeriodDeleteWasSpace
+        dropTextInputPlaceholder()
         if !isAutoPeriodReplacement(text) {
             pendingAutoPeriodDeleteWasSpace = false
         }
@@ -3122,9 +3377,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             // event so the encoder can report its matching release.
             pendingKittyKeyEvent = nil
         }
-        for _ in 0..<charactersToDelete {
-            sendBackspaceKey()
-        }
+        sendCountedBackspaceKeys(charactersToDelete)
         if kittyEnabled {
             pendingKittyKeyEvent = pendingEvent
             sendKittyTextInput(textToInsert, applyModifiers: applyModifiers)
@@ -3175,8 +3428,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 // text input buffer.  This happens for example when text has been pasted.
                 // In that scenario, we should just send the backspace character to the terminal
                 pendingAutoPeriodDeleteWasSpace = false
-                self.sendBackspaceKey()
+                sendCountedBackspaceKeys(1)
                 uitiLog("deleteBackward() no text to delete, sending backspace")
+                // Only an empty buffer: the cursor can be at its start with text after it
+                // (moved there with the space-bar trackpad).
+                seedTextInputPlaceholder()
                 return
             }
 
@@ -3184,7 +3440,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
             guard let deleteRange = textInputStorage.textInputCharacterRange(beforeUTF16Offset: rangeStartIndex) else {
                 pendingAutoPeriodDeleteWasSpace = false
-                self.sendBackspaceKey()
+                sendCountedBackspaceKeys(1)
                 uitiLog("deleteBackward() no text to delete, sending backspace")
                 endTextInputEdit()
                 return
@@ -3196,7 +3452,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             textInputStorage.removeSubrange(deleteRange)
             rangeStartPosition = TextPosition(offset: rangeStartIndex)
 
-            self.sendBackspaceKey()
+            sendCountedBackspaceKeys(1)
         } else {
             pendingAutoPeriodDeleteWasSpace = false
             beginTextInputEdit()
@@ -3204,18 +3460,16 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             // pressing the backspace, it will delete chunks of text at a time.
             let oldText = textInputStorage[rangeToDelete.fullRange(in: textInputStorage)]
             trackKoreanResyllabificationDeletion(oldText, range: rangeToDelete)
-            let backspaces = oldText.count
-            for _ in 0..<backspaces {
-                self.sendBackspaceKey()
-            }
+            sendCountedBackspaceKeys(oldText.count)
 
             textInputStorage.removeSubrange(rangeToDelete.fullRange(in: textInputStorage))
         }
-        
+
         _markedTextRange = nil
         _selectedTextRange = TextRange(from: rangeStartPosition, to: rangeStartPosition)
 
         endTextInputEdit()
+        seedTextInputPlaceholder()
     }
 
     enum SendData {
@@ -3313,6 +3567,17 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             (terminal.keyboardEnhancementFlags, terminal.applicationCursor)
         }
         let kittyFlags = terminalState.0
+
+        for press in presses {
+            guard let key = press.key else { continue }
+            if key.keyCode == .keyboardLeftShift || key.keyCode == .keyboardRightShift {
+                activeShiftKeys.insert(key.keyCode)
+                if !shiftActive {
+                    shiftActive = true
+                    invalidatePointerForHiddenOverrideIfNeeded()
+                }
+            }
+        }
 
         if _markedTextRange != nil {
             pendingKittyKeyEvent = nil
@@ -3635,11 +3900,18 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             switch key.keyCode {
             case .keyboardLeftGUI, .keyboardRightGUI:
                 activeCommandKeys.remove(key.keyCode)
+            case .keyboardLeftShift, .keyboardRightShift:
+                activeShiftKeys.remove(key.keyCode)
             default:
                 break
             }
         }
         commandActive = !activeCommandKeys.isEmpty
+        let wasShiftActive = shiftActive
+        shiftActive = !activeShiftKeys.isEmpty
+        if shiftActive != wasShiftActive {
+            invalidatePointerForHiddenOverrideIfNeeded()
+        }
         if !commandActive {
             lastReportedLink = nil
             if linkHighlightMode == .hoverWithModifier {
@@ -3690,8 +3962,16 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             if key.keyCode == .keyboardLeftGUI || key.keyCode == .keyboardRightGUI {
                 activeCommandKeys.remove(key.keyCode)
             }
+            if key.keyCode == .keyboardLeftShift || key.keyCode == .keyboardRightShift {
+                activeShiftKeys.remove(key.keyCode)
+            }
         }
         commandActive = !activeCommandKeys.isEmpty
+        let wasShiftActive = shiftActive
+        shiftActive = !activeShiftKeys.isEmpty
+        if shiftActive != wasShiftActive {
+            invalidatePointerForHiddenOverrideIfNeeded()
+        }
         super.pressesCancelled(presses, with: event)
     }
     
@@ -3769,6 +4049,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// Coalescing channel for idempotent notifications (io-gaps.md G6).
     nonisolated let eventQueue = TerminalEventQueue()
     nonisolated let programStatusState = Locked<[TerminalProgramStatus]>([])
+    nonisolated private let mouseModeState = Locked<Terminal.MouseMode>(.off)
+    nonisolated private let mouseShiftCaptureState = Locked(false)
+    nonisolated private let mousePointerShapeState = Locked<MousePointerShape?>(nil)
+
+    /// The active screen's OSC 22 pointer shape, or nil for the usual pointer.
+    /// This copied read does not take the terminal lock.
+    public var currentMousePointerShape: MousePointerShape? {
+        mousePointerShapeState.withLock { $0 }
+    }
 
     nonisolated open func bell(source: Terminal) {
         // See the macOS view and io-gaps.md G9: push and forget, debounce at
@@ -3784,8 +4073,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             updateScroller()
             refreshProgramScrollGesture()
         case .mouseModeChanged:
-            // iOS has no tracking-area equivalent to update.
-            break
+            #if os(iOS)
+            invalidatePointerForHiddenOverrideIfNeeded()
+            #endif
+        case .mousePointerShapeChanged:
+            #if os(iOS)
+            if #available(iOS 13.4, *) {
+                pointerInteraction?.invalidate()
+            }
+            #endif
         case .bell:
             deliverBell()
         case .programStatusChanged:
@@ -3882,10 +4178,39 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     
     nonisolated open func mouseModeChanged(source: Terminal) {
         let mouseMode = source.mouseMode
+        mouseModeState.withLock { $0 = mouseMode }
+        mouseShiftCaptureState.withLock { $0 = source.mouseShiftCapture }
+        eventQueue.post(.mouseModeChanged)
         onMain { [weak self] in
             guard let self else { return }
             self.refreshProgramScrollGesture(mouseMode: mouseMode)
         }
+    }
+
+    nonisolated open func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool {
+        #if os(iOS)
+        switch shape {
+        case .hidden, .defaultShape, .text, .verticalText, .crosshair, .cell:
+            return true
+        case .nResize, .eResize, .sResize, .wResize,
+             .neResize, .nwResize, .seResize, .swResize,
+             .ewResize, .nsResize, .neswResize, .nwseResize,
+             .colResize, .rowResize, .move, .allScroll:
+            if #available(iOS 15, *) {
+                return true
+            }
+            return false
+        default:
+            return false
+        }
+        #else
+        return false
+        #endif
+    }
+
+    nonisolated open func mousePointerShapeChanged(source: Terminal) {
+        mousePointerShapeState.withLock { $0 = source.mousePointerShape }
+        eventQueue.post(.mousePointerShapeChanged)
     }
 
     private func refreshProgramScrollGesture(mouseMode: Terminal.MouseMode? = nil) {

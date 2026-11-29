@@ -10,11 +10,56 @@ public func terminalInputModes(_ terminal: UInt32) -> Int32 {
     WasmRuntime.shared.withTerminal(terminal) { Int32($0.terminal.hostInputModes) }
 }
 
+private func pointerShapeBits(_ shape: MousePointerShape?) -> UInt32 {
+    guard let shape else { return 0 }
+    let index: UInt32
+    switch shape {
+    case .defaultShape: index = 1
+    case .contextMenu: index = 2
+    case .help: index = 3
+    case .pointer: index = 4
+    case .progress: index = 5
+    case .wait: index = 6
+    case .cell: index = 7
+    case .crosshair: index = 8
+    case .text: index = 9
+    case .verticalText: index = 10
+    case .alias: index = 11
+    case .copy: index = 12
+    case .move: index = 13
+    case .noDrop: index = 14
+    case .notAllowed: index = 15
+    case .grab: index = 16
+    case .grabbing: index = 17
+    case .allScroll: index = 18
+    case .colResize: index = 19
+    case .rowResize: index = 20
+    case .nResize: index = 21
+    case .eResize: index = 22
+    case .sResize: index = 23
+    case .wResize: index = 24
+    case .neResize: index = 25
+    case .nwResize: index = 26
+    case .seResize: index = 27
+    case .swResize: index = 28
+    case .ewResize: index = 29
+    case .nsResize: index = 30
+    case .neswResize: index = 31
+    case .nwseResize: index = 32
+    case .zoomIn: index = 33
+    case .zoomOut: index = 34
+    case .hidden: index = 35
+    }
+    return index << 9
+}
+
 #if arch(wasm32)
 @_expose(wasm, "swiftterm_terminal_pointer_modes")
 #endif
 public func terminalPointerModes(_ terminal: UInt32) -> Int32 {
-    WasmRuntime.shared.withTerminal(terminal) { Int32($0.terminal.hostPointerModes) }
+    WasmRuntime.shared.withTerminal(terminal) {
+        Int32($0.terminal.hostPointerModes | pointerShapeBits($0.terminal.mousePointerShape))
+    }
 }
 
 #if arch(wasm32)

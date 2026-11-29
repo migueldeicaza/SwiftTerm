@@ -1,6 +1,16 @@
 import { SwiftTermError } from './errors.js';
 import type { HostEvent } from './types.js';
 const decoder = new TextDecoder('utf-8', { fatal: true });
+export const POINTER_SHAPES = [
+  '',
+  'default', 'context-menu', 'help', 'pointer', 'progress', 'wait', 'cell',
+  'crosshair', 'text', 'vertical-text', 'alias', 'copy', 'move', 'no-drop',
+  'not-allowed', 'grab', 'grabbing', 'all-scroll', 'col-resize', 'row-resize',
+  'n-resize', 'e-resize', 's-resize', 'w-resize', 'ne-resize', 'nw-resize',
+  'se-resize', 'sw-resize', 'ew-resize', 'ns-resize', 'nesw-resize',
+  'nwse-resize', 'zoom-in', 'zoom-out', 'none',
+] as const;
+const POINTER_SHAPE_SET = new Set<string>(POINTER_SHAPES);
 export function decodeEvent(bytes: Uint8Array): HostEvent {
   const bad = (): never => { throw new SwiftTermError('INVALID_EVENT', 'Invalid host event.'); };
   if (bytes.length < 16 || bytes.length > 8 * 1024 * 1024) bad();
@@ -43,7 +53,12 @@ export function decodeEvent(bytes: Uint8Array): HostEvent {
         operation: (['readPermission', 'writePermission', 'list', 'read', 'write', 'osc52Read'] as const)[u(4)],
         location: 'standard', name: object.name as string | undefined, mimeTypes: mimes, representations } };
     }
-    case 14: size(4); return { ...base, type: 'mouseMode', mode: u(0) };
+    case 14: size(8); if (u(4) > 1) bad(); return { ...base, type: 'mouseMode', mode: u(0), shiftCapture: !!u(4) };
+    case 15: {
+      const name = text(p);
+      if (!POINTER_SHAPE_SET.has(name)) bad();
+      return { ...base, type: 'pointerShape', name };
+    }
     default: return { ...base, type: 'unknown', eventType: type, data: p.slice() };
   }
 }
