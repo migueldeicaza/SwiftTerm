@@ -137,6 +137,7 @@ final class SnapshotTextBuilder {
     /// Fonts resolved for characters the base font cannot render. The builder
     /// belongs to one renderer, so this cache cannot race another renderer.
     private var fallbackFonts: [FallbackFontKey: TTFont] = [:]
+    var fallbackFontCacheCount: Int { fallbackFonts.count }
 
     init(trueColorCacheCapacity: Int = 4_096, attributeCacheCapacity: Int = 4_096) {
         precondition(trueColorCacheCapacity > 0)
@@ -283,6 +284,7 @@ final class SnapshotTextBuilder {
         attributeCache.removeAll(keepingCapacity: true)
         packedAttributeCache.removeAll(keepingCapacity: true)
         glyphCoverageCache.removeAll(keepingCapacity: true)
+        fallbackFonts.removeAll(keepingCapacity: true)
         cachedGlyphFallbackFont = nil
         attributeCacheContextID = context.identity
     }
@@ -1099,16 +1101,18 @@ final class SnapshotTextBuilder {
         case .alwaysWithModifier:
             return context.enableOsc8Hyperlinks && context.commandActive && cell.hasPayload
         case .hover:
-            guard let highlight = context.linkHighlightRange?.first(where: { $0.row == row }) else {
+            guard let ranges = context.linkHighlightRange else {
                 return false
             }
-            return highlight.range.overlaps(column..<(column + width))
+            let cellRange = column..<(column + width)
+            return ranges.contains { $0.row == row && $0.range.overlaps(cellRange) }
         case .hoverWithModifier:
             guard context.commandActive,
-                  let highlight = context.linkHighlightRange?.first(where: { $0.row == row }) else {
+                  let ranges = context.linkHighlightRange else {
                 return false
             }
-            return highlight.range.overlaps(column..<(column + width))
+            let cellRange = column..<(column + width)
+            return ranges.contains { $0.row == row && $0.range.overlaps(cellRange) }
         }
     }
 

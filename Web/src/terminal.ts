@@ -1,7 +1,7 @@
 import { SwiftTermError, uint } from './errors.js';
 import { decodeGraphics, type GraphicsSnapshot } from './graphics.js';
 import { decodeSnapshot } from './snapshot.js';
-import { decodeEvent } from './events.js';
+import { decodeEvent, POINTER_SHAPES } from './events.js';
 import type { WasmRuntime } from './loader.js';
 import type { HostEvent, RenderSnapshot, TerminalOptions, InputModes, TerminalKeyEvent, KeyDisposition, InputState, TerminalMouseEvent, SelectionState, SelectionMode, ViewportState } from './types.js';
 const encoder = new TextEncoder();
@@ -89,8 +89,9 @@ export class SwiftTermTerminal {
       const bits = this.status('swiftterm_terminal_pointer_modes');
       const mouseMode = (['off', 'x10', 'vt200', 'button', 'any'] as const)[bits & 7];
       const mouseProtocol = (['legacy', 'utf8', 'sgr', 'urxvt', 'pixel'] as const)[(bits >>> 3) & 7];
-      if (!mouseMode || !mouseProtocol) throw new SwiftTermError('INTERNAL_ERROR', 'Invalid mouse mode.');
-      return { ...modes, mouseMode, mouseProtocol, mouseShiftCapture: !!(bits & 64), alternateScroll: !!(bits & 128), alternateScreen: !!(bits & 256) };
+      const pointerShape = POINTER_SHAPES[(bits >>> 9) & 63];
+      if (!mouseMode || !mouseProtocol || pointerShape === undefined) throw new SwiftTermError('INTERNAL_ERROR', 'Invalid mouse mode.');
+      return { ...modes, mouseMode, mouseProtocol, mouseShiftCapture: !!(bits & 64), alternateScroll: !!(bits & 128), alternateScreen: !!(bits & 256), pointerShape };
     });
   }
   sendMouse(event: TerminalMouseEvent): boolean {
