@@ -1915,12 +1915,20 @@ extension TerminalView {
     public var enableOsc8Hyperlinks: Bool {
         get { withTerminal { $0.enableOsc8Hyperlinks } }
         set {
-            withTerminal { $0.enableOsc8Hyperlinks = newValue }
+            let changed = withTerminal { terminal -> Bool in
+                guard terminal.enableOsc8Hyperlinks != newValue else { return false }
+                terminal.enableOsc8Hyperlinks = newValue
+                return true
+            }
+            guard changed else { return }
             linkHighlightRange = nil
 #if os(macOS)
             removePreviewUrl()
 #endif
             frameDriver.markDirty()
+#if os(macOS)
+            refreshPointer()
+#endif
         }
     }
 
@@ -2674,6 +2682,9 @@ extension TerminalView {
         onMain { [weak self] in
             guard let self else { return }
             self.terminalDelegate?.hostCurrentDirectoryUpdate(source: self, directory: directory)
+#if os(macOS)
+            self.refreshPointer()
+#endif
         }
     }
 

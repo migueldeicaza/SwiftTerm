@@ -502,11 +502,21 @@ struct RowCacheInputs {
     /// The selected columns, from the row's buffer position.
     var selection: Range<Int>?
     /// The hovered link's columns, in the hover highlight modes.
-    var link: Range<Int>?
+    var link: [Range<Int>]
     /// The columns of the search matches, for "highlight all matches".
     var searchMatches: [Range<Int>]
     var images: [SnapshotImage]
     var hasBidiLayout: Bool
+
+    private static func linkRanges(forRow absoluteRow: Int,
+                                   in ranges: [Terminal.LinkMatch.RowRange]?) -> [Range<Int>] {
+        guard let ranges else { return [] }
+        var result: [Range<Int>] = []
+        for item in ranges where item.row == absoluteRow {
+            result.append(item.range)
+        }
+        return result
+    }
 
     init(row: TerminalSnapshot.Row, absoluteRow: Int, context: SnapshotRenderContext) {
         selection = context.selection.columns(forRow: absoluteRow)
@@ -515,13 +525,13 @@ struct RowCacheInputs {
         case .always, .alwaysWithModifier:
             // Decided by the cells' own link payloads and the modifier, which
             // is part of the signature.
-            link = nil
+            link = []
         case .hover:
-            link = context.linkHighlightRange?.first(where: { $0.row == absoluteRow })?.range
+            link = Self.linkRanges(forRow: absoluteRow, in: context.linkHighlightRange)
         case .hoverWithModifier:
             link = context.commandActive
-                ? context.linkHighlightRange?.first(where: { $0.row == absoluteRow })?.range
-                : nil
+                ? Self.linkRanges(forRow: absoluteRow, in: context.linkHighlightRange)
+                : []
         }
         images = row.images
         hasBidiLayout = row.bidiLayout != nil

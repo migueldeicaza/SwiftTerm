@@ -2540,10 +2540,12 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// the next move.
     ///
     /// The view calls it when the mouse mode, the Shift capture, the OSC 22
-    /// pointer shape, `allowMouseReporting`, ``linkHighlightMode``, or a local
-    /// selection drag changes, and on `.flagsChanged` while the view is active
-    /// in a window. A subclass whose ``pointerCursor(modifiers:)`` depends on
-    /// other state calls it when that state changes.
+    /// pointer shape, `allowMouseReporting`, ``linkHighlightMode``,
+    /// ``enableOsc8Hyperlinks``, ``resolvesLinksAgainstShellDirectory``, the
+    /// shell's current directory from OSC 7, or a local selection drag changes,
+    /// and on `.flagsChanged` while the view is active in a window. A subclass
+    /// whose ``pointerCursor(modifiers:)`` depends on other state calls it when
+    /// that state changes.
     ///
     /// - Parameter modifiers: The modifier keys held now, passed to
     ///   ``pointerCursor(modifiers:)``. When `nil`, the view reads the keys
@@ -5255,7 +5257,12 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// names another host, detected paths do not open, with either value.
     /// `LocalProcessTerminalView` sets it to true. A local shell can still
     /// start a remote session, for example with ssh; SwiftTerm cannot see that.
-    public var resolvesLinksAgainstShellDirectory = false
+    public var resolvesLinksAgainstShellDirectory = false {
+        didSet {
+            guard resolvesLinksAgainstShellDirectory != oldValue else { return }
+            refreshPointer()
+        }
+    }
 }
 
 extension TerminalView: @MainActor NSTextInputClient {}

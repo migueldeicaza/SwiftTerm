@@ -35,7 +35,12 @@ open class TerminalRenderView: NSView, CaretHost {
     /// caret. A release is seen on the next frame tick, for example after
     /// ``requestRedraw()`` or a change of size or appearance.
     public weak var frameSource: TerminalExternalFrameSource? {
-        didSet { invalidateAll() }
+        didSet {
+            if frameSource !== oldValue {
+                linkHighlightRanges = nil
+            }
+            invalidateAll()
+        }
     }
 
     /// Called when the number of columns or rows that fit in the view changes.
@@ -127,6 +132,14 @@ open class TerminalRenderView: NSView, CaretHost {
     /// The underline color of highlighted links, as in
     /// `TerminalView.linkUnderlineColor`; nil keeps the underline color.
     public var linkUnderlineColor: NSColor? { didSet { colorsChanged() } }
+    /// Highlighted link spans to draw underlined, in the same line numbering as
+    /// ``TerminalExternalFrame/topLine``. Nil clears the highlight.
+    public var linkHighlightRanges: [TerminalExternalLinkRange]? = nil {
+        didSet {
+            guard linkHighlightRanges != oldValue else { return }
+            requestRedraw()
+        }
+    }
 
     /// Whether the view shows a focused (filled, blinking) caret.
     public var hasFocus: Bool = false {
@@ -191,6 +204,23 @@ open class TerminalRenderView: NSView, CaretHost {
 
     /// The caret frame in view coordinates.
     public var caretFrame: CGRect { caretView?.frame ?? .zero }
+
+    /// Whether `view` is this render view or one of its internal rendering
+    /// subviews (such as the Metal surface or caret), rather than a host-added
+    /// overlay or control.
+    ///
+    /// Subclasses that manage pointer cursors or hover state use this after
+    /// `hitTest(_:)` to distinguish terminal content from scrollers, find bars,
+    /// banners, or other overlaid subviews. Override to include additional
+    /// subclass-owned subviews that should count as terminal content.
+    open func isTerminalContentView (_ view: NSView) -> Bool {
+        if view === self || view === caretView { return true }
+#if canImport(MetalKit)
+        return view === metalSurface
+#else
+        return false
+#endif
+    }
 
     /// Asks for a new frame from the source. Safe from any thread.
     public nonisolated func requestRedraw () {

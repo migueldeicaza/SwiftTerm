@@ -1099,16 +1099,18 @@ final class SnapshotTextBuilder {
         case .alwaysWithModifier:
             return context.enableOsc8Hyperlinks && context.commandActive && cell.hasPayload
         case .hover:
-            guard let highlight = context.linkHighlightRange?.first(where: { $0.row == row }) else {
+            guard let ranges = context.linkHighlightRange else {
                 return false
             }
-            return highlight.range.overlaps(column..<(column + width))
+            let cellRange = column..<(column + width)
+            return ranges.contains { $0.row == row && $0.range.overlaps(cellRange) }
         case .hoverWithModifier:
             guard context.commandActive,
-                  let highlight = context.linkHighlightRange?.first(where: { $0.row == row }) else {
+                  let ranges = context.linkHighlightRange else {
                 return false
             }
-            return highlight.range.overlaps(column..<(column + width))
+            let cellRange = column..<(column + width)
+            return ranges.contains { $0.row == row && $0.range.overlaps(cellRange) }
         }
     }
 
