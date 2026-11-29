@@ -14,6 +14,7 @@ import Testing
 @testable import SwiftTerm
 
 @MainActor
+@Suite(.serialized)
 struct MacPointerCursorTests {
     private let esc = "\u{1b}"
 
@@ -573,6 +574,86 @@ struct MacPointerCursorTests {
 
         view.linkHighlightMode = .hoverWithModifier
         #expect(NSCursor.current === NSCursor.iBeam)
+    }
+
+    @Test func togglingEnableOsc8HyperlinksRefreshesStationaryPointerOverLink() throws {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        view.feed(text: "\u{1b}]8;;https://example.com\u{7}link\u{1b}]8;;\u{7}")
+        let cell = try #require(view.cellDimension)
+        let linkPoint = view.convert(CGPoint(x: cell.width * 1.5, y: view.bounds.maxY - cell.height / 2), to: nil)
+        view.pointerLocationInTopmostWindow = { _ in linkPoint }
+        view.heldModifierFlags = { .command }
+        NSCursor.iBeam.set()
+
+        view.refreshPointer()
+        #expect(NSCursor.current === NSCursor.pointingHand)
+        let initialHighlight = view.linkHighlightRange
+        #expect(initialHighlight != nil)
+
+        // Assigning the unchanged value must not clear hover state.
+        view.enableOsc8Hyperlinks = true
+        #expect(view.linkHighlightRange == initialHighlight)
+
+        view.enableOsc8Hyperlinks = false
+        #expect(NSCursor.current === NSCursor.iBeam)
+
+        view.enableOsc8Hyperlinks = true
+        #expect(NSCursor.current === NSCursor.pointingHand)
+    }
+
+    @Test func directoryChangeAndShellResolutionRefreshStationaryPointer() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let dirWithFile = root.appendingPathComponent("with-file", isDirectory: true)
+        let srcDir = dirWithFile.appendingPathComponent("src", isDirectory: true)
+        let emptyDir = root.appendingPathComponent("empty", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("ok".utf8).write(to: srcDir.appendingPathComponent("main.txt"))
+
+        func flushMainQueue() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        view.feed(text: "src/main.txt:12")
+        let cell = try #require(view.cellDimension)
+        let linkPoint = view.convert(CGPoint(x: cell.width * 2, y: view.bounds.maxY - cell.height / 2), to: nil)
+        view.pointerLocationInTopmostWindow = { _ in linkPoint }
+        view.heldModifierFlags = { .command }
+        NSCursor.arrow.set()
+
+        // OSC 7 points to the directory with src/main.txt, but shell resolution is off.
+        view.feed(text: "\(esc)]7;file://\(dirWithFile.path)\u{07}")
+        await flushMainQueue()
+        #expect(NSCursor.current === NSCursor.iBeam)
+
+        // Turning resolvesLinksAgainstShellDirectory on updates the stationary pointer immediately.
+        view.resolvesLinksAgainstShellDirectory = true
+        #expect(NSCursor.current === NSCursor.pointingHand)
+
+        // Moving the shell to an empty directory updates the stationary pointer back to I-beam.
+        view.feed(text: "\(esc)]7;file://\(emptyDir.path)\u{07}")
+        await flushMainQueue()
+        #expect(NSCursor.current === NSCursor.iBeam)
+
+        // Moving back restores the pointing hand.
+        view.feed(text: "\(esc)]7;file://\(dirWithFile.path)\u{07}")
+        await flushMainQueue()
+        #expect(NSCursor.current === NSCursor.pointingHand)
     }
 
     private func mouseMove(to location: CGPoint, in window: NSWindow) throws -> NSEvent {
