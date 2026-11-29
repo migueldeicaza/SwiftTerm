@@ -71,9 +71,24 @@ for(const variant of variants){
       ['progress','\x1b]9;4;1;50\x07',e=>assert.deepEqual([e.state,e.progress],[1,50])],
       ['syncOutputChanged','\x1b[?2026h',e=>assert.equal(e.enabled,true)],
       ['syncOutputChanged','\x1b[?2026l',e=>assert.equal(e.enabled,false)],
-      ['mouseMode','\x1b[?1000h',e=>assert.equal(e.mode,2)]
+      ['mouseMode','\x1b[?1000h',e=>assert.equal(e.mode,2)],
+      ['pointerShape','\x1b]22;zoom-in\x1b\\',e=>assert.equal(e.name,'zoom-in')]
     ];
     for(const[type,input,check]of cases){t.write(input);const e=t.drainEvents().find(e=>e.type===type);assert.ok(e,type);check(e);}
+    assert.equal(t.inputState().pointerShape,'zoom-in');
+    t.write('\x1b]22;?none,zoom-in,bogus\x1b\\');
+    const queryReply=new TextDecoder().decode(t.readOutput());
+    assert.equal(queryReply,'\x1b]22;1,1,0\x1b\\');
+    t.consumeOutput(queryReply.length);
+    t.write('\x1b]22;>none\x1b\\');
+    assert.equal(t.inputState().pointerShape,'none');
+    assert.deepEqual(t.drainEvents().filter(e=>e.type==='pointerShape').map(e=>e.name),['none']);
+    t.write('\x1b]22;<\x1b\\');
+    assert.equal(t.inputState().pointerShape,'zoom-in');
+    assert.deepEqual(t.drainEvents().filter(e=>e.type==='pointerShape').map(e=>e.name),['zoom-in']);
+    t.reset();
+    assert.equal(t.inputState().pointerShape,'');
+    assert.deepEqual(t.drainEvents().filter(e=>e.type==='pointerShape').map(e=>e.name),['']);
     t.write('\x1b]52;c;?\x07');assert.equal(t.readOutput().length,0);t.dispose();
   });
   test(`${variant}: synchronized output timeout is delivered on the next snapshot`,{skip:!available},async()=>{

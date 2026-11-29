@@ -104,12 +104,25 @@ struct ImmutableFontReference: @unchecked Sendable {
     var value: TTFont { storage }
 }
 
+/// Immutable `CTFont` array captured once on the main actor so per-run
+/// primary-font checks do not allocate.
+struct ImmutableCTFontList: @unchecked Sendable {
+    let values: [CTFont]
+
+    @MainActor
+    init (_ fonts: [CTFont]) {
+        values = fonts.map { ImmutableFontReference($0 as TTFont).value as CTFont }
+    }
+}
+
 /// The four immutable fonts used by one frame.
 struct FrameFontSet: Sendable {
     private let normalReference: ImmutableFontReference
     private let boldReference: ImmutableFontReference
     private let italicReference: ImmutableFontReference
     private let boldItalicReference: ImmutableFontReference
+    private let unCascadedPrimaryFaces: ImmutableCTFontList
+    let cascadeSignature: UInt64
 
     @MainActor
     init (_ fonts: TerminalView.FontSet) {
@@ -117,6 +130,8 @@ struct FrameFontSet: Sendable {
         boldReference = ImmutableFontReference(fonts.bold)
         italicReference = ImmutableFontReference(fonts.italic)
         boldItalicReference = ImmutableFontReference(fonts.boldItalic)
+        unCascadedPrimaryFaces = ImmutableCTFontList(fonts.unCascadedPrimaryFaces)
+        cascadeSignature = fonts.cascadeSignature
     }
 
     var normal: TTFont { normalReference.value }
@@ -124,11 +139,17 @@ struct FrameFontSet: Sendable {
     var italic: TTFont { italicReference.value }
     var boldItalic: TTFont { boldItalicReference.value }
 
-    /// True when `font` is one of the frame's fonts; false for a font
-    /// CoreText substituted from its fallback cascade.
+    /// True when `font` is one of the frame's primary fonts (including an
+    /// un-cascaded primary face resolved from a styled face's cascade); false
+    /// for a font CoreText substituted from a fallback cascade.
     func contains (_ font: CTFont) -> Bool {
-        CFEqual(font, normal) || CFEqual(font, bold)
-            || CFEqual(font, italic) || CFEqual(font, boldItalic)
+        FontCascade.isPrimaryFace(
+            font,
+            normal: normal as CTFont,
+            bold: bold as CTFont,
+            italic: italic as CTFont,
+            boldItalic: boldItalic as CTFont,
+            unCascadedPrimaryFaces: unCascadedPrimaryFaces.values)
     }
 
     func underlinePosition () -> CGFloat {
@@ -274,6 +295,7 @@ final class FrameCaptureCache {
         let current = [view.fontSet.normal, view.fontSet.bold,
                        view.fontSet.italic, view.fontSet.boldItalic]
         if let cachedFonts,
+           cachedFonts.cascadeSignature == view.fontSet.cascadeSignature,
            sourceFonts.count == current.count,
            zip(sourceFonts, current).allSatisfy({ $0.0.isEqual($0.1) }) {
             return cachedFonts
@@ -483,6 +505,10 @@ final class CoreGraphicsRenderCache {
         cgColors.removeAll(keepingCapacity: true)
     }
 
+    func clearLines() {
+        ctLines.removeAll(keepingCapacity: true)
+    }
+
     /// Only short segments are cached. They are isolated BiDi cells whose
     /// layout cost is much greater than the key-copy cost. Host fallback runs
     /// also include the font object identity because platform font equality
@@ -570,6 +596,7 @@ struct FrameViewState: Sendable {
     let cellPixelHeight: Int
     let imageScale: CGFloat
     let metalBufferingMode: MetalBufferingMode
+    let metalTextBlending: MetalTextBlending
     let fontSmoothing: Bool
     let antiAliasCustomBlockGlyphs: Bool
     let cursorHasFocus: Bool
@@ -618,6 +645,7 @@ struct FrameViewState: Sendable {
         cellPixelHeight = cellPixelDimension(cellDimension.height, scale: backingScale)
         imageScale = view.getImageScale()
         metalBufferingMode = view.metalBufferingMode
+        metalTextBlending = view.metalTextBlending
         antiAliasCustomBlockGlyphs = view.antiAliasCustomBlockGlyphs
         appearance = view.frameCaptureCache.appearance(for: view)
         customBlockGlyphs = view.customBlockGlyphs
@@ -695,6 +723,7 @@ struct SnapshotRenderContext {
     let renderingScale: CGFloat
     let imageScale: CGFloat
     let metalBufferingMode: MetalBufferingMode
+    let metalTextBlending: MetalTextBlending
     let fontSmoothing: Bool
     let antiAliasCustomBlockGlyphs: Bool
     let cursorHasFocus: Bool
@@ -746,6 +775,7 @@ struct SnapshotRenderContext {
     let bidiHostPolicy: BidiHostPolicy
     let glyphFallbackProvider: (any TerminalGlyphFallbackProvider)?
     let cols: Int
+    let rows: Int
 
     /// Identifies the values used to build attributed-string dictionaries.
     /// Equal visual inputs produce the same identity across frames, so the
@@ -756,13 +786,13 @@ struct SnapshotRenderContext {
     init (viewState: FrameViewState, snapshot: TerminalSnapshot) {
         self.init(viewState: viewState, style: snapshot.style,
                   nativeColors: snapshot.nativeColors(for: viewState.appearance),
-                  cols: snapshot.cols,
+                  cols: snapshot.cols, rows: snapshot.rowCount,
                   searchMatchRows: snapshot.searchMatchRows,
                   searchMatchFirstRow: snapshot.firstRow)
     }
 
     init (viewState: FrameViewState, style: SnapshotStyle, ansiColors: [Color],
-          cols: Int) {
+          cols: Int, rows: Int) {
         let appearance = viewState.appearance
         self.init(
             viewState: viewState,
@@ -779,11 +809,11 @@ struct SnapshotRenderContext {
                 ansiColors: ansiColors.map(TTColor.make(color:)),
                 searchMatchBackgroundColor: appearance.searchMatchBackgroundColor?.nativeColor,
                 searchMatchForegroundColor: appearance.searchMatchForegroundColor?.nativeColor),
-            cols: cols)
+            cols: cols, rows: rows)
     }
 
     private init (viewState: FrameViewState, style: SnapshotStyle,
-                  nativeColors: SnapshotNativeColors, cols: Int,
+                  nativeColors: SnapshotNativeColors, cols: Int, rows: Int,
                   searchMatchRows: [[Range<Int>]] = [], searchMatchFirstRow: Int = 0) {
         fonts = viewState.fonts
         cellDimension = viewState.cellDimension
@@ -793,6 +823,7 @@ struct SnapshotRenderContext {
         cursorHasFocus = viewState.cursorHasFocus
         imageScale = viewState.imageScale
         metalBufferingMode = viewState.metalBufferingMode
+        metalTextBlending = viewState.metalTextBlending
         antiAliasCustomBlockGlyphs = viewState.antiAliasCustomBlockGlyphs
         effectiveForegroundColor = nativeColors.effectiveForegroundColor
         effectiveBackgroundColor = nativeColors.effectiveBackgroundColor
@@ -834,12 +865,14 @@ struct SnapshotRenderContext {
         bidiHostPolicy = viewState.bidiHostPolicy
         glyphFallbackProvider = viewState.glyphFallbackProvider
         self.cols = cols
+        self.rows = rows
 
         var identityHasher = Hasher()
         identityHasher.combine(fonts.normal.hash)
         identityHasher.combine(fonts.bold.hash)
         identityHasher.combine(fonts.italic.hash)
         identityHasher.combine(fonts.boldItalic.hash)
+        identityHasher.combine(fonts.cascadeSignature)
         identityHasher.combine(glyphFallbackProvider?.cacheIdentity ?? 0)
         identityHasher.combine(effectiveForegroundColor.hash)
         identityHasher.combine(effectiveBackgroundColor.hash)
@@ -1622,6 +1655,7 @@ extension TerminalView {
         let owner = renderOwner
         let signal = frameSignal
         let diagnosticsState = diagnosticsState
+        let outputGeneration = outputGeneration
         feedSender.configure(
             feedBytes: { bytes in
                 signal.markDirty()
@@ -1632,6 +1666,7 @@ extension TerminalView {
                     diagnostics.bytesFed += bytes.count
                     diagnostics.batches += 1
                 }
+                outputGeneration.withLock { $0 &+= 1 }
                 signal.markDirty()
             },
             feedText: { text in
@@ -1641,6 +1676,7 @@ extension TerminalView {
                     diagnostics.bytesFed += text.utf8.count
                     diagnostics.batches += 1
                 }
+                outputGeneration.withLock { $0 &+= 1 }
                 signal.markDirty()
             })
     }
@@ -1697,7 +1733,12 @@ extension TerminalView {
     /// Defaults to `true` (standard macOS font smoothing).
     @objc open var fontSmoothing: Bool {
         get { _fontSmoothing }
-        set { _fontSmoothing = newValue }
+        set {
+            guard _fontSmoothing != newValue else { return }
+            _fontSmoothing = newValue
+            withTerminal { $0.updateFullScreen() }
+            frameDriver.markDirty()
+        }
     }
 #endif
 
@@ -1721,6 +1762,7 @@ extension TerminalView {
         self.urlAttributes = [:]
         self.colors = Array(repeating: nil, count: 256)
         self.trueColors = [:]
+        coreGraphicsRenderCache.clearLines()
     }
     
     // This is invoked when the font changes to recompute state
@@ -1775,8 +1817,21 @@ extension TerminalView {
         caretView.updateCursorStyle()
     }
     
-    /// The frame used by the caretView
+    /// The frame of the cell under the cursor, in view coordinates.
+    ///
+    /// With Core Graphics, it is the frame of the caret view, at the cursor
+    /// that the last frame drew. With Metal, the renderer draws the cursor and
+    /// does not move the caret view. Then SwiftTerm calculates the frame from
+    /// the terminal's cursor.
+    ///
+    /// You can read this property in a delegate callback that holds the
+    /// terminal lock.
     public var caretFrame: CGRect {
+#if canImport(MetalKit)
+        if isUsingMetalRenderer, let rect = liveCaretRect() {
+            return rect
+        }
+#endif
         return caretView?.frame ?? CGRect.zero
     }
     
@@ -1888,12 +1943,20 @@ extension TerminalView {
     public var enableOsc8Hyperlinks: Bool {
         get { withTerminal { $0.enableOsc8Hyperlinks } }
         set {
-            withTerminal { $0.enableOsc8Hyperlinks = newValue }
+            let changed = withTerminal { terminal -> Bool in
+                guard terminal.enableOsc8Hyperlinks != newValue else { return false }
+                terminal.enableOsc8Hyperlinks = newValue
+                return true
+            }
+            guard changed else { return }
             linkHighlightRange = nil
 #if os(macOS)
             removePreviewUrl()
 #endif
             frameDriver.markDirty()
+#if os(macOS)
+            refreshPointer()
+#endif
         }
     }
 
@@ -2647,6 +2710,9 @@ extension TerminalView {
         onMain { [weak self] in
             guard let self else { return }
             self.terminalDelegate?.hostCurrentDirectoryUpdate(source: self, directory: directory)
+#if os(macOS)
+            self.refreshPointer()
+#endif
         }
     }
 
@@ -2797,10 +2863,78 @@ extension TerminalView {
     {
         let capturedTitle = title
         let capturedBody = body
-        onMain {
-            let _ = capturedTitle
-            let _ = capturedBody
+        onMain { [weak self] in
+            guard let self, self.uiShutdownState == .active else { return }
+            self.terminalDelegate?.notification(source: self, title: capturedTitle, body: capturedBody)
         }
+    }
+
+    // MARK: Progress reports (OSC 9;4)
+
+    /// Applies a report to the bar and tells the host.
+    ///
+    /// Nothing reaches the host once the view is closing: a report the parser
+    /// queued before ``updateUiClosed()``, or one the process writes after it,
+    /// would land after the removal the close sent and leave the host busy for
+    /// a session that is gone. A removal is passed on only while a report is
+    /// live, so the host hears each report end once, and never an end it did
+    /// not hear start: some shell integrations send `9;4;0` at every prompt.
+    @MainActor
+    func handleProgressReport(_ report: Terminal.ProgressReport) {
+        guard uiShutdownState == .active else { return }
+        if report.state == .remove {
+            let wasLive = currentProgressReport != nil
+            clearProgressReport()
+            guard wasLive else { return }
+        } else {
+            currentProgressReport = report
+            progressBarView?.apply(state: report.state, progress: report.progress)
+            resetProgressReportTimer()
+        }
+        terminalDelegate?.progressReport(source: self, report: report)
+    }
+
+    /// Ends the live OSC 9;4 report, and tells the host with a removal.
+    /// Nothing happens when no report is live.
+    ///
+    /// The view calls it when the silence timer runs out, and
+    /// ``LocalProcessTerminalView`` calls it when its process exits. A host
+    /// that runs its own session, an SSH connection or its own
+    /// ``LocalProcess``, calls it when that session ends, since a program
+    /// that goes away mid-report never sends its removal.
+    ///
+    /// It also works while ``updateUiClosed()`` waits for the GPU to finish,
+    /// so a host is not left busy until that close is retried.
+    @MainActor
+    public func endProgressReport() {
+        guard uiShutdownState != .stopped, currentProgressReport != nil else { return }
+        clearProgressReport()
+        terminalDelegate?.progressReport(source: self, report: Terminal.ProgressReport(state: .remove, progress: nil))
+    }
+
+    @MainActor
+    func clearProgressReport() {
+        cancelProgressReportTimer()
+        currentProgressReport = nil
+        progressBarView?.apply(state: .remove, progress: nil)
+    }
+
+    /// Clears the report while the view is stopping, and says whether the host
+    /// is owed its removal. ``updateUiClosed()`` sends it once the view has
+    /// stopped, so a host that closes the session when it hears the removal
+    /// finds the teardown finished, and its own ``updateUiClosed()`` returns
+    /// at once.
+    @MainActor
+    func shutdownProgressReport() -> Bool {
+        let owed = currentProgressReport != nil
+        clearProgressReport()
+        return owed
+    }
+
+    /// The removal owed for a report that was live when the view closed.
+    @MainActor
+    func reportClosedProgressRemoval() {
+        terminalDelegate?.progressReport(source: self, report: Terminal.ProgressReport(state: .remove, progress: nil))
     }
     
     //
@@ -2987,7 +3121,8 @@ extension TerminalView {
             textBlinkVisible: textBlinkVisible)
         let context = SnapshotRenderContext(viewState: FrameViewState(view: self),
                                             style: liveStyle,
-                                            ansiColors: terminal.ansiColors, cols: cols)
+                                            ansiColors: terminal.ansiColors, cols: cols,
+                                            rows: terminal.rows)
         var result = textBuilder.buildAttributedString(row: snapshotRow, absoluteRow: row,
                                                        context: context)
         result.images = line.images
@@ -3191,12 +3326,18 @@ extension CoreGraphicsPaintHost {
                                               renderingScale: 1)
     }
 
-    /// True when `font` is one of the view's fonts; false for a font
-    /// CoreText substituted from its fallback cascade.
+    /// True when `font` is one of the view's primary fonts (including an
+    /// un-cascaded primary face resolved from a styled face's cascade); false
+    /// for a font CoreText substituted from a fallback cascade.
     func isPrimaryFont (_ font: CTFont) -> Bool
     {
-        CFEqual(font, fontSet.normal) || CFEqual(font, fontSet.bold)
-            || CFEqual(font, fontSet.italic) || CFEqual(font, fontSet.boldItalic)
+        FontCascade.isPrimaryFace(
+            font,
+            normal: fontSet.normal as CTFont,
+            bold: fontSet.bold as CTFont,
+            italic: fontSet.italic as CTFont,
+            boldItalic: fontSet.boldItalic as CTFont,
+            unCascadedPrimaryFaces: fontSet.unCascadedPrimaryFaces)
     }
 
     /// Policy-aware variant for host glyph-fallback runs: applies the run's
@@ -4427,23 +4568,84 @@ extension TerminalView {
         } else if cursor.hidden && caretView.superview == self {
             caretView.removeFromSuperview()
         }
-        let doublePosition = cursor.renderMode == .single ? 1.0 : 2.0
-        #if os(iOS) || os(visionOS)
-        let offset = cellDimension.height * CGFloat(cursor.absoluteRow)
-        let lineOrigin = CGPoint(x: 0, y: offset)
-        #else
-        let offset = cellDimension.height * CGFloat(cursor.screenRow + 1)
-        let lineOrigin = CGPoint(x: 0, y: frame.height - offset)
-        #endif
-        caretView.frame.origin = CGPoint(
-            x: lineOrigin.x + cellDimension.width * doublePosition * CGFloat(cursor.visualCol),
-            y: lineOrigin.y)
-        caretView.frame.size.width = cellDimension.width * doublePosition *
-            CGFloat(cursor.columnWidth)
+        let rect = caretRect(screenRow: cursor.screenRow, absoluteRow: cursor.absoluteRow,
+                             visualCol: cursor.visualCol, columnWidth: cursor.columnWidth,
+                             renderMode: cursor.renderMode)
+        caretView.frame.origin = rect.origin
+        caretView.frame.size.width = rect.width
         caretView.powerlineRenderMode = cursor.renderMode
         caretView.setText(cursor.renderData)
     }
     
+    /// The caret rectangle, in view coordinates, for a cursor at these cells.
+    /// The height is one cell; `caretView` gets its height from `updateCaretView`.
+    func caretRect (screenRow: Int, absoluteRow: Int, visualCol: Int, columnWidth: Int,
+                    renderMode: BufferLine.RenderLineMode) -> CGRect
+    {
+        let doublePosition = renderMode == .single ? 1.0 : 2.0
+        #if os(iOS) || os(visionOS)
+        let y = cellDimension.height * CGFloat(absoluteRow)
+        #else
+        let y = frame.height - cellDimension.height * CGFloat(screenRow + 1)
+        #endif
+        return CGRect(x: cellDimension.width * doublePosition * CGFloat(visualCol),
+                      y: y,
+                      width: cellDimension.width * doublePosition * CGFloat(columnWidth),
+                      height: cellDimension.height)
+    }
+
+#if canImport(MetalKit)
+    /// Calculates the caret rectangle, in view coordinates, from the terminal's
+    /// live cursor. Use it only when Metal draws the cursor: Metal does not
+    /// move `caretView`.
+    ///
+    /// On macOS, when the cursor is not on a visible row (the user scrolled
+    /// back), the rectangle goes on the nearest visible row, at the cursor
+    /// column. On iOS and visionOS, the view is a scroll view and `caretRect`
+    /// calculates y from the absolute row. Thus the rectangle stays at the
+    /// cursor row in the content.
+    ///
+    /// The terminal lock is not reentrant. When the calling thread holds the
+    /// lock (for example in a delegate callback), this function reads the
+    /// terminal directly. It cannot then enter the render owner, so it uses
+    /// the logical column also on a BiDi row.
+    ///
+    /// This function does not do a BiDi layout under the terminal lock. It
+    /// gets the visual column from the BiDi layout of the last render
+    /// snapshot, after it releases the lock.
+    func liveCaretRect () -> CGRect?
+    {
+        let lockHeld = terminal.terminalLock.isLockedByCurrentThread
+        let read = { (terminal: Terminal) -> (screenRow: Int, absoluteRow: Int, logicalCol: Int,
+                                               columnWidth: Int, renderMode: BufferLine.RenderLineMode,
+                                               onScreen: Bool)? in
+            let buffer = terminal.displayBuffer
+            let absoluteRow = buffer.yBase + buffer.y
+            guard terminal.rows > 0, absoluteRow >= 0, absoluteRow < buffer.lines.count else {
+                return nil
+            }
+            let screenRow = absoluteRow - buffer.yDisp
+            let onScreen = screenRow >= 0 && screenRow < terminal.rows
+            let line = buffer.lines[absoluteRow]
+            // The same cell that the render snapshot uses for its cursor.
+            let logicalCol = line.count > 0 ? max(0, min(buffer.x, line.count - 1)) : buffer.x
+            let width = line.count > 0 ? max(1, Int(line.packedView(at: logicalCol).width)) : 1
+            return (min(max(screenRow, 0), terminal.rows - 1), absoluteRow, logicalCol,
+                    width, line.renderMode, onScreen)
+        }
+        guard let cursor = lockHeld ? read(terminal) : withTerminal(read) else { return nil }
+        var visualCol = cursor.logicalCol
+        if !lockHeld, cursor.onScreen,
+           let column = renderOwner.snapshotVisualColumn(absoluteRow: cursor.absoluteRow,
+                                                         logicalColumn: cursor.logicalCol) {
+            visualCol = column
+        }
+        return caretRect(screenRow: cursor.screenRow, absoluteRow: cursor.absoluteRow,
+                         visualCol: visualCol, columnWidth: cursor.columnWidth,
+                         renderMode: cursor.renderMode)
+    }
+#endif
+
     /// Queues a frame without waiting for the next display-link callback.
     func updateDisplay ()
     {
@@ -4671,6 +4873,7 @@ extension TerminalView {
             diagnostics.bytesFed += count
             diagnostics.batches += 1
         }
+        outputGeneration.withLock { $0 &+= 1 }
     }
 
     func setupFrameDriver () {
@@ -4970,6 +5173,11 @@ extension TerminalView {
     /// Call this after a remote process exits and its output is parsed.
     public func programStatusProcessExited() {
         withTerminal { $0.programStatusProcessExited() }
+    }
+
+    /// Empties both pointer-shape stacks after a remote or child process exits.
+    public func resetMousePointerShapes() {
+        withTerminal { $0.resetMousePointerShapes() }
     }
          
     /**
@@ -5599,6 +5807,12 @@ extension TerminalViewDelegate {
         request: KittyClipboardPermissionRequest
     ) -> KittyClipboardPermissionResult {
         .deny
+    }
+
+    public func progressReport(source: TerminalView, report: Terminal.ProgressReport) {
+    }
+
+    public func notification(source: TerminalView, title: String, body: String) {
     }
 }
 
