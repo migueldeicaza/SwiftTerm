@@ -272,6 +272,25 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
+    /// Whether the URLs that SwiftTerm detects in the text are underlined in
+    /// the same way as OSC 8 links. The default is `false`.
+    ///
+    /// It applies when ``linkHighlightMode`` is `.always`, and when it is
+    /// `.alwaysWithModifier` while the modifier key is pressed. The `.hover`
+    /// and `.hoverWithModifier` modes ignore it. A click or tap that follows
+    /// the highlight mode rules opens an underlined URL.
+    ///
+    /// Only URLs that start with a scheme, such as `https://`, are
+    /// underlined. Detected file paths are not. A URL in a line that wraps
+    /// onto more than 100 rows is also not underlined.
+    public var underlineDetectedLinks: Bool = false {
+        didSet {
+            guard underlineDetectedLinks != oldValue else { return }
+            withTerminal { $0.updateFullScreen() }
+            frameDriver.markDirty()
+        }
+    }
+
     /// Controls how a touch on a link activates it.
     ///
     /// A finger cannot hover, so the ``linkHighlightMode`` rules that apply to

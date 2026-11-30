@@ -666,10 +666,11 @@ final class TerminalRenderOwner: Sendable {
                         dependencies.upperBound - buffer.yDisp)
                 }
 
-                // A change of search highlights can be on rows that have
-                // no new content. The update range reports only content, so
-                // the region gets these rows but `rangeChanged` does not.
-                if let matchRows = session.snapshot.searchMatchChangedRows {
+                // A change of search highlights or of detected links can be
+                // on rows that have no new content. The update range reports
+                // only content, so the region gets these rows but
+                // `rangeChanged` does not.
+                if let matchRows = session.snapshot.highlightChangedRows {
                     redrawStart = min(redrawStart, matchRows.lowerBound)
                     redrawEnd = max(redrawEnd, matchRows.upperBound)
                 }
@@ -695,11 +696,11 @@ final class TerminalRenderOwner: Sendable {
                     cursorRowCount: session.snapshot.rowCount,
                     scrollPosition: capturedScrollPosition)
             } else if session.snapshot.appearanceChanged ||
-                        session.snapshot.searchMatchChangedRows != nil {
+                        session.snapshot.highlightChangedRows != nil {
 #if os(macOS)
                 let region: CGRect
                 if !session.snapshot.appearanceChanged, buffer.yDisp == buffer.yBase,
-                   let matchRows = session.snapshot.searchMatchChangedRows {
+                   let matchRows = session.snapshot.highlightChangedRows {
                     region = Self.dirtyRegion(rows: matchRows, terminalRows: terminal.rows,
                                               viewState: request.viewState)
                 } else {
