@@ -4326,8 +4326,8 @@ open class Terminal {
         /// Parses the dimension specification ("auto", "N%", "Npx" or "N") and returns the enum value for it
         /// puts some artificial limits, to prevent bloat or attacks
         func parseDimension(_ kv: [String:String], key: String) -> ImageSizeRequest {
-            let artificialDimensionSizeLimit = 1024*4
-            let artificialColumnLimit = 200
+            let artificialDimensionSizeLimit = options.inlineImages.maximumDisplayDimension
+            let artificialColumnLimit = options.inlineImages.maximumExplicitColumns
             
             guard let v = kv [key] else {
                 return .auto
@@ -4338,10 +4338,10 @@ open class Terminal {
                 return .auto
             }
             if v.hasSuffix("px") {
-                if let n = Int (v.dropLast(2)), n > 0, n < artificialDimensionSizeLimit { return .pixels (n) }
+                if let n = Int (v.dropLast(2)), n > 0, n <= artificialDimensionSizeLimit { return .pixels (n) }
                 return .auto
             }
-            if let n = Int (v), n > 0, n < artificialColumnLimit { return .cells(n) }
+            if let n = Int (v), n > 0, n <= artificialColumnLimit { return .cells(n) }
             return .auto
         }
         

@@ -237,9 +237,38 @@ final class KittyGraphicsState {
 }
 
 extension Terminal {
-    private static let kittyMaxImageBytes = 400 * 1024 * 1024
-    private static let kittyMaxImageDimension = 10000
     static let kittyMaxApcBytes = 65 * 1024 * 1024
+
+    /// Complete set of ImageIO raster type identifiers that SwiftTerm decodes.
+    /// SwiftTerm rejects every other container type, including SVG, PDF, EPS,
+    /// PSD, DICOM, and camera RAW formats.
+    static let allowedRasterImageTypes: Set<String> = [
+        "public.png",
+        "public.jpeg",
+        "com.compuserve.gif",
+        "public.tiff",
+        "com.microsoft.bmp",
+        "org.webmproject.webp",
+        "public.heic",
+        "public.heif",
+        "public.avif",
+        "public.jpeg-xl",
+        "public.jpeg-2000",
+        "com.microsoft.ico",
+        "com.apple.icns",
+    ]
+
+    private var kittyMaxImageBytesLimit: Int {
+        options.kittyGraphics.maximumImageBytes
+    }
+
+    private var kittyMaxImageDimensionLimit: Int {
+        options.kittyGraphics.maximumImageDimension
+    }
+
+    private var kittyMaxPlacementCellsLimit: Int {
+        options.kittyGraphics.maximumPlacementCells
+    }
 
     private var kittyGraphicsStore: KittyGraphicsScreenState {
         kittyGraphicsState.activeIsAlternate = isCurrentBufferAlternate
@@ -379,7 +408,7 @@ extension Terminal {
             if key == "z" || key == "H" || key == "V" {
                 return Int(Int32(bitPattern: raw))
             }
-            return Int(raw)
+            return Int(clamping: raw)
         }
 
         func uintValue(_ key: String) -> UInt32? {
@@ -880,7 +909,9 @@ extension Terminal {
             deletePlacementsInColumn(control.cropX)
         case "y":
             guard control.cropY > 0 else { return }
-            let row = control.cropY - 1 + buffer.yBase
+            let rowAdd = (control.cropY - 1).addingReportingOverflow(buffer.yBase)
+            guard !rowAdd.overflow else { return }
+            let row = rowAdd.partialValue
             selectedImageIds = imageIdsForPlacements { !$0.isVirtual && recordIntersectsRow($0, row: row) }
             deletePlacementsInRow(control.cropY)
         case "z":
@@ -888,8 +919,8 @@ extension Terminal {
             deletePlacementsWithZIndex(control.zIndex)
         case "r":
             guard control.cropY > 0, control.cropX <= control.cropY else { return }
-            let minId = UInt32(max(0, control.cropX))
-            let maxId = UInt32(control.cropY)
+            let minId = UInt32(clamping: max(0, control.cropX))
+            let maxId = UInt32(clamping: control.cropY)
             selectedImageIds = Set(kittyGraphicsState.imagesById.keys.filter { $0 >= minId && $0 <= maxId })
             deletePlacementsByImageIdRange(minId: minId, maxId: maxId)
         case "f":
@@ -985,7 +1016,7 @@ extension Terminal {
     ) -> (payload: KittyGraphicsPayload?, errorMessage: String?) {
         guard !base64Payload.isEmpty,
               let decoded = decodeKittyBase64Payload(base64Payload),
-              decoded.count <= Terminal.kittyMaxImageBytes else {
+              decoded.count <= kittyMaxImageBytesLimit else {
             return (nil, "EINVAL: invalid data")
         }
         if control.format != 0 && control.format != 24 &&
@@ -996,8 +1027,8 @@ extension Terminal {
             guard control.width > 0, control.height > 0 else {
                 return (nil, "EINVAL: dimensions required")
             }
-            guard control.width <= Terminal.kittyMaxImageDimension,
-                  control.height <= Terminal.kittyMaxImageDimension else {
+            let bytesPerPixel = control.format == 24 ? 3 : 4
+            guard validateKittyRawDimensions(width: control.width, height: control.height, bytesPerPixel: bytesPerPixel) else {
                 return (nil, "EINVAL: dimensions too large")
             }
         }
@@ -1005,7 +1036,7 @@ extension Terminal {
         if let compression = control.compression {
             guard compression == "z" else { return (nil, "EINVAL: unsupported format") }
             guard let inflated = decompressZlib(decoded, limit: kittyInflateLimit(control: control)),
-                  inflated.count <= Terminal.kittyMaxImageBytes else {
+                  inflated.count <= kittyMaxImageBytesLimit else {
                 return (nil, "EINVAL: decompression failed")
             }
             rawData = inflated
@@ -1062,7 +1093,11 @@ extension Terminal {
     }
 
     /// Read IHDR before invoking a decoder that can allocate from its dimensions.
-    func validateKittyPNGHeader(_ data: Data) -> Bool {
+    func validateKittyPNGHeader(
+        _ data: Data,
+        maxDimension: Int? = nil,
+        maxPixelBytes: Int? = nil
+    ) -> Bool {
         let signature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
         guard data.count >= 33, data.starts(with: signature) else { return false }
         let header = Array(data.prefix(33))
@@ -1085,7 +1120,12 @@ extension Terminal {
         // Apply the existing per-buffer limit to samples and RGBA8 output.
         // This checks the larger buffer, not total peak decoder memory.
         let bytesPerPixel = max(4, (channels * depth + 7) / 8)
-        return validateKittyRawDimensions(width: width, height: height, bytesPerPixel: bytesPerPixel)
+        return validateKittyRawDimensions(
+            width: width,
+            height: height,
+            bytesPerPixel: bytesPerPixel,
+            maxDimension: maxDimension,
+            maxPixelBytes: maxPixelBytes)
     }
 
     private func decodePngToRgba(_ data: Data) -> (bytes: [UInt8], width: Int, height: Int)? {
@@ -1183,7 +1223,7 @@ extension Terminal {
     }
 
     private func decodeKittyPayloadData(control: KittyGraphicsControl, rawData: Data) -> KittyGraphicsPayload? {
-        guard rawData.count <= Terminal.kittyMaxImageBytes else {
+        guard rawData.count <= kittyMaxImageBytesLimit else {
             return nil
         }
 
@@ -1253,36 +1293,64 @@ extension Terminal {
             return nil
         }
         guard let inflated = decompressZlib(data, limit: kittyInflateLimit(control: control)),
-              inflated.count <= Terminal.kittyMaxImageBytes else {
+              inflated.count <= kittyMaxImageBytesLimit else {
             return nil
         }
         return inflated
     }
 
-    private func validateKittyDimensions(width: Int, height: Int) -> Bool {
-        guard width > 0, height > 0 else {
+    private func validateKittyDimensions(
+        width: Int,
+        height: Int,
+        maxDimension: Int? = nil
+    ) -> Bool {
+        let dimensionLimit = maxDimension ?? kittyMaxImageDimensionLimit
+        guard width > 0, height > 0, dimensionLimit > 0 else {
             return false
         }
-        return width <= Terminal.kittyMaxImageDimension && height <= Terminal.kittyMaxImageDimension
+        return width <= dimensionLimit && height <= dimensionLimit
     }
 
-    private func validateKittyRawDimensions(width: Int, height: Int, bytesPerPixel: Int) -> Bool {
-        guard validateKittyDimensions(width: width, height: height) else {
+    private func validateKittyRawDimensions(
+        width: Int,
+        height: Int,
+        bytesPerPixel: Int,
+        maxDimension: Int? = nil,
+        maxPixelBytes: Int? = nil
+    ) -> Bool {
+        guard bytesPerPixel > 0,
+              validateKittyDimensions(width: width, height: height, maxDimension: maxDimension) else {
             return false
         }
-        let pixelCount = Int64(width) * Int64(height)
-        let limit = Int64(Terminal.kittyMaxImageBytes) / Int64(bytesPerPixel)
+        let byteLimit = maxPixelBytes ?? kittyMaxImageBytesLimit
+        guard byteLimit > 0 else { return false }
+        let (pixelCount, overflow) = Int64(width).multipliedReportingOverflow(by: Int64(height))
+        guard !overflow else { return false }
+        let limit = Int64(byteLimit) / Int64(bytesPerPixel)
         return pixelCount <= limit
     }
 
     #if canImport(ImageIO)
-    /// Check metadata for every ImageIO container before creating its bitmap.
-    func validatedKittyImageDimensions(_ source: CGImageSource) -> (width: Int, height: Int)? {
+    /// Check format allowlist and metadata for every ImageIO container before creating its bitmap.
+    func validatedKittyImageDimensions(
+        _ source: CGImageSource,
+        maxDimension: Int? = nil,
+        maxPixelBytes: Int? = nil
+    ) -> (width: Int, height: Int)? {
+        guard let type = CGImageSourceGetType(source) as String?,
+              Self.allowedRasterImageTypes.contains(type) else {
+            return nil
+        }
         let metadataOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, metadataOptions) as? [CFString: Any],
               let width = props[kCGImagePropertyPixelWidth] as? Int,
               let height = props[kCGImagePropertyPixelHeight] as? Int,
-              validateKittyRawDimensions(width: width, height: height, bytesPerPixel: 4) else {
+              validateKittyRawDimensions(
+                width: width,
+                height: height,
+                bytesPerPixel: 4,
+                maxDimension: maxDimension,
+                maxPixelBytes: maxPixelBytes) else {
             return nil
         }
         return (width, height)
@@ -1321,7 +1389,7 @@ extension Terminal {
         }
 
         guard let rawData = decompressKittyData(data, control: control),
-              rawData.count <= Terminal.kittyMaxImageBytes else {
+              rawData.count <= kittyMaxImageBytesLimit else {
             return (nil, "EINVAL: bad payload")
         }
         guard let payload = decodeKittyPayloadData(control: control, rawData: rawData) else {
@@ -1359,7 +1427,7 @@ extension Terminal {
             return (nil, "EINVAL: bad payload")
         }
         guard let rawData = decompressKittyData(data, control: control),
-              rawData.count <= Terminal.kittyMaxImageBytes else {
+              rawData.count <= kittyMaxImageBytesLimit else {
             return (nil, "EINVAL: bad payload")
         }
         guard let payload = decodeKittyPayloadData(control: control, rawData: rawData) else {
@@ -1444,8 +1512,9 @@ extension Terminal {
         var st = stat()
         guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
         let fileSize = Int64(st.st_size)
+        let maxImageBytes = kittyMaxImageBytesLimit
         guard fileSize >= 0,
-              fileSize <= Int64(Terminal.kittyMaxImageBytes),
+              fileSize <= Int64(maxImageBytes),
               Int64(offset) <= fileSize else { return nil }
         if size > 0, Int64(size) > fileSize - Int64(offset) { return nil }
 
@@ -1456,7 +1525,7 @@ extension Terminal {
             }
         }
 
-        let maxRead = size > 0 ? min(size, Terminal.kittyMaxImageBytes) : Terminal.kittyMaxImageBytes
+        let maxRead = size > 0 ? min(size, maxImageBytes) : maxImageBytes
         let remaining = min(Int64(maxRead), fileSize - Int64(offset))
         if remaining <= 0 {
             return Data()
@@ -1529,7 +1598,7 @@ extension Terminal {
         guard statSize > 0 else {
             return nil
         }
-        if statSize > Terminal.kittyMaxImageBytes {
+        if statSize > kittyMaxImageBytesLimit {
             return nil
         }
         if let expectedSize, statSize < expectedSize {
@@ -1584,10 +1653,6 @@ extension Terminal {
             return false
         }
 
-        if let placementId = control.placementId {
-            removeKittyPlacement(imageId: imageId, placementId: placementId)
-        }
-
         let imageSize: (width: Int, height: Int)
         switch payload {
         case .rgba(_, let width, let height):
@@ -1605,6 +1670,14 @@ extension Terminal {
             return false
         }
 
+        let maxCells = kittyMaxPlacementCellsLimit
+        guard maxCells > 0,
+              control.columns <= maxCells,
+              control.rows <= maxCells else {
+            sendKittyError(control: control, message: "EINVAL: placement dimensions too large")
+            return false
+        }
+
         let cellSize = tdel?.cellSizeInPixels(source: self)
         let pixelOffsetX = cellSize.map { min(max(0, control.pixelOffsetX), max(0, $0.width - 1)) } ?? 0
         let pixelOffsetY = cellSize.map { min(max(0, control.pixelOffsetY), max(0, $0.height - 1)) } ?? 0
@@ -1613,21 +1686,40 @@ extension Terminal {
             grid = (control.columns, control.rows)
         } else if let cellSize, cellSize.width > 0, cellSize.height > 0 {
             if control.columns > 0 {
-                let widthPixels = max(1, control.columns * cellSize.width - pixelOffsetX)
-                let heightPixels = max(1, Int((Double(widthPixels) * Double(sourceHeight) / Double(sourceWidth)).rounded(.up)))
-                grid = (control.columns, max(1, Int(ceil(Double(heightPixels + pixelOffsetY) / Double(cellSize.height)))))
+                let widthPixels = max(1.0, Double(control.columns) * Double(cellSize.width) - Double(pixelOffsetX))
+                let heightPixels = max(1.0, (widthPixels * Double(sourceHeight) / Double(sourceWidth)).rounded(.up))
+                let derivedRows = ceil((heightPixels + Double(pixelOffsetY)) / Double(cellSize.height))
+                guard derivedRows.isFinite, derivedRows <= Double(maxCells) else {
+                    sendKittyError(control: control, message: "EINVAL: placement dimensions too large")
+                    return false
+                }
+                grid = (control.columns, max(1, Int(derivedRows)))
             } else if control.rows > 0 {
-                let heightPixels = max(1, control.rows * cellSize.height - pixelOffsetY)
-                let widthPixels = max(1, Int((Double(heightPixels) * Double(sourceWidth) / Double(sourceHeight)).rounded(.up)))
-                grid = (max(1, Int(ceil(Double(widthPixels + pixelOffsetX) / Double(cellSize.width)))), control.rows)
+                let heightPixels = max(1.0, Double(control.rows) * Double(cellSize.height) - Double(pixelOffsetY))
+                let widthPixels = max(1.0, (heightPixels * Double(sourceWidth) / Double(sourceHeight)).rounded(.up))
+                let derivedCols = ceil((widthPixels + Double(pixelOffsetX)) / Double(cellSize.width))
+                guard derivedCols.isFinite, derivedCols <= Double(maxCells) else {
+                    sendKittyError(control: control, message: "EINVAL: placement dimensions too large")
+                    return false
+                }
+                grid = (max(1, Int(derivedCols)), control.rows)
             } else {
-                grid = (max(1, Int(ceil(Double(sourceWidth + pixelOffsetX) / Double(cellSize.width)))),
-                        max(1, Int(ceil(Double(sourceHeight + pixelOffsetY) / Double(cellSize.height)))))
+                let derivedCols = ceil((Double(sourceWidth) + Double(pixelOffsetX)) / Double(cellSize.width))
+                let derivedRows = ceil((Double(sourceHeight) + Double(pixelOffsetY)) / Double(cellSize.height))
+                guard derivedCols.isFinite, derivedRows.isFinite,
+                      derivedCols <= Double(maxCells), derivedRows <= Double(maxCells) else {
+                    sendKittyError(control: control, message: "EINVAL: placement dimensions too large")
+                    return false
+                }
+                grid = (max(1, Int(derivedCols)), max(1, Int(derivedRows)))
             }
         } else {
             grid = (max(1, control.columns), max(1, control.rows))
         }
 
+        if let placementId = control.placementId {
+            removeKittyPlacement(imageId: imageId, placementId: placementId)
+        }
         let internalPlacementId = control.placementId ?? nextKittyPlacementId(imageId: imageId)
         let placementCol = origin.col ?? buffer.x
         let placementRow = origin.row ?? (buffer.y + buffer.yBase)
@@ -1659,9 +1751,12 @@ extension Terminal {
         }
 
         if !isVirtual && !origin.isRelative && control.cursorPolicy != 1 {
-            let targetColumn = placementCol + grid.cols
+            let colAdd = placementCol.addingReportingOverflow(grid.cols)
+            let targetColumn = colAdd.overflow ? Int.max : colAdd.partialValue
             let wraps = targetColumn >= cols
-            let rowsToMove = max(0, grid.rows - 1) + (wraps ? 1 : 0)
+            let baseRows = max(0, grid.rows - 1)
+            let rowAdd = baseRows.addingReportingOverflow(wraps ? 1 : 0)
+            let rowsToMove = rowAdd.overflow ? Int.max : rowAdd.partialValue
             let maximumMoves = rows + max(0, buffer.scrollBottom - buffer.y)
             for _ in 0..<min(rowsToMove, maximumMoves) {
                 cmdIndex()
@@ -1743,9 +1838,12 @@ extension Terminal {
                                                                  visiting: &visiting) else {
             return (nil, nil, true, nil, false, "ENOPARENT: parent placement not found")
         }
-        let col = parentPosition.col + control.offsetH
-        let row = parentPosition.row + control.offsetV
-        return (col, row, true, key.placementId, key.isAnonymous, nil)
+        let colAdd = parentPosition.col.addingReportingOverflow(control.offsetH)
+        let rowAdd = parentPosition.row.addingReportingOverflow(control.offsetV)
+        guard !colAdd.overflow, !rowAdd.overflow else {
+            return (nil, nil, true, nil, false, "EINVAL: placement offset overflow")
+        }
+        return (colAdd.partialValue, rowAdd.partialValue, true, key.placementId, key.isAnonymous, nil)
     }
 
     private func nextKittyPlacementId(imageId: UInt32) -> UInt32 {
@@ -1799,8 +1897,13 @@ extension Terminal {
                                                              positions: positions,
                                                              resolved: &resolved,
                                                              visiting: &visiting) {
-                base = (row: parentPos.row + record.parentOffsetV,
-                        col: parentPos.col + record.parentOffsetH)
+                let rowAdd = parentPos.row.addingReportingOverflow(record.parentOffsetV)
+                let colAdd = parentPos.col.addingReportingOverflow(record.parentOffsetH)
+                if !rowAdd.overflow && !colAdd.overflow {
+                    base = (row: rowAdd.partialValue, col: colAdd.partialValue)
+                } else {
+                    base = nil
+                }
             } else {
                 base = nil
             }
@@ -2099,7 +2202,9 @@ extension Terminal {
 
     private func deletePlacementsAtCell(col: Int, row: Int, zIndex: Int?) {
         let colIndex = col - 1
-        let rowIndex = row - 1 + buffer.yBase
+        let rowAdd = (row - 1).addingReportingOverflow(buffer.yBase)
+        guard !rowAdd.overflow else { return }
+        let rowIndex = rowAdd.partialValue
         _ = removePlacementRecords { record in
             guard !record.isVirtual else { return false }
             if let zIndex = zIndex, record.zIndex != zIndex {
@@ -2117,7 +2222,9 @@ extension Terminal {
     }
 
     private func deletePlacementsInRow(_ row: Int) {
-        let rowIndex = row - 1 + buffer.yBase
+        let rowAdd = (row - 1).addingReportingOverflow(buffer.yBase)
+        guard !rowAdd.overflow else { return }
+        let rowIndex = rowAdd.partialValue
         _ = removePlacementRecords { record in
             !record.isVirtual && recordIntersectsRow(record, row: rowIndex)
         }
@@ -2157,27 +2264,29 @@ extension Terminal {
         return removed
     }
 
+    private func saturatingSpanEnd(origin: Int, length: Int) -> Int {
+        let span = max(1, length) - 1
+        let sum = origin.addingReportingOverflow(span)
+        return sum.overflow ? Int.max : sum.partialValue
+    }
+
     private func recordIntersectsCell(_ record: KittyPlacementRecord, col: Int, row: Int) -> Bool {
         let left = record.col
         let top = record.row
-        let width = max(1, record.cols)
-        let height = max(1, record.rows)
-        let right = left + width - 1
-        let bottom = top + height - 1
+        let right = saturatingSpanEnd(origin: left, length: record.cols)
+        let bottom = saturatingSpanEnd(origin: top, length: record.rows)
         return col >= left && col <= right && row >= top && row <= bottom
     }
 
     private func recordIntersectsRow(_ record: KittyPlacementRecord, row: Int) -> Bool {
         let top = record.row
-        let height = max(1, record.rows)
-        let bottom = top + height - 1
+        let bottom = saturatingSpanEnd(origin: top, length: record.rows)
         return row >= top && row <= bottom
     }
 
     private func recordIntersectsColumn(_ record: KittyPlacementRecord, col: Int) -> Bool {
         let left = record.col
-        let width = max(1, record.cols)
-        let right = left + width - 1
+        let right = saturatingSpanEnd(origin: left, length: record.cols)
         return col >= left && col <= right
     }
 
@@ -2188,10 +2297,8 @@ extension Terminal {
         let screenRight = cols - 1
         let left = record.col
         let top = record.row
-        let width = max(1, record.cols)
-        let height = max(1, record.rows)
-        let right = left + width - 1
-        let bottom = top + height - 1
+        let right = saturatingSpanEnd(origin: left, length: record.cols)
+        let bottom = saturatingSpanEnd(origin: top, length: record.rows)
         return right >= screenLeft && left <= screenRight && bottom >= screenTop && top <= screenBottom
     }
 
@@ -2692,7 +2799,7 @@ extension Terminal {
     /// raw formats, or by the per-screen storage budget - so decompressing it
     /// first only lets a small compressed payload force a large allocation.
     private func kittyInflateLimit(control: KittyGraphicsControl) -> Int {
-        let storageLimit = min(Terminal.kittyMaxImageBytes,
+        let storageLimit = min(kittyMaxImageBytesLimit,
                                max(0, clampedKittyImageCacheLimitBytes()))
         guard let expected = kittyExpectedDataSize(control: control) else {
             // PNG. The compressed file is smaller than the pixels it decodes
@@ -2724,7 +2831,7 @@ extension Terminal {
         let deflate = data[deflateStart..<checksumStart]
         guard !deflate.isEmpty else { return nil }
 
-        let maximumCapacity = min(Terminal.kittyMaxImageBytes, max(0, limit))
+        let maximumCapacity = min(kittyMaxImageBytesLimit, max(0, limit))
         guard maximumCapacity > 0 else { return nil }
         var capacity = min(maximumCapacity, max(64 * 1024, deflate.count * 2))
         while capacity > 0 {
@@ -2756,7 +2863,7 @@ extension Terminal {
         do {
             guard try inflator.push(Array(data)[...]) == nil else { return nil }
             let output = inflator.pull()
-            guard output.count <= min(Terminal.kittyMaxImageBytes, max(0, limit)) else {
+            guard output.count <= min(kittyMaxImageBytesLimit, max(0, limit)) else {
                 return nil
             }
             return Data(output)
