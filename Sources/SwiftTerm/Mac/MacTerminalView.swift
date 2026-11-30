@@ -1753,6 +1753,26 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
+    /// Whether the URLs that SwiftTerm detects in the text are underlined in
+    /// the same way as OSC 8 links. The default is `false`.
+    ///
+    /// It applies when ``linkHighlightMode`` is `.always`, and when it is
+    /// `.alwaysWithModifier` while the modifier key is pressed. The `.hover`
+    /// and `.hoverWithModifier` modes ignore it. A click or tap that follows
+    /// the highlight mode rules opens an underlined URL.
+    ///
+    /// Only URLs that start with a scheme, such as `https://`, are
+    /// underlined. Detected file paths are not. A URL in a line that wraps
+    /// onto more than 100 rows is also not underlined.
+    public var underlineDetectedLinks: Bool = false {
+        didSet {
+            guard underlineDetectedLinks != oldValue else { return }
+            withTerminal { $0.updateFullScreen() }
+            frameDriver.markDirty()
+            refreshPointer()
+        }
+    }
+
     /// The color used to draw link text and its underline, or `nil` (the
     /// default) to draw each link in its cell's own foreground color.
     ///
@@ -2255,8 +2275,9 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                 }
             }
         case .skipped:
-            // No hover underline, so an implicit link cannot be visible:
-            // linkForClick looks up explicit links only.
+            // No hover underline. linkForClick looks up implicit links only
+            // when the highlight mode can show them: the URLs that
+            // underlineDetectedLinks underlines.
             link = linkForClick(at: hit, hasCommandModifier: command)
         }
         guard let link else {

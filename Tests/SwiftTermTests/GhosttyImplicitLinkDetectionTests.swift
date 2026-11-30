@@ -314,4 +314,57 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
     func testDollarSuppressionStillAppliesAfterPrependCharacter(_ prefix: String) {
         assertNoImplicitMatch(input: prefix + "$10/bar.txt")
     }
+
+    private func urlRowRanges(_ terminal: Terminal, row: Int) -> [Terminal.LinkMatch.RowRange] {
+        let buffer = terminal.displayBuffer
+        return terminal.implicitURLRowRanges(
+            inLogicalLine: terminal.implicitLinkLineRows(containing: row, in: buffer), in: buffer)
+    }
+
+    @Test func testURLRowRangesCoverEachRowOfAWrappedURL() {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 10, rows: 8))
+        terminal.feed(text: "xx https://example.com/abc z\r\nnext")
+
+        let expected: [Terminal.LinkMatch.RowRange] = [
+            .init(row: 0, range: 3..<10), .init(row: 1, range: 0..<10), .init(row: 2, range: 0..<6),
+        ]
+        for row in 0...2 {
+            #expect(terminal.implicitLinkLineRows(containing: row, in: terminal.displayBuffer) == 0...2)
+            #expect(urlRowRanges(terminal, row: row) == expected)
+        }
+        #expect(urlRowRanges(terminal, row: 3).isEmpty)
+    }
+
+    @Test func testURLRowRangesHaveURLsWithASchemeOnly() {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 100, rows: 4))
+        terminal.feed(text: "a https://a.io/1 ./x.txt src/main.swift:12 $HOME/x https://b.io/2, \u{65e5}\u{672c} mailto:me@b.io")
+
+        #expect(urlRowRanges(terminal, row: 0) == [
+            .init(row: 0, range: 2..<16), .init(row: 0, range: 51..<65), .init(row: 0, range: 72..<86),
+        ])
+        // The ranges are the links that a lookup gives.
+        #expect(terminal.link(at: .buffer(Position(col: 51, row: 0)), mode: .explicitAndImplicit) == "https://b.io/2")
+        #expect(terminal.link(at: .buffer(Position(col: 85, row: 0)), mode: .explicitAndImplicit) == "mailto:me@b.io")
+        // A detected path is a link, but it has no range.
+        #expect(terminal.link(at: .buffer(Position(col: 18, row: 0)), mode: .explicitAndImplicit)?.hasPrefix("./x.txt") == true)
+    }
+
+    @Test func testURLRowRangesSkipAVeryLongLogicalLine() {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 10, rows: 8, scrollback: 500))
+        let limit = Terminal.implicitURLMaximumRows
+        terminal.feed(text: "https://example.com/" + String(repeating: "a", count: 10 * limit - 20) + "\r\n")
+        terminal.feed(text: "https://example.com/" + String(repeating: "b", count: 10 * limit - 19))
+        let buffer = terminal.displayBuffer
+
+        #expect(terminal.implicitLinkLineRows(containing: 0, in: buffer) == 0...(limit - 1))
+        #expect(urlRowRanges(terminal, row: 0).count == limit)
+        let short = terminal.linkMatch(at: .buffer(Position(col: 0, row: 0)), mode: .explicitAndImplicit)
+        #expect(short.map { terminal.isImplicitURL($0, in: buffer) } == true)
+
+        #expect(terminal.implicitLinkLineRows(containing: limit, in: buffer) == limit...(2 * limit))
+        #expect(urlRowRanges(terminal, row: limit).isEmpty)
+        let long = terminal.linkMatch(at: .buffer(Position(col: 0, row: limit)), mode: .explicitAndImplicit)
+        #expect(long != nil)
+        #expect(long.map { terminal.isImplicitURL($0, in: buffer) } == false)
+    }
 }
