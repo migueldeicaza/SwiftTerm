@@ -800,7 +800,10 @@ struct MacPointerCursorTests {
     @Test func theFindBarButtonsShowTheArrow() throws {
         let view = makeView()
         let window = showInWindow(view)
-        defer { window.orderOut(nil) }
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
         let showFind = NSMenuItem()
         showFind.tag = Int(NSFindPanelAction.showFindPanel.rawValue)
         view.performFindPanelAction(showFind)
@@ -815,6 +818,12 @@ struct MacPointerCursorTests {
             try cursorUpdate(of: button, at: CGPoint(x: button.bounds.midX, y: button.bounds.midY))
             #expect(NSCursor.current === NSCursor.arrow, "\(button.toolTip ?? "")")
         }
+
+        // The search field keeps the I-beam over its text.
+        let field = try #require(searchField(in: bar))
+        NSCursor.arrow.set()
+        try cursorUpdate(of: field, at: CGPoint(x: field.bounds.midX, y: field.bounds.midY))
+        #expect(NSCursor.current === NSCursor.iBeam)
 
         let text = CGPoint(x: 10, y: 10)
         try #require(!bar.frame.contains(text))
