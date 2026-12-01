@@ -2664,7 +2664,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 #if canImport(MetalKit)
         if useMetalRenderer, let metalView = metalView {
             metalView.frame = bounds
-            if sizeChanged, let layerView = metalView as? TerminalMetalLayerView {
+            if sizeChanged, window != nil, frameDriver?.isVisibilitySuspended != true,
+               let layerView = metalView as? TerminalMetalLayerView {
                 presentResizedFrame(layerView)
             }
             frameDriver.markDirty()

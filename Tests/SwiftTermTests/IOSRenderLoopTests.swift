@@ -217,6 +217,34 @@ struct IOSRenderLoopTests {
         #expect(surface.metalLayer.presentsWithTransaction == false)
     }
 
+    /// A host can resize the view while the app is in the background. The
+    /// layout must not draw then: the new size reaches the screen with the
+    /// first frame after the app comes back.
+    @Test(.enabled(if: IOSRenderLoopTests.metalIsUsable))
+    func aResizeInTheBackgroundDrawsNothingUntilForeground() async throws {
+        let (window, view) = makeWindowedView()
+        defer { close(view, window) }
+        try view.setUseMetal(true)
+        view.layoutIfNeeded()
+        let center = NotificationCenter.default
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        await drainMainQueue()
+        #expect(view.frameDriver.isVisibilitySuspended)
+        let rendersBefore = view.renderOwner.completedMetalRenders
+        view.renderLoop?.resetCounters()
+
+        view.frame.size = CGSize(width: 300, height: 390)
+        view.layoutIfNeeded()
+        await drainMainQueue()
+
+        #expect(view.renderOwner.completedMetalRenders == rendersBefore)
+        #expect(view.renderLoop?.currentCounters.frames == 0)
+
+        center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        await drainMainQueue()
+        #expect(spinMainThread { (view.renderLoop?.currentCounters.frames ?? 0) > 0 })
+    }
+
     @Test(.enabled(if: IOSRenderLoopTests.metalIsUsable))
     func aLayoutWithoutResizeLeavesTheFrameToTheLoop() throws {
         let (window, view) = makeWindowedView()
