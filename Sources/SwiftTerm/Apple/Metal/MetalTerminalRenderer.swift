@@ -2784,20 +2784,25 @@ final class MetalTerminalRenderer {
                 maxY: Float(lineOriginPx.y + cellHeightPx))
             for placement in snapshot.kitty.renderSnapshot.placements where !placement.isVirtual {
                 let geometry = placement.geometry
+                let rowEndAdd = geometry.row.addingReportingOverflow(geometry.rows)
+                let rowEnd = rowEndAdd.overflow ? Int.max : rowEndAdd.partialValue
                 guard screenRow >= geometry.row,
-                      screenRow < geometry.row + geometry.rows,
+                      screenRow < rowEnd,
                       let image = snapshot.kitty.renderSnapshot.imagesById[placement.imageId],
                       let texture = kittyTexture(
                         imageId: placement.imageId,
                         renderSnapshot: snapshot.kitty.renderSnapshot) else { continue }
                 let offsetX = CGFloat(placement.pixelOffsetX) / context.imageScale
                 let offsetY = CGFloat(placement.pixelOffsetY) / context.imageScale
-                let rowsBelow = geometry.row + geometry.rows - 1 - screenRow
+                let rowsBelow = rowEnd - 1 - screenRow
                 let rect = CGRect(
                     x: CGFloat(geometry.column) * cellWidth + offsetX,
                     y: lineOrigin.y - CGFloat(rowsBelow) * cellHeight + offsetY,
                     width: max(0, CGFloat(geometry.columns) * cellWidth - offsetX),
                     height: max(0, CGFloat(geometry.rows) * cellHeight - offsetY))
+                guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+                      rect.width.isFinite, rect.height.isFinite,
+                      rect.width > 0, rect.height > 0 else { continue }
                 let source = placement.visibleSource
                 let sourceBottom = image.height - source.y - source.height
                 let uvRect = CGRect(

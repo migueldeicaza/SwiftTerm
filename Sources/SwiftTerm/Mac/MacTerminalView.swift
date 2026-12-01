@@ -4857,7 +4857,11 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     }
     
     nonisolated func scale (image: NSImage, size: CGSize) -> NSImage {
-        guard let source = bitmapCGImage(from: image),
+        guard image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0,
+              size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0,
+              let source = bitmapCGImage(from: image),
               let context = bitmapContext(size: size) else {
             return image
         }
@@ -4879,7 +4883,11 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     }
     
     nonisolated func drawImageInStripe (image: TTImage, srcY: CGFloat, width: CGFloat, srcHeight: CGFloat, dstHeight: CGFloat, size: CGSize) -> TTImage? {
-        guard image.size.width > 0, image.size.height > 0,
+        guard image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0,
+              srcY.isFinite, width.isFinite, srcHeight.isFinite, dstHeight.isFinite,
+              size.width.isFinite, size.height.isFinite,
+              width > 0, srcHeight > 0, dstHeight > 0, size.width > 0, size.height > 0,
               let source = bitmapCGImage(from: image),
               let context = bitmapContext(size: size) else { return nil }
         let scaleX = CGFloat(source.width) / image.size.width
@@ -4907,10 +4915,17 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     }
 
     nonisolated private func bitmapContext(size: CGSize) -> CGContext? {
+        guard size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0,
+              size.width <= 32_768, size.height <= 32_768 else {
+            return nil
+        }
         let width = max(1, Int(ceil(size.width)))
         let height = max(1, Int(ceil(size.height)))
+        let (bytesPerRow, overflow) = width.multipliedReportingOverflow(by: 4)
+        guard !overflow else { return nil }
         return CGContext(data: nil, width: width, height: height,
-                         bitsPerComponent: 8, bytesPerRow: width * 4,
+                         bitsPerComponent: 8, bytesPerRow: bytesPerRow,
                          space: CGColorSpaceCreateDeviceRGB(),
                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     }
@@ -5153,8 +5168,6 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             return nil
         case .sendToBack:
             return nil
-        case .resizeTo(_):
-            return nil
         case .resizeTerminal:
             return nil
         case .restoreMaximizedWindow:
@@ -5185,6 +5198,10 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         case .reportWindowTitle:
             return nil
         case .reportTerminalWindowPixelDimension:
+            return nil
+        default:
+            // Matches both overloaded `.resizeTo(cols:rows:)` and `.resizeTo(lines:)` cases.
+            // Swift cannot disambiguate overloaded enum cases in a switch statement.
             return nil
         }
     }

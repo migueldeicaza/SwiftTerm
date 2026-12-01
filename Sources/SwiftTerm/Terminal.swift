@@ -4326,8 +4326,8 @@ open class Terminal {
         /// Parses the dimension specification ("auto", "N%", "Npx" or "N") and returns the enum value for it
         /// puts some artificial limits, to prevent bloat or attacks
         func parseDimension(_ kv: [String:String], key: String) -> ImageSizeRequest {
-            let artificialDimensionSizeLimit = 1024*4
-            let artificialColumnLimit = 200
+            let artificialDimensionSizeLimit = options.inlineImages.maximumDisplayDimension
+            let artificialColumnLimit = options.inlineImages.maximumExplicitColumns
             
             guard let v = kv [key] else {
                 return .auto
@@ -4338,10 +4338,10 @@ open class Terminal {
                 return .auto
             }
             if v.hasSuffix("px") {
-                if let n = Int (v.dropLast(2)), n > 0, n < artificialDimensionSizeLimit { return .pixels (n) }
+                if let n = Int (v.dropLast(2)), n > 0, n <= artificialDimensionSizeLimit { return .pixels (n) }
                 return .auto
             }
-            if let n = Int (v), n > 0, n < artificialColumnLimit { return .cells(n) }
+            if let n = Int (v), n > 0, n <= artificialColumnLimit { return .cells(n) }
             return .auto
         }
         
@@ -5787,29 +5787,25 @@ open class Terminal {
             // https://marc.info/?l=bugtraq&m=104612710031920&w=2
             sendResponse (cc.OSC, "l", cc.ST)
         case [22, 0], [22, 0, 0]:
-            terminalTitleStack = terminalTitleStack + [terminalTitle]
-            terminalIconStack = terminalIconStack + [iconTitle]
+            Self.pushTitleStack(&terminalTitleStack, value: terminalTitle)
+            Self.pushTitleStack(&terminalIconStack, value: iconTitle)
         case [22, 1]:
-            terminalIconStack = terminalIconStack + [iconTitle]
+            Self.pushTitleStack(&terminalIconStack, value: iconTitle)
         case [22, 2]:
-            terminalTitleStack = terminalTitleStack + [terminalTitle]
+            Self.pushTitleStack(&terminalTitleStack, value: terminalTitle)
         case [23, 0], [23, 0, 0]:
-            if let nt = terminalTitleStack.last {
-                terminalTitleStack = terminalTitleStack.dropLast()
+            if let nt = terminalTitleStack.popLast() {
                 setTitle(text: nt)
             }
-            if let nt = terminalIconStack.last {
-                terminalIconStack = terminalIconStack.dropLast()
+            if let nt = terminalIconStack.popLast() {
                 setIconTitle(text: nt)
             }
         case [23, 1]:
-            if let nt = terminalIconStack.last {
-                terminalIconStack = terminalIconStack.dropLast()
+            if let nt = terminalIconStack.popLast() {
                 setIconTitle(text: nt)
             }
         case [23, 2]:
-            if let nt = terminalTitleStack.last {
-                terminalTitleStack = terminalTitleStack.dropLast()
+            if let nt = terminalTitleStack.popLast() {
                 setTitle(text: nt)
             }
 
@@ -9649,10 +9645,19 @@ open class Terminal {
         fatalError("Color matching is not implemented")
     }
     
+    static let maximumTitleStackDepth = 64
+
     var terminalTitle: String = ""              // The Xterm terminal title
     var iconTitle: String = ""                  // The Xterm minimized window title
     var terminalTitleStack: [String] = []
     var terminalIconStack: [String] = []
+
+    private static func pushTitleStack(_ stack: inout [String], value: String) {
+        if stack.count >= maximumTitleStackDepth {
+            stack.removeFirst(stack.count - maximumTitleStackDepth + 1)
+        }
+        stack.append(value)
+    }
     
     public func setTitle (text: String)
     {

@@ -430,5 +430,71 @@ final class KittyTransmissionTests {
 
         #expect(t.kittyGraphicsState.imagesById[1] == nil)
     }
+
+    @Test func testKittyInvalidTrustedTempDirectoryUrlIsRejected() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("tty-graphics-protocol-secret.data")
+        try Data([1, 2, 3]).write(to: fileURL)
+
+        let nonexistentDir = dir.appendingPathComponent("does-not-exist", isDirectory: true)
+        let regularFileAsDir = dir.appendingPathComponent("not-a-directory.txt")
+        try Data("x".utf8).write(to: regularFileAsDir)
+
+        let invalidURLs: [URL] = [
+            try #require(URL(string: "https://example.com")),
+            try #require(URL(string: "file://")),
+            nonexistentDir,
+            regularFileAsDir,
+        ]
+
+        for (idx, invalidURL) in invalidURLs.enumerated() {
+            let graphics = KittyGraphicsConfiguration(
+                localMediaPolicy: .all,
+                trustedTemporaryDirectory: invalidURL)
+            let (t, delegate) = TerminalTestHarness.makeTerminal(
+                cols: 10, rows: 5, kittyGraphics: graphics)
+
+            let imageId = UInt32(idx + 1)
+            sendKitty(terminal: t,
+                      control: "f=24,s=1,v=1,t=t,i=\(imageId)",
+                      payload: Data(fileURL.path.utf8))
+
+            #expect(t.kittyGraphicsState.imagesById[imageId] == nil)
+            #expect(FileManager.default.fileExists(atPath: fileURL.path))
+            let reply = delegate.sentData.last.map { String(decoding: $0, as: UTF8.self) } ?? ""
+            #expect(!reply.contains(";OK"))
+        }
+    }
+
+    @Test func testKittyFifoDoesNotBlockOrUnlink() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fifoURL = dir.appendingPathComponent("tty-graphics-protocol-fifo")
+        let rc = fifoURL.path.withCString { mkfifo($0, 0o600) }
+        #expect(rc == 0)
+
+        let graphics = KittyGraphicsConfiguration(
+            localMediaPolicy: .all,
+            trustedTemporaryDirectory: dir)
+        let (t, delegate) = TerminalTestHarness.makeTerminal(
+            cols: 10, rows: 5, kittyGraphics: graphics)
+
+        sendKitty(terminal: t,
+                  control: "a=t,t=t,f=32,s=1,v=1,i=1",
+                  payload: Data(fifoURL.path.utf8))
+
+        #expect(t.kittyGraphicsState.imagesById[1] == nil)
+        let reply = try #require(delegate.sentData.last.map { String(decoding: $0, as: UTF8.self) })
+        #expect(reply.contains("EINVAL"))
+        #expect(!reply.contains(";OK"))
+
+        var st = stat()
+        let statResult = fifoURL.path.withCString { lstat($0, &st) }
+        #expect(statResult == 0)
+        #expect((st.st_mode & S_IFMT) == S_IFIFO)
+    }
     #endif
 }
