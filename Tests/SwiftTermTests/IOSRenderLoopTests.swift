@@ -408,13 +408,16 @@ struct IOSRenderLoopTests {
         }
         delegate.rangeChangedCount = 0
         delegate.scrolledCount = 0
+        delegate.sizeChangedCount = 0
 
         view.frame.size = CGSize(width: 300, height: 390)
         view.layoutIfNeeded()
+        #expect(delegate.sizeChangedCount == 1)
         #expect(view.updateUiClosed())
 
         await drainMainQueue()
         await drainMainQueue()
+        #expect(delegate.sizeChangedCount == 1)
         #expect(delegate.rangeChangedCount == 0)
         #expect(delegate.scrolledCount == 0)
     }
