@@ -16,6 +16,9 @@ import MetalKit
 #if canImport(ImageIO)
 import ImageIO
 #endif
+#if canImport(os)
+import os.log
+#endif
 import SwiftUI
 
 let SwiftTermUnderlineStyleKey = NSAttributedString.Key("SwiftTermUnderlineStyle")
@@ -4492,6 +4495,30 @@ extension TerminalView {
         updateDebugDisplay()
     }
 
+    /// Delivers `effects` on a later main-actor turn, filtering out state that
+    /// a newer frame or shutdown has superseded before the task runs.
+    func scheduleDeferredFrameSideEffects (_ effects: MainFrameEffects)
+    {
+        Task { @MainActor [weak self] in
+            guard let self, self.uiShutdownState == .active else { return }
+            var effects = effects
+            // Output can arrive, and a display-link frame can run, before this
+            // Task: report the current scroll position, and drop a size that a
+            // newer frame has already reported.
+            let (current, scrollPosition) = self.withTerminal {
+                (FrameTerminalSize(cols: $0.cols, rows: $0.rows), self.scrollPositionLocked())
+            }
+            effects.scrollPosition = scrollPosition
+            // Use the blink rows from the latest frame. The captured rows can
+            // stop a timer that a newer frame started, or start an old timer.
+            effects.blinkRows = self.publishedBlinkRows()
+            if let resized = effects.resizedTo, resized != current {
+                effects.resizedTo = nil
+            }
+            self.applyFrameSideEffects(effects)
+        }
+    }
+
     /// Hands the prepared frame to whichever renderer is active.
     func submitFrameDraw (_ prepared: PreparedFrame)
     {
@@ -4634,7 +4661,12 @@ extension TerminalView {
     func holdRenderLoop (while hidden: Bool) {
         if hidden {
             renderLoop?.pause()
-            renderOwner.waitForMetalIdle()
+            if !renderOwner.waitForMetalIdle() {
+#if canImport(os)
+                os_log("SwiftTerm: Metal renderer remained busy while pausing for background",
+                       log: .default, type: .error)
+#endif
+            }
         } else {
             if let viewState = captureFrameViewState() {
                 publishFrameViewState(viewState)

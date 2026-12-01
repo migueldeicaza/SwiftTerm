@@ -370,6 +370,55 @@ struct IOSRenderLoopTests {
         #expect(surface.renderGeometry.bounds.size == CGSize(width: 300, height: 80))
     }
 
+    private final class RecordingDelegate: TerminalViewDelegate {
+        var rangeChangedCount = 0
+        var scrolledCount = 0
+        var sizeChangedCount = 0
+
+        func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) { sizeChangedCount += 1 }
+        func setTerminalTitle(source: TerminalView, title: String) {}
+        func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+        func send(source: TerminalView, data: ArraySlice<UInt8>) {}
+        func scrolled(source: TerminalView, position: Double) { scrolledCount += 1 }
+        func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {}
+        func bell(source: TerminalView) {}
+        func clipboardCopy(source: TerminalView, content: Data) {}
+        func clipboardRead(source: TerminalView) -> Data? { nil }
+        func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
+        func rangeChanged(source: TerminalView, startY: Int, endY: Int) { rangeChangedCount += 1 }
+    }
+
+    /// Closing the view right after a resize must drop the resize frame's
+    /// deferred side effects rather than calling the delegate after shutdown.
+    @Test(.enabled(if: IOSRenderLoopTests.metalIsUsable))
+    func closingAfterAResizeDropsDeferredSideEffects() async throws {
+        let (window, view) = makeWindowedView()
+        defer {
+            _ = view.updateUiClosed()
+            view.removeFromSuperview()
+            window.isHidden = true
+        }
+        try view.setUseMetal(true)
+        view.notifyUpdateChanges = true
+        let delegate = RecordingDelegate()
+        view.terminalDelegate = delegate
+        view.layoutIfNeeded()
+        for i in 0..<40 {
+            view.feed(text: "line \(i)\r\n")
+        }
+        delegate.rangeChangedCount = 0
+        delegate.scrolledCount = 0
+
+        view.frame.size = CGSize(width: 300, height: 390)
+        view.layoutIfNeeded()
+        #expect(view.updateUiClosed())
+
+        await drainMainQueue()
+        await drainMainQueue()
+        #expect(delegate.rangeChangedCount == 0)
+        #expect(delegate.scrolledCount == 0)
+    }
+
     /// Same renderer, same snapshot: the two surfaces must produce the same
     /// pixels, and something other than the background.
     @Test(.enabled(if: IOSRenderLoopTests.metalIsUsable))

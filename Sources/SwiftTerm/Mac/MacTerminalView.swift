@@ -960,25 +960,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         guard let prepared = prepareFrame(viewState: viewState) else { return }
         updateCursorPosition(from: prepared.cursor, rowCount: prepared.cursorRowCount)
         submitFrameDraw(prepared)
-        let effects = prepared.mainEffects
-        Task { @MainActor [weak self] in
-            guard let self, self.uiShutdownState == .active else { return }
-            var effects = effects
-            // Output can arrive, and a display-link frame can run, before this
-            // Task: report the current scroll position, and drop a size that a
-            // newer frame has already reported.
-            let (current, scrollPosition) = self.withTerminal {
-                (FrameTerminalSize(cols: $0.cols, rows: $0.rows), self.scrollPositionLocked())
-            }
-            effects.scrollPosition = scrollPosition
-            // Use the blink rows from the latest frame. The captured rows can
-            // stop a timer that a newer frame started, or start an old timer.
-            effects.blinkRows = self.publishedBlinkRows()
-            if let resized = effects.resizedTo, resized != current {
-                effects.resizedTo = nil
-            }
-            self.applyFrameSideEffects(effects)
-        }
+        scheduleDeferredFrameSideEffects(prepared.mainEffects)
     }
 
     open override func viewDidMoveToWindow() {

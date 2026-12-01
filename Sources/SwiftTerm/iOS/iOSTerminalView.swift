@@ -742,7 +742,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                          "Metal teardown cannot wait while the terminal lock is held")
             stopRenderLoop()
             guard renderOwner.removeMetalRenderer() else {
-                startRenderLoopIfNeeded()
+                if window != nil {
+                    startRenderLoopIfNeeded()
+                }
                 throw MetalError.rendererBusy
             }
             detachMetalRendererUI()
@@ -2720,15 +2722,12 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 guard refreshSnapshotForMetal() else { return }
             }
             surface.setPresentsWithTransaction(true)
+            defer { surface.setPresentsWithTransaction(false) }
             renderOwner.renderMetal()
-            surface.setPresentsWithTransaction(false)
             renderOwner.discardPreparedMetalSnapshot()
             guard let prepared else { return }
             updateCursorPosition(from: prepared.cursor, rowCount: prepared.cursorRowCount)
-            let effects = prepared.mainEffects
-            Task { @MainActor [weak self] in
-                self?.applyFrameSideEffects(effects)
-            }
+            scheduleDeferredFrameSideEffects(prepared.mainEffects)
         }
     }
 #endif

@@ -202,10 +202,9 @@ final class TerminalMetalLayerView: TerminalMetalLayerViewBase {
     ///
     /// The renderer places cells at the scale of the frame it is given and
     /// sizes its viewport from the drawable, so a host whose scale is not the
-    /// display's sets it here to keep the two in step.
-    /// The scale the host lays cells out at. Set it before the render loop
-    /// starts; a later change resizes the drawable, so it must run with the
-    /// loop suspended and the GPU idle, as a resize does.
+    /// display's sets it here to keep the two in step. Set it before the
+    /// render loop starts; a later change resizes the drawable, so it must run
+    /// with the loop suspended and the GPU idle, as a resize does.
     var hostContentsScale: CGFloat? {
         didSet {
             guard hostContentsScale != oldValue else { return }
