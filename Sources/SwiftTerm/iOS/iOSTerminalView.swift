@@ -652,18 +652,25 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     open override func didMoveToWindow() {
         super.didMoveToWindow()
         guard uiShutdownState == .active else { return }
+#if canImport(MetalKit)
+        // Nothing can see a frame drawn while the view is out of a window, and
+        // the render loop is the one path that does not wait for the frame
+        // driver, so it stops with the window and starts again with the next.
+        // The loop starts before the view is reported attached: it starts
+        // paused, and the attach resumes it, so the work queued while detached
+        // is drawn on the render thread rather than on main.
+        if window != nil, useMetalRenderer {
+            refreshCachedViewState()
+            startRenderLoopIfNeeded()
+        }
+#endif
         frameDriver.setWindowAttachedOnMain(window != nil)
         refreshCachedViewState()
         frameDriver.markDirty()
         updateTextBlinkLifecycle()
 #if canImport(MetalKit)
-        // Nothing can see a frame drawn while the view is out of a window, and
-        // the render loop is the one path that does not wait for the frame
-        // driver, so it stops with the window and starts again with the next.
         if window == nil {
             stopRenderLoop()
-        } else if useMetalRenderer {
-            startRenderLoopIfNeeded()
         }
 #endif
     }

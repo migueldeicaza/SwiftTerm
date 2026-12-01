@@ -353,6 +353,8 @@ final class FrameDriver {
         // The background notification may have fired before this view
         // existed; a view created in the background starts hidden.
         lastReportedVisibility = UIApplication.shared.applicationState != .background
+        effectivelyVisible = lastReportedVisibility
+        visibilitySuspended = !lastReportedVisibility
 #endif
         configureSignal(signal)
     }
@@ -399,16 +401,7 @@ final class FrameDriver {
             }
         }
         if events.contains(.immediate) {
-#if os(macOS)
             sourceDidTick(isImmediate: true)
-#else
-            // iOS terminates an app that submits GPU work in the background,
-            // and an immediate tick draws on main. The dirty mark stays, so
-            // the change draws when the view is visible again.
-            if !visibilitySuspended {
-                sourceDidTick(isImmediate: true)
-            }
-#endif
         }
         if events.contains(.displayLink) {
             sourceDidTick()
@@ -581,6 +574,13 @@ final class FrameDriver {
 
     private func sourceDidTick(isImmediate: Bool) {
         guard !invalidated else { return }
+#if !os(macOS)
+        // iOS terminates an app that submits GPU work in the background, and
+        // a tick can draw on main. The dirty mark stays, so the change draws
+        // when the view is visible again. This also covers a view update that
+        // detached the view during this tick.
+        guard !visibilitySuspended else { return }
+#endif
         var shouldCall = false
         var shouldPause = false
 

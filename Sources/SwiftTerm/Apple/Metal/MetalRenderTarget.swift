@@ -168,7 +168,12 @@ final class MetalMainActorDrawDelegate: NSObject, MTKViewDelegate {
 #if !os(macOS)
         // UIKit can ask for a draw in the background (a resize, a snapshot),
         // and iOS terminates an app that submits GPU work then.
-        guard terminalView?.frameDriver?.isVisibilitySuspended != true else { return }
+        guard let frameDriver = terminalView?.frameDriver else { return }
+        if frameDriver.isVisibilitySuspended {
+            // Drawn when the view is visible again.
+            frameDriver.markDirty()
+            return
+        }
 #endif
         if !renderOwner.metalHasPreparedSnapshot {
             guard terminalView?.refreshSnapshotForMetal() == true else { return }

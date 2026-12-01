@@ -5065,6 +5065,9 @@ extension TerminalView {
         driver.onViewUpdate = { [weak self] in
             self?.applyPendingViewUpdates()
         }
+        if driver.isVisibilitySuspended {
+            renderOwner.setTerminalVisibility(.notVisible)
+        }
         driver.onVisibilityChanged = { [weak self] visible in
             guard let self else { return }
             self.renderOwner.setTerminalVisibility(

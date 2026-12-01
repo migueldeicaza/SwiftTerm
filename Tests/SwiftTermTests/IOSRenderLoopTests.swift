@@ -311,7 +311,15 @@ struct IOSRenderLoopTests {
         #expect(view.renderOwner.waitForMetalIdle())
 
         #expect(view.renderOwner.completedMetalRenders == rendersBefore)
+
         center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        await drainMainQueue()
+        var drawn = false
+        for _ in 0..<200 where !drawn {
+            try await Task.sleep(for: .milliseconds(10))
+            drawn = view.renderOwner.completedMetalRenders > rendersBefore
+        }
+        #expect(drawn)
     }
 
     /// The render loop can draw before the surface's first layout, so the
