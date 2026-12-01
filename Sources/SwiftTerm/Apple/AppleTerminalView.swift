@@ -5438,6 +5438,27 @@ extension TerminalView {
         "public.heif",
     ]
 
+    /// Draws a lazy ImageIO `CGImage` once into an RGBA bitmap so `insertImage`
+    /// does not re-decode the source container on every stripe.
+    private nonisolated static func rasterizeInlineCGImage(_ image: CGImage) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        let (bytesPerRow, overflow) = width.multipliedReportingOverflow(by: 4)
+        guard width > 0, height > 0, !overflow,
+              let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return nil
+        }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
+    }
+
     /// Decodes an untrusted inline image payload through ImageIO using
     /// `Terminal.allowedRasterImageTypes` and the pixel and byte limits in
     /// `terminal.options.inlineImages`. This method rejects vector formats,
@@ -5505,7 +5526,11 @@ extension TerminalView {
                   decoded.height == pixelHeight else {
                 return nil
             }
-            cgImage = decoded
+            if type == "public.jpeg" {
+                cgImage = decoded
+            } else {
+                cgImage = Self.rasterizeInlineCGImage(decoded) ?? decoded
+            }
         } else {
             let maxPixelSize: Int
             if needsDownsample {
