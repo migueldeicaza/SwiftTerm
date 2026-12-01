@@ -350,6 +350,9 @@ final class FrameDriver {
 #if !os(macOS)
         displayLinkBackend = MobileFrameDisplayLinkBackend(target: displayLinkTarget)
         installVisibilityObservers()
+        // The background notification may have fired before this view
+        // existed; a view created in the background starts hidden.
+        lastReportedVisibility = UIApplication.shared.applicationState != .background
 #endif
         configureSignal(signal)
     }
@@ -396,7 +399,16 @@ final class FrameDriver {
             }
         }
         if events.contains(.immediate) {
+#if os(macOS)
             sourceDidTick(isImmediate: true)
+#else
+            // iOS terminates an app that submits GPU work in the background,
+            // and an immediate tick draws on main. The dirty mark stays, so
+            // the change draws when the view is visible again.
+            if !visibilitySuspended {
+                sourceDidTick(isImmediate: true)
+            }
+#endif
         }
         if events.contains(.displayLink) {
             sourceDidTick()

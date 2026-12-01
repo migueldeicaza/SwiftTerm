@@ -4632,12 +4632,14 @@ extension TerminalView {
     /// background notification returns: iOS terminates an app that submits
     /// GPU work in the background.
     func holdRenderLoop (while hidden: Bool) {
-        guard let loop = renderLoop else { return }
         if hidden {
-            loop.pause()
+            renderLoop?.pause()
             renderOwner.waitForMetalIdle()
         } else {
-            loop.resume()
+            if let viewState = captureFrameViewState() {
+                publishFrameViewState(viewState)
+            }
+            renderLoop?.resume()
         }
     }
 #endif

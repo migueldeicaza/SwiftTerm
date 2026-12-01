@@ -206,6 +206,11 @@ final class TerminalMetalLayerView: TerminalMetalLayerViewBase {
     var hostContentsScale: CGFloat? {
         didSet {
             guard hostContentsScale != oldValue else { return }
+            // Applied now, not at the next layout: the render loop can draw
+            // before that layout, at a 1x drawable.
+            if let scale = hostContentsScale, scale > 0 {
+                renderContentsScale = scale
+            }
             setNeedsLayout()
         }
     }

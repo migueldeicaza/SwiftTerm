@@ -88,8 +88,9 @@ fixed layout, or SwiftUI-driven sizing — are unaffected.
 
 On iOS a resize (a rotation, the keyboard) is drawn during layout and presented
 with the Core Animation transaction, so the rotation never shows the new grid
-stretched to the old bounds. The `sizeChanged` it implies runs on a later
-main-thread turn, not inside `layoutSubviews`.
+stretched to the old bounds. `sizeChanged` is still called synchronously from
+`layoutSubviews`; the frame's other side effects, such as the scroller and
+accessibility updates, follow on a later main-thread turn.
 
 ## 5. Delegate callbacks and your own threads
 

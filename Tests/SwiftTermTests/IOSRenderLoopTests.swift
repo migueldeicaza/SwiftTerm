@@ -272,6 +272,63 @@ struct IOSRenderLoopTests {
         #expect(view.subviews.firstIndex(of: surface)! < view.subviews.firstIndex(of: bar)!)
     }
 
+    /// Out of a window the loop is stopped, and an immediate frame request
+    /// falls back to a tick on main, which must not draw while hidden.
+    @Test(.enabled(if: IOSRenderLoopTests.metalIsUsable))
+    func anImmediateFrameOutOfAWindowDrawsNothing() async throws {
+        let (window, view) = makeWindowedView()
+        defer { close(view, window) }
+        try view.setUseMetal(true)
+        view.removeFromSuperview()
+        #expect(view.frameDriver.isVisibilitySuspended)
+        #expect(view.renderOwner.waitForMetalIdle())
+        let rendersBefore = view.renderOwner.completedMetalRenders
+
+        view.feed(text: "while detached\r\n")
+        view.requestImmediateFrame()
+        await drainMainQueue()
+        await drainMainQueue()
+        #expect(view.renderOwner.waitForMetalIdle())
+
+        #expect(view.renderOwner.completedMetalRenders == rendersBefore)
+        window.addSubview(view)
+    }
+
+    /// `MTKView` asks for draws from UIKit's display cycle, which can run in
+    /// the background; those must not reach the GPU.
+    @Test(.enabled(if: IOSRenderLoopTests.metalIsUsable))
+    func mtkViewDrawsNothingInTheBackground() async throws {
+        let (window, view) = makeWindowedView()
+        defer { close(view, window) }
+        try view.setUseMetal(true)
+        try view.setUsesMetalLayerSurface(false)
+        let mtkView = try #require(view.metalView as? MTKView)
+        let center = NotificationCenter.default
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        let rendersBefore = view.renderOwner.completedMetalRenders
+
+        mtkView.draw()
+        #expect(view.renderOwner.waitForMetalIdle())
+
+        #expect(view.renderOwner.completedMetalRenders == rendersBefore)
+        center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+    }
+
+    /// The render loop can draw before the surface's first layout, so the
+    /// drawable must be at the host's scale from the start.
+    @Test(.enabled(if: IOSRenderLoopTests.metalIsUsable))
+    func theLayerDrawableStartsAtTheHostScale() throws {
+        let (window, view) = makeWindowedView()
+        defer { close(view, window) }
+        try view.setUseMetal(true)
+        let surface = try #require(view.metalView as? TerminalMetalLayerView)
+        let scale = view.backingScaleFactor()
+
+        #expect(surface.renderContentsScale == scale)
+        #expect(surface.renderDrawableSize ==
+                CGSize(width: surface.bounds.width * scale, height: surface.bounds.height * scale))
+    }
+
     @Test(.enabled(if: IOSRenderLoopTests.metalIsUsable))
     func aLayoutWithoutResizeLeavesTheFrameToTheLoop() throws {
         let (window, view) = makeWindowedView()

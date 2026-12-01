@@ -2693,16 +2693,21 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// the render loop instead is presented outside it: until it lands, the
     /// previous drawable is shown scaled to the new bounds, and during a
     /// rotation the system holds the transition for it, so the text stays
-    /// stretched for an instant before the rotation moves. The host
-    /// callbacks the frame implies, such as `sizeChanged`, run on a later
-    /// main-actor turn, not inside layout.
+    /// stretched for an instant before the rotation moves. `sizeChanged`
+    /// has already run in `processSizeChange` during this layout; the other
+    /// side effects of the frame (scroller, accessibility) run on a later
+    /// main-actor turn.
     private func presentResizedFrame(_ surface: TerminalMetalLayerView) {
-        surface.layoutIfNeeded()
         withRenderLoopSuspended {
             // One frame can be in flight, and the renderer drops a frame that
             // finds it there, which would leave the resize to the loop.
             guard renderOwner.waitForMetalIdle() else { return }
+            // The drawable size changes here, with no frame acquiring one.
+            surface.layoutIfNeeded()
             guard let viewState = captureFrameViewState() else { return }
+            // The loop's next frame reads the published state; it must see
+            // the new bounds, not the ones from before the resize.
+            publishFrameViewState(viewState)
             let prepared = prepareFrame(viewState: viewState)
             if prepared == nil {
                 guard refreshSnapshotForMetal() else { return }

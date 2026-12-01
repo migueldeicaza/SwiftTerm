@@ -198,6 +198,8 @@ final class RenderLoop: Sendable {
             let step = control.withLock { state -> Step in
                 guard !state.stopped else { return .stop }
                 guard !state.paused else { return .skip }
+                // `resume()` can post a wake that a frame already covered.
+                guard state.pending else { return .skip }
                 // Cleared before the frame, not after: a change arriving while
                 // this frame is being drawn must schedule the next one.
                 state.pending = false
