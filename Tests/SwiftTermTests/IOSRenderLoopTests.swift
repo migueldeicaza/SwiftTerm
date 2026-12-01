@@ -230,6 +230,10 @@ struct IOSRenderLoopTests {
         center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
         await drainMainQueue()
         #expect(view.frameDriver.isVisibilitySuspended)
+        #expect(view.withRenderLoopSuspended { view.renderOwner.waitForMetalIdle() })
+        try await Task.sleep(for: .milliseconds(100))
+        await drainMainQueue()
+        #expect(view.withRenderLoopSuspended { view.renderOwner.waitForMetalIdle() })
         let rendersBefore = view.renderOwner.completedMetalRenders
         view.renderLoop?.resetCounters()
 
