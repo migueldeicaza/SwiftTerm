@@ -9,8 +9,9 @@ On macOS and iOS, a terminal using the GPU renderer now prepares and submits
 its frames on a dedicated render thread, driven by the display link. The main
 thread captures view state, signals the loop, and applies the AppKit or UIKit
 side effects the loop hands back. On macOS, main-thread stall p99 under a
-flood drops from roughly 7–19 ms to 0.03–0.12 ms; on the iOS simulator, from
-4.3–4.8 ms to 0.09–0.10 ms.
+flood drops from roughly 7–19 ms to 0.03–0.12 ms. On an iPhone, under a
+full-screen TUI redraw every 33 ms, the main thread goes from 25% busy to
+about 1%, and its busy-stretch p99 from about 10 ms to 0.2 ms.
 
 Most applications need few changes. View code must use the copied state and
 command APIs instead of retaining the view's internal ``Terminal``. The list
@@ -38,7 +39,7 @@ state that SwiftTerm cannot observe.
 
 ``TerminalView/setUseMetal(_:)`` is unchanged. What changed is what you get:
 a `CAMetalLayer` this view owns, drawn from the render loop, rather than an
-`MTKView` drawn from AppKit's display cycle.
+`MTKView` drawn from AppKit's or UIKit's display cycle.
 
 - ``TerminalView/usesMetalLayerSurface`` and
   ``TerminalView/setUsesMetalLayerSurface(_:)`` select the surface at runtime.
@@ -85,6 +86,11 @@ has the numbers and a correct implementation.
 Applications that do not resize a window from `sizeChanged` — anything with a
 fixed layout, or SwiftUI-driven sizing — are unaffected.
 
+On iOS a resize (a rotation, the keyboard) is drawn during layout and presented
+with the Core Animation transaction, so the rotation never shows the new grid
+stretched to the old bounds. The `sizeChanged` it implies runs on a later
+main-thread turn, not inside `layoutSubviews`.
+
 ## 5. Delegate callbacks and your own threads
 
 Unchanged, but easier to get wrong now that more of SwiftTerm is concurrent:
@@ -101,7 +107,9 @@ No action needed for any of these:
   is gone.
 - The terminal stops drawing entirely when occluded, miniaturised, or the
   application is hidden, and on iOS while the application is in the
-  background or the view is out of a window.
+  background or the view is out of a window. On iOS the background
+  notification pauses the render loop and waits for the GPU before it returns,
+  since iOS terminates an application that submits GPU work in the background.
 - The synchronized-output safety valve fires even while the main thread is
   blocked, so an application that sets DECSET 2026 and never clears it can no
   longer wedge the display.
