@@ -5459,12 +5459,109 @@ extension TerminalView {
         return context.makeImage()
     }
 
+    /// Scans JPEG markers up to the first start-of-frame or scan header and
+    /// returns `true` when the bitstream uses progressive encoding (SOF2/6/10/14).
+    nonisolated static func isProgressiveJpegData(_ data: Data) -> Bool {
+        guard data.count >= 4 else { return false }
+        return data.withUnsafeBytes { raw in
+            guard let bytes = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return false
+            }
+            let count = raw.count
+            guard bytes[0] == 0xFF, bytes[1] == 0xD8 else { return false }
+            var i = 2
+            while i + 1 < count {
+                if bytes[i] != 0xFF {
+                    return false
+                }
+                while i < count && bytes[i] == 0xFF {
+                    i += 1
+                }
+                guard i < count else { return false }
+                let marker = bytes[i]
+                i += 1
+                switch marker {
+                case 0xC2, 0xC6, 0xCA, 0xCE:
+                    return true
+                case 0xC0, 0xC1, 0xC3, 0xC5, 0xC7, 0xC9, 0xCB, 0xCD, 0xCF, 0xDA, 0xD9:
+                    return false
+                case 0x01, 0xD0...0xD8:
+                    continue
+                default:
+                    guard i + 1 < count else { return false }
+                    let segmentLength = (Int(bytes[i]) << 8) | Int(bytes[i + 1])
+                    guard segmentLength >= 2, i + segmentLength <= count else { return false }
+                    i += segmentLength
+                }
+            }
+            return false
+        }
+    }
+
+    #if canImport(ImageIO)
+    /// Returns `true` when JFIF metadata or JPEG SOF markers indicate
+    /// progressive encoding, which causes ImageIO to decode the full image on
+    /// each crop.
+    private nonisolated static func isProgressiveJpeg(data: Data, props: [CFString: Any]) -> Bool {
+        if let jfif = props[kCGImagePropertyJFIFDictionary] as? [CFString: Any],
+           (jfif[kCGImagePropertyJFIFIsProgressive] as? NSNumber)?.boolValue == true {
+            return true
+        }
+        return Self.isProgressiveJpegData(data)
+    }
+    #endif
+
+    /// Selects the smallest power-of-two divisor (2, 4, or 8) whose reduced
+    /// dimensions fit within `maximumDecodedBytes`, and returns
+    /// `max(1, max(width, height) / divisor)` as the thumbnail pixel cap.
+    /// Setting `kCGImageSourceThumbnailMaxPixelSize` at or below `longSide / 2`
+    /// lets ImageIO decode at a reduced resolution instead of decoding the full
+    /// source image first. Divisor 2 handles almost all inputs within the 4x
+    /// source ceiling; 4 and 8 cover odd-dimension rounding and narrow strips.
+    nonisolated static func subsampledInlineDecodePlan(
+        width: Int,
+        height: Int,
+        bytesPerPixel: Int,
+        maximumDecodedBytes: Int
+    ) -> (divisor: Int, maxPixelSize: Int)? {
+        guard width > 0, height > 0, bytesPerPixel > 0, maximumDecodedBytes > 0 else {
+            return nil
+        }
+        let longSide = max(width, height)
+        for divisor in [2, 4, 8] {
+            let subWidth = (width + divisor - 1) / divisor
+            let subHeight = (height + divisor - 1) / divisor
+            let (pixels, pOverflow) = Int64(subWidth).multipliedReportingOverflow(by: Int64(subHeight))
+            let (bytes, bOverflow) = pixels.multipliedReportingOverflow(by: Int64(bytesPerPixel))
+            if !pOverflow && !bOverflow && bytes > 0 && bytes <= Int64(maximumDecodedBytes) {
+                return (divisor, max(1, longSide / divisor))
+            }
+        }
+        return nil
+    }
+
+    /// Computes the maximum estimated source decoded byte size before ImageIO
+    /// decoding or subsampled downsampling.
+    nonisolated static func inlineImageSourceByteCeiling(
+        forType type: String,
+        limits: InlineImageConfiguration
+    ) -> Int64 {
+        let canDownsample = limits.downsampleOversizedImages && Self.subsampledRasterImageTypes.contains(type)
+        if canDownsample {
+            let (quadBytes, quadOverflow) = Int64(limits.maximumDecodedBytes).multipliedReportingOverflow(by: 4)
+            let cappedQuad = min(Int64(400 * 1024 * 1024), quadOverflow ? Int64.max : quadBytes)
+            return max(Int64(limits.maximumDecodedBytes), cappedQuad)
+        } else {
+            return Int64(limits.maximumDecodedBytes)
+        }
+    }
+
     /// Decodes an untrusted inline image payload through ImageIO using
     /// `Terminal.allowedRasterImageTypes` and the pixel and byte limits in
     /// `terminal.options.inlineImages`. This method rejects vector formats,
     /// document formats, and oversized images before it allocates a bitmap.
     /// When `downsampleOversizedImages` is `true`, it downsamples JPEG and
-    /// HEIC/HEIF images whose full RGBA size exceeds `maximumDecodedBytes`
+    /// HEIC/HEIF images whose full decoded size exceeds `maximumDecodedBytes`
     /// while their dimensions stay within `maximumPixelDimension`. It honors
     /// embedded EXIF orientation and DPI metadata on both macOS and iOS.
     nonisolated static func decodeInlineImage(data: Data, terminal: Terminal) -> TTImage? {
@@ -5493,40 +5590,43 @@ extension TerminalView {
               pixelWidth > 0,
               pixelHeight > 0,
               pixelWidth <= limits.maximumPixelDimension,
-              pixelHeight <= limits.maximumPixelDimension else {
+              pixelHeight <= limits.maximumPixelDimension,
+              let bytesPerPixel = Terminal.estimatedDecodedBytesPerPixel(from: props) else {
             return nil
         }
         let (pixelCount, pixelOverflow) = Int64(pixelWidth).multipliedReportingOverflow(by: Int64(pixelHeight))
-        let (fullRgbaBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
-        guard !pixelOverflow, !byteOverflow, fullRgbaBytes > 0 else {
+        let (fullDecodedBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: Int64(bytesPerPixel))
+        guard !pixelOverflow, !byteOverflow, fullDecodedBytes > 0 else {
             return nil
         }
 
-        let canDownsample = limits.downsampleOversizedImages && Self.subsampledRasterImageTypes.contains(type)
-        let sourceByteCeiling: Int64
-        if canDownsample {
-            let (quadBytes, quadOverflow) = Int64(limits.maximumDecodedBytes).multipliedReportingOverflow(by: 4)
-            sourceByteCeiling = min(Int64(400 * 1024 * 1024), quadOverflow ? Int64.max : quadBytes)
-        } else {
-            sourceByteCeiling = Int64(limits.maximumDecodedBytes)
-        }
-        guard fullRgbaBytes <= sourceByteCeiling else {
+        let sourceByteCeiling = Self.inlineImageSourceByteCeiling(forType: type, limits: limits)
+        guard fullDecodedBytes <= sourceByteCeiling else {
             return nil
+        }
+
+        func decodedImageFitsBudget(_ image: CGImage) -> Bool {
+            let decodedBpp = max(4, (image.bitsPerPixel + 7) / 8)
+            let (pixels, pOverflow) = Int64(image.width).multipliedReportingOverflow(by: Int64(image.height))
+            let (bytes, bOverflow) = pixels.multipliedReportingOverflow(by: Int64(decodedBpp))
+            return !pOverflow && !bOverflow && bytes > 0 && bytes <= Int64(limits.maximumDecodedBytes)
         }
 
         let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
         let swapsAxes = orientation >= 5 && orientation <= 8
-        let needsDownsample = fullRgbaBytes > Int64(limits.maximumDecodedBytes)
+        let needsDownsample = fullDecodedBytes > Int64(limits.maximumDecodedBytes)
         let needsTransform = orientation != 1
 
         let cgImage: CGImage
         if !needsDownsample && !needsTransform {
             guard let decoded = CGImageSourceCreateImageAtIndex(source, 0, imageOptions),
                   decoded.width == pixelWidth,
-                  decoded.height == pixelHeight else {
+                  decoded.height == pixelHeight,
+                  decodedImageFitsBudget(decoded) else {
                 return nil
             }
-            if type == "public.jpeg" {
+            let isProgressiveJpeg = type == "public.jpeg" && Self.isProgressiveJpeg(data: data, props: props)
+            if type == "public.jpeg" && !isProgressiveJpeg {
                 cgImage = decoded
             } else {
                 cgImage = Self.rasterizeInlineCGImage(decoded) ?? decoded
@@ -5534,30 +5634,55 @@ extension TerminalView {
         } else {
             let maxPixelSize: Int
             if needsDownsample {
-                let scale = sqrt(Double(limits.maximumDecodedBytes) / Double(fullRgbaBytes))
-                maxPixelSize = max(1, Int(floor(Double(max(pixelWidth, pixelHeight)) * scale)))
+                guard let plan = Self.subsampledInlineDecodePlan(
+                    width: pixelWidth,
+                    height: pixelHeight,
+                    bytesPerPixel: bytesPerPixel,
+                    maximumDecodedBytes: limits.maximumDecodedBytes) else {
+                    return nil
+                }
+                maxPixelSize = plan.maxPixelSize
             } else {
                 maxPixelSize = max(pixelWidth, pixelHeight)
             }
-            let thumbnailOptions: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: false,
-                kCGImageSourceShouldCache: false,
-            ]
-            guard let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary),
-                  thumb.width > 0,
-                  thumb.height > 0 else {
+
+            func makeThumbnail(maxPixels: Int) -> CGImage? {
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: false,
+                    kCGImageSourceShouldCache: false,
+                ]
+                return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            }
+
+            guard let firstThumb = makeThumbnail(maxPixels: maxPixelSize),
+                  firstThumb.width > 0,
+                  firstThumb.height > 0 else {
                 return nil
             }
-            let (thumbPixels, thumbPixelOverflow) = Int64(thumb.width).multipliedReportingOverflow(by: Int64(thumb.height))
-            let (thumbBytes, thumbByteOverflow) = thumbPixels.multipliedReportingOverflow(by: 4)
-            guard !thumbPixelOverflow, !thumbByteOverflow,
-                  thumbBytes <= Int64(limits.maximumDecodedBytes) else {
+            let selectedThumb: CGImage
+            if decodedImageFitsBudget(firstThumb) {
+                selectedThumb = firstThumb
+            } else if needsDownsample {
+                let actualBpp = max(4, (firstThumb.bitsPerPixel + 7) / 8)
+                let actualBytes = Double(firstThumb.width) * Double(firstThumb.height) * Double(actualBpp)
+                let shrink = sqrt(Double(limits.maximumDecodedBytes) / actualBytes)
+                let longSide = max(firstThumb.width, firstThumb.height)
+                let retryMaxPixels = max(1, min(maxPixelSize - 1, Int(floor(Double(longSide) * shrink)) - 1))
+                guard retryMaxPixels < maxPixelSize,
+                      let retryThumb = makeThumbnail(maxPixels: retryMaxPixels),
+                      retryThumb.width > 0,
+                      retryThumb.height > 0,
+                      decodedImageFitsBudget(retryThumb) else {
+                    return nil
+                }
+                selectedThumb = retryThumb
+            } else {
                 return nil
             }
-            cgImage = thumb
+            cgImage = selectedThumb
         }
 
         func validDpi(_ key: CFString) -> CGFloat {
@@ -5681,17 +5806,26 @@ extension TerminalView {
                 height = min(height, maxDisplay)
             }
         }
+        let maxHeightForRows = CGFloat(limits.maximumDisplayRows) * cellSize.height
+        if height > maxHeightForRows {
+            if preserveAspectRatio {
+                let factor = maxHeightForRows / height
+                width *= factor
+                height = maxHeightForRows
+            } else {
+                height = maxHeightForRows
+            }
+        }
         guard width.isFinite, height.isFinite, width > 0, height > 0 else {
             return
         }
 
         let rowsDouble = ceil (height / cellSize.height)
         guard rowsDouble.isFinite,
-              rowsDouble >= 1,
-              rowsDouble <= Double(limits.maximumDisplayRows) else {
+              rowsDouble >= 1 else {
             return
         }
-        let rows = Int (rowsDouble)
+        let rows = min(limits.maximumDisplayRows, Int(rowsDouble))
 
         if needsScale {
             img = scale (image: img, size: CGSize (width: width, height: height))

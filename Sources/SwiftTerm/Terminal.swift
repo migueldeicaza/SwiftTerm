@@ -5787,29 +5787,25 @@ open class Terminal {
             // https://marc.info/?l=bugtraq&m=104612710031920&w=2
             sendResponse (cc.OSC, "l", cc.ST)
         case [22, 0], [22, 0, 0]:
-            terminalTitleStack = terminalTitleStack + [terminalTitle]
-            terminalIconStack = terminalIconStack + [iconTitle]
+            Self.pushTitleStack(&terminalTitleStack, value: terminalTitle)
+            Self.pushTitleStack(&terminalIconStack, value: iconTitle)
         case [22, 1]:
-            terminalIconStack = terminalIconStack + [iconTitle]
+            Self.pushTitleStack(&terminalIconStack, value: iconTitle)
         case [22, 2]:
-            terminalTitleStack = terminalTitleStack + [terminalTitle]
+            Self.pushTitleStack(&terminalTitleStack, value: terminalTitle)
         case [23, 0], [23, 0, 0]:
-            if let nt = terminalTitleStack.last {
-                terminalTitleStack = terminalTitleStack.dropLast()
+            if let nt = terminalTitleStack.popLast() {
                 setTitle(text: nt)
             }
-            if let nt = terminalIconStack.last {
-                terminalIconStack = terminalIconStack.dropLast()
+            if let nt = terminalIconStack.popLast() {
                 setIconTitle(text: nt)
             }
         case [23, 1]:
-            if let nt = terminalIconStack.last {
-                terminalIconStack = terminalIconStack.dropLast()
+            if let nt = terminalIconStack.popLast() {
                 setIconTitle(text: nt)
             }
         case [23, 2]:
-            if let nt = terminalTitleStack.last {
-                terminalTitleStack = terminalTitleStack.dropLast()
+            if let nt = terminalTitleStack.popLast() {
                 setTitle(text: nt)
             }
 
@@ -9649,10 +9645,19 @@ open class Terminal {
         fatalError("Color matching is not implemented")
     }
     
+    static let maximumTitleStackDepth = 64
+
     var terminalTitle: String = ""              // The Xterm terminal title
     var iconTitle: String = ""                  // The Xterm minimized window title
     var terminalTitleStack: [String] = []
     var terminalIconStack: [String] = []
+
+    private static func pushTitleStack(_ stack: inout [String], value: String) {
+        if stack.count >= maximumTitleStackDepth {
+            stack.removeFirst(stack.count - maximumTitleStackDepth + 1)
+        }
+        stack.append(value)
+    }
     
     public func setTitle (text: String)
     {

@@ -5168,8 +5168,6 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             return nil
         case .sendToBack:
             return nil
-        case .resizeTo(_):
-            return nil
         case .resizeTerminal:
             return nil
         case .restoreMaximizedWindow:
@@ -5200,6 +5198,10 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         case .reportWindowTitle:
             return nil
         case .reportTerminalWindowPixelDimension:
+            return nil
+        default:
+            // Matches both overloaded `.resizeTo(cols:rows:)` and `.resizeTo(lines:)` cases.
+            // Swift cannot disambiguate overloaded enum cases in a switch statement.
             return nil
         }
     }

@@ -263,9 +263,13 @@ public struct InlineImageConfiguration: Sendable, Equatable {
         get { storage?.maximumPixelDimension ?? Self.defaultMaximumPixelDimension }
         set { updateStorage(maximumPixelDimension: max(0, newValue)) }
     }
-    /// Maximum decoded RGBA byte budget for one inline image (`width * height * 4`).
-    /// The default is `64 MiB` (`16_777_216` pixels). A value of zero disables
-    /// OSC 1337 inline image decoding.
+    /// Maximum estimated byte budget for one decoded inline image buffer, based
+    /// on its pixel dimensions, color model, channel depth, and floating-point
+    /// sample flag (at least `4` bytes per pixel). This limit bounds one decoded
+    /// bitmap; peak memory during decode, resampling, and rasterization can
+    /// reach about 3x this value.
+    /// The default is `64 MiB` (`16_777_216` 8-bit RGBA pixels). A value of
+    /// zero disables OSC 1337 inline image decoding.
     public var maximumDecodedBytes: Int {
         get { storage?.maximumDecodedBytes ?? Self.defaultMaximumDecodedBytes }
         set { updateStorage(maximumDecodedBytes: max(0, newValue)) }
@@ -277,7 +281,8 @@ public struct InlineImageConfiguration: Sendable, Equatable {
         set { updateStorage(maximumDisplayDimension: max(0, newValue)) }
     }
     /// Maximum terminal rows (stripes) that one inline image can span in the
-    /// buffer. The default is `512` rows.
+    /// buffer. `insertImage` scales taller images down to fit this limit.
+    /// The default is `512` rows.
     public var maximumDisplayRows: Int {
         get { storage?.maximumDisplayRows ?? Self.defaultMaximumDisplayRows }
         set { updateStorage(maximumDisplayRows: max(0, newValue)) }
@@ -288,11 +293,13 @@ public struct InlineImageConfiguration: Sendable, Equatable {
         get { storage?.maximumExplicitColumns ?? Self.defaultMaximumExplicitColumns }
         set { updateStorage(maximumExplicitColumns: max(0, newValue)) }
     }
-    /// Downsamples JPEG and HEIC/HEIF inline images whose decoded RGBA size
-    /// exceeds `maximumDecodedBytes` (up to `4x` the budget, capped at 400 MiB)
-    /// when their source dimensions stay within `maximumPixelDimension`.
-    /// Non-subsampled formats such as PNG always obey `maximumDecodedBytes`.
-    /// The default is `true`.
+    /// Downsamples JPEG and HEIC/HEIF inline images whose estimated decoded
+    /// byte size exceeds `maximumDecodedBytes` (up to `4x` the budget, capped
+    /// at 400 MiB) when their source dimensions stay within
+    /// `maximumPixelDimension`. The decoder picks a 1/2, 1/4, or 1/8 size step
+    /// that fits the single-buffer budget so ImageIO avoids a full-resolution
+    /// decode. Non-subsampled formats such as PNG always obey
+    /// `maximumDecodedBytes`. The default is `true`.
     public var downsampleOversizedImages: Bool {
         get { storage?.downsampleOversizedImages ?? Self.defaultDownsampleOversizedImages }
         set { updateStorage(downsampleOversizedImages: newValue) }
