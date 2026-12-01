@@ -89,7 +89,7 @@ public protocol TerminalViewDelegate: AnyObject {
      * On macOS, `request.openDefault(_:)` checks the link and opens it through
      * `NSWorkspace.shared.open`. It blocks unsafe local files and asks for
      * confirmation before custom URL schemes. OSC 8 targets need a URL scheme
-     * or a file URL from the view's `localLinkResolver`.
+     * or a file URL from the view's `resolveLocalLink(_:shellDirectory:)`.
      * You can call it later, for example after an async step, and with a rewrite
      * of the link, for example a relative path that you resolved.
      * A later call uses the session context at that time. Resolve a relative

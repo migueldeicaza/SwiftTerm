@@ -36,6 +36,7 @@ struct UntrustedTerminalLink: Equatable {
         case invalidWebURL
         case inaccessibleFile
         case unsafeFile
+        case blockedByHost
 
         var message: String {
             switch self {
@@ -49,6 +50,8 @@ struct UntrustedTerminalLink: Equatable {
                 return "The local target does not exist or is not a regular file or directory."
             case .unsafeFile:
                 return "This local target can run code."
+            case .blockedByHost:
+                return "The application does not open this target."
             }
         }
     }
@@ -60,14 +63,13 @@ struct UntrustedTerminalLink: Equatable {
     }
 
     let string: String
-    /// True when the host's `localLinkResolver` owns path resolution for this link.
-    /// Then a bare path is not resolved against the app directory, and a path
-    /// that the resolver did not find is an inaccessible file.
-    let isResolvedByHost: Bool
+    /// True when the host's `resolveLocalLink` blocked this link. Then the
+    /// link is denied, and the preview shows it as the output has it.
+    let isBlockedByHost: Bool
 
-    init(_ string: String, isResolvedByHost: Bool = false) {
+    init(_ string: String, isBlockedByHost: Bool = false) {
         self.string = string
-        self.isResolvedByHost = isResolvedByHost
+        self.isBlockedByHost = isBlockedByHost
     }
 
     /// Path candidates use the default policy's scheme rules: "Makefile:12" and
@@ -78,11 +80,7 @@ struct UntrustedTerminalLink: Equatable {
     }
 
     var decision: Decision {
-        let decision = baseDecision
-        if isResolvedByHost, decision == .deny(.malformedURL), canResolveAsLocalPath {
-            return .deny(.inaccessibleFile)
-        }
-        return decision
+        isBlockedByHost ? .deny(.blockedByHost) : baseDecision
     }
 
     private var baseDecision: Decision {
@@ -142,8 +140,8 @@ struct UntrustedTerminalLink: Equatable {
             normalized = url.isFileURL
                 ? url.standardizedFileURL.resolvingSymlinksInPath().path
                 : string
-        } else if isResolvedByHost {
-            // The host did not resolve this path, so the app directory does not apply.
+        } else if isBlockedByHost {
+            // The host blocked this path, so the app directory does not apply.
             normalized = string
         } else {
             normalized = URL(fileURLWithPath: string).standardizedFileURL.path

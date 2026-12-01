@@ -3,6 +3,24 @@ import AppKit
 import Testing
 @testable import SwiftTerm
 
+/// Calls `resolver` from `resolveLocalLink`. Unlike a host, it does not call
+/// `invalidateLocalLinkResolution()` when `resolver` changes, so the tests do.
+final class ResolvingTerminalView: TerminalView {
+    var resolver: ((String, URL?) -> TerminalLocalLinkResolution)?
+
+    override func resolveLocalLink(_ link: String, shellDirectory: URL?) -> TerminalLocalLinkResolution {
+        resolver?(link, shellDirectory) ?? .useDefault
+    }
+}
+
+final class ResolvingLocalProcessView: LocalProcessTerminalView {
+    var resolver: ((String, URL?) -> TerminalLocalLinkResolution)?
+
+    override func resolveLocalLink(_ link: String, shellDirectory: URL?) -> TerminalLocalLinkResolution {
+        resolver?(link, shellDirectory) ?? .useDefault
+    }
+}
+
 @MainActor
 @Suite("Terminal link dispatch")
 struct TerminalLinkOpeningTests {
@@ -35,6 +53,11 @@ struct TerminalLinkOpeningTests {
     private final class CustomLinkLocalProcessView: LocalProcessTerminalView {
         var openedLinks: [String] = []
         var showsHand: Bool?
+        var resolver: ((String, URL?) -> TerminalLocalLinkResolution)?
+
+        override func resolveLocalLink(_ link: String, shellDirectory: URL?) -> TerminalLocalLinkResolution {
+            resolver?(link, shellDirectory) ?? .useDefault
+        }
 
         override func pointerShowsHand(overLink link: String, isExplicit: Bool) -> Bool {
             showsHand ?? super.pointerShowsHand(overLink: link, isExplicit: isExplicit)
@@ -77,10 +100,10 @@ struct TerminalLinkOpeningTests {
         ("ssh://example.com", true),
     ])
     func customDelegateReceivesTheOriginalLink(link: String, isExplicit: Bool) {
-        let view = TerminalView(frame: .zero)
-        view.localLinkResolver = { _, _ in
+        let view = ResolvingTerminalView(frame: .zero)
+        view.resolver = { _, _ in
             Issue.record("No resolution before a custom delegate")
-            return nil
+            return .blocked
         }
         let delegate = Delegate()
         view.terminalDelegate = delegate
@@ -97,13 +120,13 @@ struct TerminalLinkOpeningTests {
     }
 
     @Test func previewMarksTheLinksThatTheDefaultPolicyBlocks() {
-        let view = TerminalView(frame: .zero)
+        let view = ResolvingTerminalView(frame: .zero)
         let delegate = Delegate()
         view.terminalDelegate = delegate
         var calls = 0
-        view.localLinkResolver = { _, _ in
+        view.resolver = { _, _ in
             calls += 1
-            return nil
+            return .blocked
         }
         withExtendedLifetime(delegate) {
             view.previewUrl(payload: ";report.txt")
@@ -119,13 +142,13 @@ struct TerminalLinkOpeningTests {
     @Test func defaultDelegatePreviewsTheResolvedTarget() throws {
         let (directory, file) = try makeTemporaryFile()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let view = TerminalView(frame: .zero)
+        let view = ResolvingTerminalView(frame: .zero)
         let delegate = DefaultDelegate()
         view.terminalDelegate = delegate
         var links: [String] = []
-        view.localLinkResolver = { link, _ in
+        view.resolver = { link, _ in
             links.append(link)
-            return file
+            return .file(file)
         }
 
         let resolvedURL = file.resolvingSymlinksInPath()
@@ -142,11 +165,11 @@ struct TerminalLinkOpeningTests {
     }
 
     @Test func localProcessPreviewUsesTheDefaultPolicy() {
-        let view = LocalProcessTerminalView(frame: .zero)
+        let view = ResolvingLocalProcessView(frame: .zero)
         var calls = 0
-        view.localLinkResolver = { _, _ in
+        view.resolver = { _, _ in
             calls += 1
-            return nil
+            return .blocked
         }
         view.previewUrl(payload: ";report.txt")
         #expect(calls == 1)
@@ -157,9 +180,9 @@ struct TerminalLinkOpeningTests {
         let view = CustomLinkLocalProcessView(frame: .zero)
         view.showsHand = true
         var calls = 0
-        view.localLinkResolver = { _, _ in
+        view.resolver = { _, _ in
             calls += 1
-            return nil
+            return .blocked
         }
         // The host opens the link, so the preview shows the original target.
         view.previewUrl(payload: ";report.txt")
@@ -174,19 +197,23 @@ struct TerminalLinkOpeningTests {
         // The host blocks a link that the default policy opens.
         let (directory, file) = try makeTemporaryFile()
         defer { try? FileManager.default.removeItem(at: directory) }
-        view.localLinkResolver = { _, _ in file }
+        view.resolver = { _, _ in .file(file) }
         view.showsHand = false
+        view.invalidateLocalLinkResolution()
         view.previewUrl(payload: ";report.txt")
         #expect(view.urlPreview?.stringValue == file.resolvingSymlinksInPath().path + " (blocked)")
     }
 
-    @Test func newResolverClearsThePointerDecision() throws {
+    @Test func invalidationClearsThePointerDecision() throws {
         let (directory, file) = try makeTemporaryFile()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let view = TerminalView(frame: .zero)
-        view.localLinkResolver = { _, _ in nil }
+        let view = ResolvingTerminalView(frame: .zero)
+        view.resolver = { _, _ in .blocked }
         #expect(!view.pointerShowsHand(overLink: "report.txt", isExplicit: false))
-        view.localLinkResolver = { _, _ in file }
+        view.resolver = { _, _ in .file(file) }
+        // The pointer keeps its answer until the host says that it changed.
+        #expect(!view.pointerShowsHand(overLink: "report.txt", isExplicit: false))
+        view.invalidateLocalLinkResolution()
         #expect(view.pointerShowsHand(overLink: "report.txt", isExplicit: false))
     }
 
@@ -504,14 +531,14 @@ struct TerminalLinkOpeningTests {
     func localResolverUsesTheHostSessionContext(isExplicit: Bool) throws {
         let (directory, file) = try makeTemporaryFile()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let view = TerminalView(frame: .zero)
+        let view = ResolvingTerminalView(frame: .zero)
         let delegate = DefaultDelegate()
         view.terminalDelegate = delegate
         defer { withExtendedLifetime(delegate) {} }
         var resolved: [String] = []
-        view.localLinkResolver = { link, _ in
+        view.resolver = { link, _ in
             resolved.append(link)
-            return file
+            return .file(file)
         }
         let links = ["main.txt", "main.txt:12:4", "/project/main.txt"]
         var opened: [URL] = []
@@ -526,38 +553,39 @@ struct TerminalLinkOpeningTests {
 
     @Test(arguments: [nil, "file://localhost/tmp/project%20one"] as [String?], [true, false])
     func localResolverReceivesTheShellDirectory(directory: String?, resolvesAgainstShellDirectory: Bool) {
-        let view = TerminalView(frame: .zero)
+        let view = ResolvingTerminalView(frame: .zero)
         view.resolvesLinksAgainstShellDirectory = resolvesAgainstShellDirectory
         if let directory {
             view.feed(text: "\u{1b}]7;\(directory)\u{07}")
         }
         var calls = 0
-        view.localLinkResolver = { link, shellDirectory in
+        view.resolver = { link, shellDirectory in
             calls += 1
             #expect(link == "main.swift:12:4")
             #expect(shellDirectory == directory.map { _ in
                 URL(fileURLWithPath: "/tmp/project one", isDirectory: true)
             })
             #expect(!view.terminal.terminalLock.isLockedByCurrentThread)
-            return nil
+            return .blocked
         }
-        defer { view.localLinkResolver = nil }
+        defer { view.resolver = nil }
         _ = view.linkTarget("main.swift:12:4", isExplicit: true)
         #expect(calls == 1)
     }
 
-    @Test(arguments: [true, false], [nil, URL(string: "https://example.com")] as [URL?])
-    func unresolvedLocalLinksDoNotFallBack(isExplicit: Bool, result: URL?) async throws {
+    @Test(arguments: [true, false],
+          [.blocked, .file(URL(string: "https://example.com")!)] as [TerminalLocalLinkResolution])
+    func blockedLocalLinksDoNotFallBack(isExplicit: Bool, result: TerminalLocalLinkResolution) async throws {
         let (directory, file) = try makeTemporaryFile()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let view = TerminalView(frame: .zero)
+        let view = ResolvingTerminalView(frame: .zero)
         let delegate = DefaultDelegate()
         view.terminalDelegate = delegate
         defer { withExtendedLifetime(delegate) {} }
         view.resolvesLinksAgainstShellDirectory = true
         view.feed(text: "\u{1b}]7;file://localhost\(directory.path)\u{07}")
         var resolved: [String] = []
-        view.localLinkResolver = { link, _ in
+        view.resolver = { link, _ in
             resolved.append(link)
             return result
         }
@@ -568,7 +596,7 @@ struct TerminalLinkOpeningTests {
             view.activateLink(link, params: [:], isExplicit: isExplicit) { alert, _, completion in
                 alerts += 1
                 #expect(alert.buttons.map(\.title) == ["OK"])
-                #expect(alert.informativeText == UntrustedTerminalLink.DenialReason.inaccessibleFile.message)
+                #expect(alert.informativeText == UntrustedTerminalLink.DenialReason.blockedByHost.message)
                 completion(.alertFirstButtonReturn)
             } open: { opened.append($0) }
         }
@@ -583,11 +611,11 @@ struct TerminalLinkOpeningTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let unsafeFile = directory.appendingPathComponent("payload.command")
         try FileManager.default.moveItem(at: file, to: unsafeFile)
-        let view = TerminalView(frame: .zero)
+        let view = ResolvingTerminalView(frame: .zero)
         let delegate = DefaultDelegate()
         view.terminalDelegate = delegate
         defer { withExtendedLifetime(delegate) {} }
-        view.localLinkResolver = { _, _ in unsafeFile }
+        view.resolver = { _, _ in .file(unsafeFile) }
         var alerts = 0
         var opened: [URL] = []
         view.activateLink("payload.command", params: [:], isExplicit: isExplicit) { alert, _, completion in
@@ -601,13 +629,13 @@ struct TerminalLinkOpeningTests {
 
     @Test(arguments: [true, false])
     func unsafePathsDoNotReachTheLocalResolver(isExplicit: Bool) async {
-        let view = TerminalView(frame: .zero)
+        let view = ResolvingTerminalView(frame: .zero)
         let delegate = DefaultDelegate()
         view.terminalDelegate = delegate
         defer { withExtendedLifetime(delegate) {} }
-        view.localLinkResolver = { _, _ in
+        view.resolver = { _, _ in
             Issue.record("Unsafe characters must be checked before resolution")
-            return nil
+            return .blocked
         }
         var alerts = 0
         view.activateLink("main\u{202E}.txt", params: [:], isExplicit: isExplicit) { alert, _, completion in
@@ -619,48 +647,67 @@ struct TerminalLinkOpeningTests {
     }
 
     @Test(arguments: ["README:12", "README", "~/main.txt", "src/main.txt:3:1"], [true, false])
-    func pathsWithoutAnExtensionUseOnlyTheLocalResolver(link: String, isExplicit: Bool) async throws {
-        // A file with this name in the shell directory must not open when the resolver says no.
+    func blockedPathsDoNotUseTheShellDirectory(link: String, isExplicit: Bool) async throws {
+        // A file with this name in the shell directory must not open when the host blocks it.
         let (directory, file) = try makeTemporaryFile()
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.copyItem(at: file, to: directory.appendingPathComponent("README"))
-        let view = TerminalView(frame: .zero)
+        let view = ResolvingTerminalView(frame: .zero)
         let delegate = DefaultDelegate()
         view.terminalDelegate = delegate
         defer { withExtendedLifetime(delegate) {} }
         view.resolvesLinksAgainstShellDirectory = true
         view.feed(text: "\u{1b}]7;file://localhost\(directory.path)\u{07}")
         var resolved: [String] = []
-        view.localLinkResolver = { link, _ in
+        view.resolver = { link, _ in
             resolved.append(link)
-            return nil
+            return .blocked
         }
         var alerts = 0
         view.activateLink(link, params: [:], isExplicit: isExplicit) { alert, _, completion in
             alerts += 1
-            if link == "README:12" {
-                // Without a file, this text is also a URL with the scheme "README",
-                // as it is without a resolver. Cancel is the default.
-                #expect(alert.buttons.map(\.title) == ["Cancel", "Open Link"])
-            } else {
-                #expect(alert.informativeText == UntrustedTerminalLink.DenialReason.inaccessibleFile.message)
-            }
+            // "README:12" is also a URL with the scheme "README", but the host blocked it.
+            #expect(alert.buttons.map(\.title) == ["OK"])
+            #expect(alert.informativeText == UntrustedTerminalLink.DenialReason.blockedByHost.message)
             completion(.alertFirstButtonReturn)
-        } open: { _ in Issue.record("An unresolved path must not open") }
+        } open: { _ in Issue.record("A blocked path must not open") }
         await waitUntil { alerts == 1 }
         #expect(resolved == [link])
     }
 
+    @Test func useDefaultFallsBackToTheShellDirectory() async throws {
+        let (directory, file) = try makeTemporaryFile()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let view = ResolvingTerminalView(frame: .zero)
+        let delegate = DefaultDelegate()
+        view.terminalDelegate = delegate
+        defer { withExtendedLifetime(delegate) {} }
+        view.resolvesLinksAgainstShellDirectory = true
+        view.feed(text: "\u{1b}]7;file://localhost\(directory.path)\u{07}")
+        var resolved: [String] = []
+        view.resolver = { link, _ in
+            resolved.append(link)
+            return .useDefault
+        }
+        var opened: [URL] = []
+        view.activateLink("main.txt", params: [:], isExplicit: false) { _, _, _ in
+            Issue.record("A plain local file needs no alert")
+        } open: { opened.append($0) }
+        await waitUntil { opened.count == 1 }
+        #expect(resolved == ["main.txt"])
+        #expect(opened == [file.resolvingSymlinksInPath()])
+    }
+
     @Test(arguments: ["custom:123", "vscode:123"], [true, false])
-    func unresolvedSchemeLikeNamesStayURLs(link: String, isExplicit: Bool) async throws {
-        let view = TerminalView(frame: .zero)
+    func schemeLikeNamesStayURLsWithTheDefaultPolicy(link: String, isExplicit: Bool) async throws {
+        let view = ResolvingTerminalView(frame: .zero)
         let delegate = DefaultDelegate()
         view.terminalDelegate = delegate
         defer { withExtendedLifetime(delegate) {} }
         var resolved: [String] = []
-        view.localLinkResolver = { link, _ in
+        view.resolver = { link, _ in
             resolved.append(link)
-            return nil
+            return .useDefault
         }
         var opened: [URL] = []
         view.activateLink(link, params: [:], isExplicit: isExplicit) { alert, _, completion in
@@ -676,15 +723,15 @@ struct TerminalLinkOpeningTests {
     func urlsDoNotReachTheLocalResolver(link: String, isExplicit: Bool) async throws {
         let (directory, file) = try makeTemporaryFile()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let view = TerminalView(frame: .zero)
+        let view = ResolvingTerminalView(frame: .zero)
         let delegate = DefaultDelegate()
         view.terminalDelegate = delegate
         defer { withExtendedLifetime(delegate) {} }
         view.resolvesLinksAgainstShellDirectory = true
         view.feed(text: "\u{1b}]7;file://localhost\(directory.path)\u{07}")
-        view.localLinkResolver = { _, _ in
+        view.resolver = { _, _ in
             Issue.record("A URL must not be resolved as a local path")
-            return file
+            return .file(file)
         }
         var prompts = 0
         var opened: [URL] = []
@@ -702,14 +749,14 @@ struct TerminalLinkOpeningTests {
     func detectedPathFromARemoteShellIsDenied(resolvesAgainstShellDirectory: Bool) async throws {
         let (directory, file) = try makeTemporaryFile()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let view = TerminalView(frame: .zero)
+        let view = ResolvingTerminalView(frame: .zero)
         let delegate = DefaultDelegate()
         view.terminalDelegate = delegate
         defer { withExtendedLifetime(delegate) {} }
         view.resolvesLinksAgainstShellDirectory = resolvesAgainstShellDirectory
-        view.localLinkResolver = { _, _ in
+        view.resolver = { _, _ in
             Issue.record("A remote path must not be resolved locally")
-            return file
+            return .file(file)
         }
         view.feed(text: "\u{1b}]7;file://remote.example.com\(directory.path)\u{07}")
         var alerts = 0

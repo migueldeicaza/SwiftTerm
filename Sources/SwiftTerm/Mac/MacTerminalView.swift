@@ -5343,46 +5343,56 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
-    /// Resolves explicit and detected paths using the host's session context (macOS only).
+    /// Resolves a path from the terminal output with the host's knowledge
+    /// of the session, for example a container or a project directory.
     ///
-    /// The view calls this closure when a link goes through its default opening
-    /// policy, except when OSC 7 names a remote host. The first argument is the link
-    /// text as the terminal output has it, for example "main.swift:12",
-    /// "Makefile:3" or "~/notes.txt". URLs such as "https://example.com" and
-    /// "tel:5551234" do not come to the resolver.
+    /// The view calls this method when a link goes through its default opening
+    /// policy. `link` is the text as the terminal output has it, for example
+    /// "main.swift:12", "Makefile:3" or "~/notes.txt". URLs such as
+    /// "https://example.com" and "tel:5551234", text with unsafe characters,
+    /// and paths from a remote host in OSC 7 do not come to this method.
     ///
-    /// The second argument is the local shell directory reported by OSC 7, or nil
-    /// when unavailable. It is provided even if `resolvesLinksAgainstShellDirectory`
-    /// is false; the host decides how to use it. OSC 7 does not prove session locality.
+    /// `shellDirectory` is the local shell directory from OSC 7, or nil when
+    /// there is none. It is given even if `resolvesLinksAgainstShellDirectory`
+    /// is false. OSC 7 is terminal output, so it does not prove that the
+    /// session is local.
     ///
-    /// Return a file URL, stripping any `:line` or `:line:column` suffix yourself.
-    /// The URL goes through the normal untrusted-link checks. A file URL does not
-    /// preserve a source location; use `requestOpenLink(source:request:)` to open
-    /// a file at a specific line or column.
-    /// When you return nil or a URL that is not a file URL, the path is blocked,
-    /// and SwiftTerm does not use the app or shell directory. A text such as
-    /// "custom:123" can also be a URL: when you return nil for it, SwiftTerm
-    /// handles it as a URL with a custom scheme.
+    /// Return one of these:
+    /// - `.file(url)`: open this file URL. Remove a `:line` or `:line:column`
+    ///   suffix first. The file still goes through SwiftTerm's file checks.
+    ///   A URL that is not a file URL blocks the link.
+    /// - `.blocked`: do not open the link. The click shows an alert.
+    /// - `.useDefault`: use the default policy, as if this method was not
+    ///   overridden. Return it for the paths that your host does not know.
     ///
-    /// The view calls the resolver on the main thread: on a click, from
+    /// The default implementation returns `.useDefault`.
+    ///
+    /// The view calls this method on the main thread: on a click, from
     /// `TerminalLinkRequest.isAllowedByDefaultPolicy(_:)`, and from the default
     /// ``pointerShowsHand(overLink:isExplicit:)``. The last one runs when the
-    /// pointer moves onto a detected link while the Command key is down, and
-    /// for the OSC 8 preview. Keep the resolver fast and do not block. Do not
-    /// call `withTerminal` or `getTerminal()` from it: a host that calls
-    /// `isAllowedByDefaultPolicy(_:)` from a callback can hold the terminal lock.
-    /// The pointer and the preview keep the result while they stay on the link,
-    /// or until the resolver or shell directory changes. Clicks always resolve
-    /// and check the file again.
-    /// To resolve a path with an async step, implement
-    /// `requestOpenLink(source:request:)` and call `request.openDefault(_:)` later.
-    @MainActor
-    public var localLinkResolver: (@MainActor (String, URL?) -> URL?)? {
-        didSet {
-            removePreviewUrl()
-            pointerLinkDecision = nil
-            refreshPointer()
-        }
+    /// pointer moves onto a link, and for the OSC 8 preview. So it must be
+    /// fast and must not block. Do not call `withTerminal` or `getTerminal()`:
+    /// a host that calls `isAllowedByDefaultPolicy(_:)` from a callback can
+    /// hold the terminal lock.
+    ///
+    /// The pointer and the preview keep the answer while they stay on the link.
+    /// When your answers change, call ``invalidateLocalLinkResolution()``.
+    /// A click always resolves and checks the file again.
+    ///
+    /// A file URL has no line or column. To open a file at a line, or to
+    /// resolve a path with an async step, implement
+    /// `requestOpenLink(source:request:)` and call `request.openDefault(_:)`.
+    open func resolveLocalLink(_ link: String, shellDirectory: URL?) -> TerminalLocalLinkResolution {
+        .useDefault
+    }
+
+    /// Tells the view that the answers of
+    /// ``resolveLocalLink(_:shellDirectory:)`` changed. The view removes the
+    /// answers that the pointer and the preview keep, and updates the pointer.
+    public func invalidateLocalLinkResolution() {
+        removePreviewUrl()
+        pointerLinkDecision = nil
+        refreshPointer()
     }
 }
 

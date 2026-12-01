@@ -85,11 +85,11 @@ struct MacDefaultLinkTests {
             .appendingPathComponent(UUID().uuidString).appendingPathExtension("txt")
         try Data("x".utf8).write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
-        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 400, height: 200))
+        let view = ResolvingTerminalView(frame: CGRect(x: 0, y: 0, width: 400, height: 200))
         var calls: [String] = []
-        view.localLinkResolver = { link, _ in
+        view.resolver = { link, _ in
             calls.append(link)
-            return link == "report.txt" ? file : nil
+            return link == "report.txt" ? .file(file) : .blocked
         }
         let resolvedPath = file.standardizedFileURL.resolvingSymlinksInPath().path
 
@@ -102,8 +102,9 @@ struct MacDefaultLinkTests {
         // A path that the host does not resolve is not shown in the app directory.
         view.previewUrl(payload: ";missing.txt")
         #expect(view.urlPreview?.stringValue == "missing.txt (blocked)")
+        // Unsafe text does not go to the host. The default policy blocks it.
         view.previewUrl(payload: ";src/report\u{202E}.txt")
-        #expect(view.urlPreview?.stringValue == "src/report\\u{202E}.txt (blocked)")
+        #expect(view.urlPreview?.stringValue.hasSuffix("src/report\\u{202E}.txt (blocked)") == true)
         #expect(calls == ["report.txt", "missing.txt"])
 
         // After the preview closes, the next preview asks the resolver again.
@@ -112,26 +113,27 @@ struct MacDefaultLinkTests {
         #expect(calls == ["report.txt", "missing.txt", "report.txt"])
     }
 
-    @Test @MainActor func replacingTheResolverInvalidatesThePreview() {
-        let view = TerminalView(frame: .zero)
-        view.localLinkResolver = { _, _ in URL(string: "file:///etc/hosts") }
+    @Test @MainActor func invalidatingTheResolutionRemovesThePreview() {
+        let view = ResolvingTerminalView(frame: .zero)
+        view.resolver = { _, _ in .file(URL(fileURLWithPath: "/etc/hosts")) }
         view.previewUrl(payload: ";report.txt")
-        view.localLinkResolver = { _, _ in nil }
+        view.resolver = { _, _ in .blocked }
+        view.invalidateLocalLinkResolution()
         #expect(view.urlPreview == nil)
         view.previewUrl(payload: ";report.txt")
         #expect(view.urlPreview?.stringValue == "report.txt (blocked)")
     }
 
     @Test @MainActor func directoryChangesAndResetRefreshTheVisiblePreview() async {
-        let view = TerminalView(frame: .zero)
+        let view = ResolvingTerminalView(frame: .zero)
         var directories: [URL?] = []
-        view.localLinkResolver = { _, directory in
+        view.resolver = { _, directory in
             #expect(!view.terminal.terminalLock.isLockedByCurrentThread)
             view.withTerminal { _ in }
             directories.append(directory)
-            return nil
+            return .blocked
         }
-        defer { view.localLinkResolver = nil }
+        defer { view.resolver = nil }
         view.previewUrl(payload: ";report.txt")
         let preview = view.urlPreview
         let osc7 = "\u{1b}]7;file://localhost/tmp/project%20two\u{07}"
