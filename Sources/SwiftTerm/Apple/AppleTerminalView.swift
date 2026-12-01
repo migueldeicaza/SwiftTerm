@@ -4603,6 +4603,11 @@ extension TerminalView {
             guard let effects = owner.renderPublishedFrame() else { return }
             Task { @MainActor in applyEffects(effects) }
         }
+#if !os(macOS)
+        if frameDriver?.isVisibilitySuspended == true {
+            loop.pause()
+        }
+#endif
         viewStateLock.lock()
         renderLoopStorage = loop
         viewStateLock.unlock()
@@ -4620,6 +4625,22 @@ extension TerminalView {
         defer { renderLoop.frameLock.unlock() }
         return body()
     }
+
+#if !os(macOS)
+    /// Pauses the render loop and waits for the GPU while nothing can see the
+    /// terminal, and lets it draw again when something can. Runs before the
+    /// background notification returns: iOS terminates an app that submits
+    /// GPU work in the background.
+    func holdRenderLoop (while hidden: Bool) {
+        guard let loop = renderLoop else { return }
+        if hidden {
+            loop.pause()
+            renderOwner.waitForMetalIdle()
+        } else {
+            loop.resume()
+        }
+    }
+#endif
 
     func stopRenderLoop () {
         viewStateLock.lock()
@@ -5043,8 +5064,12 @@ extension TerminalView {
             self?.applyPendingViewUpdates()
         }
         driver.onVisibilityChanged = { [weak self] visible in
-            self?.renderOwner.setTerminalVisibility(
+            guard let self else { return }
+            self.renderOwner.setTerminalVisibility(
                 visible ? .potentiallyVisible : .notVisible)
+#if canImport(MetalKit) && !os(macOS)
+            self.holdRenderLoop(while: !visible)
+#endif
         }
         frameDriver = driver
     }

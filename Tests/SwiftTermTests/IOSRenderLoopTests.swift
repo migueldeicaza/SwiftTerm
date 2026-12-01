@@ -166,9 +166,10 @@ struct IOSRenderLoopTests {
         #expect(spinMainThread { view.renderOwner.completedMetalRenders > 0 })
     }
 
-    /// In the background the frame driver stops ticking, and nothing else
-    /// signals the loop: output arriving then draws nothing until the app
-    /// comes back, and then one frame covers it.
+    /// The background notification pauses the loop and waits for the GPU
+    /// before it returns, since iOS terminates an app that submits GPU work
+    /// in the background. A frame asked for just before draws nothing, nor
+    /// does output arriving later, until the app comes back.
     @Test(.enabled(if: IOSRenderLoopTests.metalIsUsable))
     func backgroundPausesFramesAndForegroundResumes() async throws {
         let (window, view) = makeWindowedView()
@@ -176,9 +177,15 @@ struct IOSRenderLoopTests {
         try view.setUseMetal(true)
         let center = NotificationCenter.default
 
+        for line in 0..<200 {
+            view.feed(text: "before the background \(line)\r\n")
+        }
+        view.renderLoop?.signal()
+
         center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
-        await drainMainQueue()
         #expect(view.frameDriver.isVisibilitySuspended)
+        #expect(view.renderLoop?.isPaused == true)
+        let rendersAtBackground = view.renderOwner.completedMetalRenders
         view.renderLoop?.resetCounters()
 
         for line in 0..<50 {
@@ -186,7 +193,9 @@ struct IOSRenderLoopTests {
         }
         await drainMainQueue()
         await drainMainQueue()
-        #expect(view.renderLoop?.currentCounters.signals == 0)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(view.renderLoop?.currentCounters.frames == 0)
+        #expect(view.renderOwner.completedMetalRenders == rendersAtBackground)
 
         center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
         await drainMainQueue()
@@ -230,10 +239,6 @@ struct IOSRenderLoopTests {
         center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
         await drainMainQueue()
         #expect(view.frameDriver.isVisibilitySuspended)
-        #expect(view.withRenderLoopSuspended { view.renderOwner.waitForMetalIdle() })
-        try await Task.sleep(for: .milliseconds(100))
-        await drainMainQueue()
-        #expect(view.withRenderLoopSuspended { view.renderOwner.waitForMetalIdle() })
         let rendersBefore = view.renderOwner.completedMetalRenders
         view.renderLoop?.resetCounters()
 
@@ -247,6 +252,24 @@ struct IOSRenderLoopTests {
         center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
         await drainMainQueue()
         #expect(spinMainThread { (view.renderLoop?.currentCounters.frames ?? 0) > 0 })
+    }
+
+    /// The caret view leaves the hierarchy while the cursor is hidden, so a
+    /// surface rebuilt then must still go below the caret and the progress bar.
+    @Test(.enabled(if: IOSRenderLoopTests.metalIsUsable))
+    func aSurfaceRebuiltWithTheCursorHiddenStaysBelowTheOverlays() throws {
+        let (window, view) = makeWindowedView()
+        defer { close(view, window) }
+        view.feed(text: "\u{1b}[?25l")
+        view.updateCursorPosition()
+        #expect(view.caretView?.superview == nil)
+
+        try view.setUseMetal(true)
+
+        let surface = try #require(view.metalView)
+        let bar = try #require(view.subviews.first { $0 is TerminalProgressBarView })
+        #expect(view.subviews.first === surface)
+        #expect(view.subviews.firstIndex(of: surface)! < view.subviews.firstIndex(of: bar)!)
     }
 
     @Test(.enabled(if: IOSRenderLoopTests.metalIsUsable))

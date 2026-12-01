@@ -481,7 +481,7 @@ final class FrameDriver {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.setVisibilityOnMain(visible: false)
             }
         })
@@ -490,7 +490,7 @@ final class FrameDriver {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.setVisibilityOnMain(visible: true)
             }
         })

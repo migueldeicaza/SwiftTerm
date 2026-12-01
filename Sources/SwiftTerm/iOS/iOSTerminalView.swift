@@ -718,12 +718,13 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 renderer,
                 needsExternalDraw: surface.needsExternalDrawCall)
             metalDrawDelegate = bindSurface(surface)
+            // Below every other subview: the caret is out of the hierarchy
+            // while the cursor is hidden, so placing the surface relative to
+            // it can put the surface over the progress bar.
+            insertSubview(surface, at: 0)
             if let caretView = caretView {
-                insertSubview(surface, belowSubview: caretView)
                 caretView.disableAnimations()
                 caretView.isHidden = true
-            } else {
-                addSubview(surface)
             }
             metalView = surface
             startRenderLoopIfNeeded()
@@ -2665,6 +2666,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         if useMetalRenderer, let metalView = metalView {
             metalView.frame = bounds
             if sizeChanged, window != nil, frameDriver?.isVisibilitySuspended != true,
+               bounds.width > 0, bounds.height > 0,
                let layerView = metalView as? TerminalMetalLayerView {
                 presentResizedFrame(layerView)
             }
@@ -2697,6 +2699,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     private func presentResizedFrame(_ surface: TerminalMetalLayerView) {
         surface.layoutIfNeeded()
         withRenderLoopSuspended {
+            // One frame can be in flight, and the renderer drops a frame that
+            // finds it there, which would leave the resize to the loop.
+            guard renderOwner.waitForMetalIdle() else { return }
             guard let viewState = captureFrameViewState() else { return }
             let prepared = prepareFrame(viewState: viewState)
             if prepared == nil {
