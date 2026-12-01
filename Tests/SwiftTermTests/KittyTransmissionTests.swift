@@ -12,8 +12,15 @@ final class KittyTransmissionTests {
     @_silgen_name("shm_open")
     private static func swiftShmOpen(_ name: UnsafePointer<CChar>, _ oflag: Int32, _ mode: mode_t) -> Int32
 
-    private func makeHeadlessTerminal() -> HeadlessTerminal {
-        HeadlessTerminal(queue: SwiftTermTests.queue, options: TerminalOptions(cols: 10, rows: 5)) { _ in }
+    private func makeHeadlessTerminal(
+        localMediaPolicy: KittyGraphicsConfiguration.LocalMediaPolicy = .all,
+        trustedTemporaryDirectory: URL? = nil
+    ) -> HeadlessTerminal {
+        let kitty = KittyGraphicsConfiguration(
+            localMediaPolicy: localMediaPolicy,
+            trustedTemporaryDirectory: trustedTemporaryDirectory)
+        let options = TerminalOptions(cols: 10, rows: 5, kittyGraphics: kitty)
+        return HeadlessTerminal(queue: SwiftTermTests.queue, options: options) { _ in }
     }
 
     private func sendKitty(terminal: Terminal, control: String, payload: Data) {
@@ -66,7 +73,7 @@ final class KittyTransmissionTests {
     }
 
     private static func sharedMemoryAvailable() -> Bool {
-        let name = "/swiftterm-kitty-\(UUID().uuidString)"
+        let name = "/st-\(UUID().uuidString.prefix(12))"
         let bytes: [UInt8] = [0]
         let result = createSharedMemory(name: name, bytes: bytes)
         if result.ok {
@@ -75,11 +82,28 @@ final class KittyTransmissionTests {
         return result.ok
     }
 
-    @Test func testKittyTemporaryFileNameRejected() throws {
-        let h = makeHeadlessTerminal()
+    @Test func testKittyLocalMediaDisabledByDefault() throws {
+        let h = HeadlessTerminal(queue: SwiftTermTests.queue, options: TerminalOptions(cols: 10, rows: 5)) { _ in }
         let t = h.terminal!
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("tty-graphics-protocol-default.data")
+        try Data([1, 2, 3]).write(to: fileURL)
+
+        sendKitty(terminal: t, control: "f=24,s=1,v=1,t=f,i=1", payload: Data(fileURL.path.utf8))
+        #expect(t.kittyGraphicsState.imagesById[1] == nil)
+
+        sendKitty(terminal: t, control: "f=24,s=1,v=1,t=t,i=2", payload: Data(fileURL.path.utf8))
+        #expect(t.kittyGraphicsState.imagesById[2] == nil)
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    @Test func testKittyTemporaryFileNameRejected() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let h = makeHeadlessTerminal(localMediaPolicy: [.temporaryFiles], trustedTemporaryDirectory: dir)
+        let t = h.terminal!
 
         let fileURL = dir.appendingPathComponent("image.data")
         try Data([1, 2, 3]).write(to: fileURL)
@@ -93,10 +117,10 @@ final class KittyTransmissionTests {
     }
 
     @Test func testKittyTemporaryFileDeleted() throws {
-        let h = makeHeadlessTerminal()
-        let t = h.terminal!
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
+        let h = makeHeadlessTerminal(localMediaPolicy: [.temporaryFiles], trustedTemporaryDirectory: dir)
+        let t = h.terminal!
 
         let fileURL = dir.appendingPathComponent("tty-graphics-protocol-test.data")
         try Data([1, 2, 3]).write(to: fileURL)
@@ -204,10 +228,10 @@ final class KittyTransmissionTests {
 
     @Test(.enabled(if: KittyTransmissionTests.sharedMemoryAvailable()))
     func testKittySharedMemoryLoad() throws {
-        let h = makeHeadlessTerminal()
+        let h = makeHeadlessTerminal(localMediaPolicy: [.sharedMemory])
         let t = h.terminal!
 
-        let name = "/swiftterm-kitty-\(UUID().uuidString)"
+        let name = "/st-\(UUID().uuidString.prefix(12))"
         let bytes: [UInt8] = [1, 2, 3]
         let createResult = Self.createSharedMemory(name: name, bytes: bytes)
         guard createResult.ok else {
@@ -228,10 +252,10 @@ final class KittyTransmissionTests {
 
     @Test(.enabled(if: KittyTransmissionTests.sharedMemoryAvailable()))
     func testKittySharedMemoryBoundsRejected() throws {
-        let h = makeHeadlessTerminal()
+        let h = makeHeadlessTerminal(localMediaPolicy: [.sharedMemory])
         let t = h.terminal!
 
-        let name = "/swiftterm-kitty-\(UUID().uuidString)"
+        let name = "/st-\(UUID().uuidString.prefix(12))"
         let bytes: [UInt8] = [1, 2, 3]
         let createResult = Self.createSharedMemory(name: name, bytes: bytes)
         guard createResult.ok else {
@@ -241,10 +265,58 @@ final class KittyTransmissionTests {
         defer { _ = name.withCString { shm_unlink($0) } }
 
         sendKitty(terminal: t,
-                  control: "f=24,s=1,v=1,t=s,i=1,O=10",
+                  control: "f=24,s=1,v=1,t=s,i=1,O=65536",
                   payload: Data(name.utf8))
 
         #expect(t.kittyGraphicsState.imagesById[1] == nil)
+    }
+
+    @Test func testKittySharedMemoryNameValidation() {
+        #expect(Terminal.isPlausibleSharedMemoryName("/valid-name"))
+        #expect(!Terminal.isPlausibleSharedMemoryName("no-leading-slash"))
+        #expect(!Terminal.isPlausibleSharedMemoryName("/"))
+        #expect(!Terminal.isPlausibleSharedMemoryName("/nested/slash"))
+        #expect(!Terminal.isPlausibleSharedMemoryName("/" + String(repeating: "a", count: 31)))
+    }
+
+    @Test func testKittyInvalidTrustedTempDirectoryUrlIsRejected() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("tty-graphics-protocol-secret.data")
+        try Data([1, 2, 3]).write(to: fileURL)
+
+        for badUrl in [URL(string: "file://")!, URL(string: "https://example.com")!, dir.appendingPathComponent("does-not-exist")] {
+            let h = makeHeadlessTerminal(localMediaPolicy: [.temporaryFiles],
+                                         trustedTemporaryDirectory: badUrl)
+            let t = h.terminal!
+            sendKitty(terminal: t, control: "f=24,s=1,v=1,t=t,i=1", payload: Data(fileURL.path.utf8))
+            #expect(t.kittyGraphicsState.imagesById[1] == nil)
+            #expect(FileManager.default.fileExists(atPath: fileURL.path))
+        }
+    }
+
+    @Test func testKittyFifoDoesNotBlockOrUnlink() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fifoURL = dir.appendingPathComponent("tty-graphics-protocol-fifo")
+        let mkfifoResult = fifoURL.path.withCString { mkfifo($0, 0o600) }
+        #expect(mkfifoResult == 0)
+
+        let h = makeHeadlessTerminal(localMediaPolicy: [.regularFiles, .temporaryFiles],
+                                     trustedTemporaryDirectory: dir)
+        let t = h.terminal!
+
+        // Both t=f and t=t must return immediately without blocking on the FIFO,
+        // reject the payload, and leave the FIFO unlinked = false.
+        sendKitty(terminal: t, control: "f=24,s=1,v=1,t=f,i=1", payload: Data(fifoURL.path.utf8))
+        #expect(t.kittyGraphicsState.imagesById[1] == nil)
+        #expect(FileManager.default.fileExists(atPath: fifoURL.path))
+
+        sendKitty(terminal: t, control: "f=24,s=1,v=1,t=t,i=2", payload: Data(fifoURL.path.utf8))
+        #expect(t.kittyGraphicsState.imagesById[2] == nil)
+        #expect(FileManager.default.fileExists(atPath: fifoURL.path))
     }
 
     @Test func testKittyDevPathRejected() {

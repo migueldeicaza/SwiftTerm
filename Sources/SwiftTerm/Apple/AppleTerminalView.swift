@@ -965,7 +965,7 @@ extension TerminalView {
         let image: TTImage?
         switch kittyImage.payload {
         case .png(let data):
-            image = TTImage(data: data)
+            image = Self.decodeInlineImage(data: data, terminal: terminal, useKittyLimits: true)
         case .rgba(let bytes, let width, let height):
             image = kittyImageFromRgba(bytes: bytes, width: width, height: height)
         }
@@ -2972,17 +2972,29 @@ extension TerminalView {
     }
     
     public func createImageFromBitmap(source: Terminal, bytes: inout [UInt8], width: Int, height: Int) {
+        guard width > 0, height > 0 else {
+            source.kittyPlacementContext?.placementRejected = true
+            return
+        }
+        let (bytesPerRow, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        let (totalBytes, totalOverflow) = bytesPerRow.multipliedReportingOverflow(by: height)
+        guard !rowOverflow, !totalOverflow, bytes.count >= totalBytes else {
+            source.kittyPlacementContext?.placementRejected = true
+            return
+        }
         let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo: CGBitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
         let pixelData = NSData(bytes: bytes, length: bytes.count)
         guard let providerRef: CGDataProvider = CGDataProvider(data: pixelData) else {
+            source.kittyPlacementContext?.placementRejected = true
             return
         }
         guard let cgimage: CGImage = CGImage(
                 width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-                bytesPerRow: width * 4, space: rgbColorSpace, bitmapInfo: bitmapInfo,
+                bytesPerRow: bytesPerRow, space: rgbColorSpace, bitmapInfo: bitmapInfo,
                 provider: providerRef, decode: nil, shouldInterpolate: true,
                 intent: .defaultIntent) else {
+            source.kittyPlacementContext?.placementRejected = true
             return
         }
         
@@ -2993,10 +3005,204 @@ extension TerminalView {
             insertImage (image, width: CGFloat (width) > frame.width ? .percent(100) : .auto, height: .auto, preserveAspectRatio: true)
         }
     }
+
+    /// ImageIO formats that support subsampled decoding without allocating the
+    /// full uncompressed pixel buffer first.
+    private static let subsampledRasterImageTypes: Set<String> = [
+        "public.jpeg",
+        "public.heic",
+        "public.heif",
+    ]
+
+    /// Draws a lazy ImageIO `CGImage` once into an RGBA bitmap so `insertImage`
+    /// does not re-decode the source container on every stripe.
+    private static func rasterizeInlineCGImage(_ image: CGImage) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        let (bytesPerRow, overflow) = width.multipliedReportingOverflow(by: 4)
+        guard width > 0, height > 0, !overflow,
+              let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return nil
+        }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
+    }
+
+    /// Decodes page 0 of an untrusted raster image payload through ImageIO using
+    /// `Terminal.allowedRasterImageTypes`, bit-depth-aware pixel byte limits, and
+    /// single-pass rasterization. Returns the rasterized `CGImage` and its logical point size.
+    static func decodeInlineCGImage(
+        data: Data,
+        terminal: Terminal,
+        useKittyLimits: Bool? = nil
+    ) -> (cgImage: CGImage, pointSize: CGSize)? {
+        let isKitty = useKittyLimits ?? (terminal.kittyPlacementContext != nil)
+        let maxPixelDimension = isKitty
+            ? terminal.options.kittyGraphics.maximumImageDimension
+            : terminal.options.inlineImages.maximumPixelDimension
+        let maxDecodedBytes = isKitty
+            ? terminal.options.kittyGraphics.maximumImageBytes
+            : terminal.options.inlineImages.maximumDecodedBytes
+        let allowDownsample = !isKitty && terminal.options.inlineImages.downsampleOversizedImages
+
+        guard !data.isEmpty,
+              maxPixelDimension > 0,
+              maxDecodedBytes > 0 else {
+            return nil
+        }
+        #if canImport(ImageIO)
+        let pngSignature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
+        if data.starts(with: pngSignature),
+           !terminal.validateKittyPNGHeader(
+                data,
+                maxDimension: maxPixelDimension,
+                maxPixelBytes: maxDecodedBytes) {
+            return nil
+        }
+        let imageOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, imageOptions),
+              let type = CGImageSourceGetType(source) as String?,
+              Terminal.allowedRasterImageTypes.contains(type),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, imageOptions) as? [CFString: Any],
+              let pixelWidth = props[kCGImagePropertyPixelWidth] as? Int,
+              let pixelHeight = props[kCGImagePropertyPixelHeight] as? Int,
+              let bytesPerPixel = Terminal.estimatedDecodedBytesPerPixel(from: props),
+              pixelWidth > 0,
+              pixelHeight > 0,
+              pixelWidth <= maxPixelDimension,
+              pixelHeight <= maxPixelDimension else {
+            return nil
+        }
+        let (pixelCount, pixelOverflow) = Int64(pixelWidth).multipliedReportingOverflow(by: Int64(pixelHeight))
+        let (fullDecodedBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: Int64(bytesPerPixel))
+        guard !pixelOverflow, !byteOverflow, fullDecodedBytes > 0 else {
+            return nil
+        }
+
+        let canDownsample = allowDownsample && Self.subsampledRasterImageTypes.contains(type)
+        let sourceByteCeiling: Int64
+        if canDownsample {
+            let (quadBytes, quadOverflow) = Int64(maxDecodedBytes).multipliedReportingOverflow(by: 4)
+            let cappedQuad = min(Int64(400 * 1024 * 1024), quadOverflow ? Int64.max : quadBytes)
+            sourceByteCeiling = max(Int64(maxDecodedBytes), cappedQuad)
+        } else {
+            sourceByteCeiling = Int64(maxDecodedBytes)
+        }
+        guard fullDecodedBytes <= sourceByteCeiling else {
+            return nil
+        }
+
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
+        let swapsAxes = orientation >= 5 && orientation <= 8
+        let needsDownsample = fullDecodedBytes > Int64(maxDecodedBytes)
+        let needsTransform = orientation != 1
+
+        let cgImage: CGImage
+        if !needsDownsample && !needsTransform {
+            guard let decoded = CGImageSourceCreateImageAtIndex(source, 0, imageOptions),
+                  decoded.width == pixelWidth,
+                  decoded.height == pixelHeight else {
+                return nil
+            }
+            let decodedBpp = max(4, (decoded.bitsPerPixel + 7) / 8)
+            let (decodedPixels, dpOverflow) = Int64(decoded.width).multipliedReportingOverflow(by: Int64(decoded.height))
+            let (decodedBytes, dbOverflow) = decodedPixels.multipliedReportingOverflow(by: Int64(decodedBpp))
+            guard !dpOverflow, !dbOverflow, decodedBytes <= Int64(maxDecodedBytes) else {
+                return nil
+            }
+            // Rasterize once into an 8-bit RGBA bitmap (including JPEG) so
+            // multi-stripe rendering does not re-decode the container per row.
+            cgImage = Self.rasterizeInlineCGImage(decoded) ?? decoded
+        } else {
+            let maxPixelSize: Int
+            if needsDownsample {
+                let scale = sqrt(Double(maxDecodedBytes) / Double(fullDecodedBytes))
+                maxPixelSize = max(1, Int(floor(Double(max(pixelWidth, pixelHeight)) * scale)))
+            } else {
+                maxPixelSize = max(pixelWidth, pixelHeight)
+            }
+            let thumbnailOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: false,
+                kCGImageSourceShouldCache: false,
+            ]
+            guard let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary),
+                  thumb.width > 0,
+                  thumb.height > 0 else {
+                return nil
+            }
+            let thumbBpp = max(4, (thumb.bitsPerPixel + 7) / 8)
+            let (thumbPixels, thumbPixelOverflow) = Int64(thumb.width).multipliedReportingOverflow(by: Int64(thumb.height))
+            let (thumbBytes, thumbByteOverflow) = thumbPixels.multipliedReportingOverflow(by: Int64(thumbBpp))
+            guard !thumbPixelOverflow, !thumbByteOverflow,
+                  thumbBytes <= Int64(maxDecodedBytes) else {
+                return nil
+            }
+            cgImage = Self.rasterizeInlineCGImage(thumb) ?? thumb
+        }
+
+        func validDpi(_ key: CFString) -> CGFloat {
+            guard let raw = (props[key] as? NSNumber)?.doubleValue,
+                  raw.isFinite, raw >= 1.0, raw <= 72_000.0 else {
+                return 72.0
+            }
+            return CGFloat(raw)
+        }
+        let rawDpiWidth = validDpi(kCGImagePropertyDPIWidth)
+        let rawDpiHeight = validDpi(kCGImagePropertyDPIHeight)
+        let orientedPixelWidth = swapsAxes ? pixelHeight : pixelWidth
+        let orientedPixelHeight = swapsAxes ? pixelWidth : pixelHeight
+        let orientedDpiWidth = swapsAxes ? rawDpiHeight : rawDpiWidth
+        let orientedDpiHeight = swapsAxes ? rawDpiWidth : rawDpiHeight
+        let pointWidth = CGFloat(orientedPixelWidth) * 72.0 / orientedDpiWidth
+        let pointHeight = CGFloat(orientedPixelHeight) * 72.0 / orientedDpiHeight
+        guard pointWidth.isFinite, pointHeight.isFinite, pointWidth > 0, pointHeight > 0 else {
+            return nil
+        }
+        return (cgImage, CGSize(width: pointWidth, height: pointHeight))
+        #else
+        return nil
+        #endif
+    }
+
+    /// Decodes an untrusted inline image payload through ImageIO using
+    /// `Terminal.allowedRasterImageTypes` and the pixel and byte limits in
+    /// `terminal.options.inlineImages` (or `terminal.options.kittyGraphics`
+    /// while placing or rendering a Kitty image). Rejects vector formats, document
+    /// formats, and oversized images before allocating a bitmap.
+    static func decodeInlineImage(
+        data: Data,
+        terminal: Terminal,
+        useKittyLimits: Bool? = nil
+    ) -> TTImage? {
+        guard let decoded = decodeInlineCGImage(
+            data: data,
+            terminal: terminal,
+            useKittyLimits: useKittyLimits) else {
+            return nil
+        }
+        #if os(iOS) || os(visionOS)
+        let imageScale = CGFloat(decoded.cgImage.width) / decoded.pointSize.width
+        let validScale = (imageScale.isFinite && imageScale > 0) ? imageScale : 1.0
+        return UIImage(cgImage: decoded.cgImage, scale: validScale, orientation: .up)
+        #else
+        return NSImage(cgImage: decoded.cgImage, size: decoded.pointSize)
+        #endif
+    }
    
     public func createImage (source: Terminal, data: Data, width widthRequest: ImageSizeRequest, height heightRequest: ImageSizeRequest, preserveAspectRatio: Bool)
     {
-        guard let img = TTImage(data: data) else {
+        guard let img = Self.decodeInlineImage(data: data, terminal: source) else {
+            source.kittyPlacementContext?.placementRejected = true
             return
         }
         insertImage (img, width: widthRequest, height: heightRequest, preserveAspectRatio: preserveAspectRatio)
@@ -3007,10 +3213,36 @@ extension TerminalView {
     // to the buffer.
     func insertImage (_ image: TTImage, width widthRequest: ImageSizeRequest, height heightRequest: ImageSizeRequest, preserveAspectRatio: Bool)
     {
+        let placementContext = terminal.kittyPlacementContext
+        func rejectKittyIfNeeded() {
+            if placementContext != nil {
+                terminal.kittyPlacementContext?.placementRejected = true
+            }
+        }
+
+        let limits = terminal.options.inlineImages
+        if placementContext != nil {
+            guard terminal.kittyMaxPlacementCellsLimit > 0 else {
+                rejectKittyIfNeeded()
+                return
+            }
+        } else {
+            guard limits.maximumDisplayDimension > 0,
+                  limits.maximumDisplayRows > 0 else {
+                return
+            }
+        }
+        let displayScale = getImageScale ()
+        guard image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0,
+              cellDimension.width.isFinite, cellDimension.height.isFinite,
+              cellDimension.width > 0, cellDimension.height > 0,
+              displayScale.isFinite, displayScale > 0 else {
+            rejectKittyIfNeeded()
+            return
+        }
         let buffer = terminal.buffer
         var img = image
-        let displayScale = getImageScale ()
-        let placementContext = terminal.kittyPlacementContext
         
         // Converts a size request in a single dimension into an absolute pixel value, where
         // the `dim` is the request, `regionSize` is the available view space, and `imageSize` is
@@ -3067,6 +3299,7 @@ extension TerminalView {
         var width = getPixels (fromDim: widthRequest, regionSize: frame.width, imageSize: widthImageSize, cellSize: cellDimension.width)
         var height = getPixels (fromDim: heightRequest, regionSize: frame.height, imageSize: heightImageSize, cellSize: cellDimension.height)
         
+        var needsScale = false
         if preserveAspectRatio {
             switch (widthRequest, heightRequest) {
             case (.auto, .auto):
@@ -3076,12 +3309,112 @@ extension TerminalView {
             case (.auto, _):
                 width = (height * img.size.width) / img.size.height
             case (_, _):
-                img = scale (image: img, size: CGSize (width: width, height: height))
+                needsScale = true
             }
         }
-        
-        let rows = Int (ceil (height/cellDimension.height))
-        let cols = Int (ceil (width/cellDimension.width))
+
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else {
+            rejectKittyIfNeeded()
+            return
+        }
+
+        let maxRows: Int
+        if placementContext != nil {
+            // Kitty placements enforce Kitty's own maximumPlacementCells limit
+            // rather than OSC 1337's inlineImages display clamp, so rendered
+            // dimensions stay consistent with Kitty's grid and cursor math.
+            let maxSurface: CGFloat = 32_768
+            guard width <= maxSurface, height <= maxSurface else {
+                rejectKittyIfNeeded()
+                return
+            }
+            maxRows = terminal.kittyMaxPlacementCellsLimit
+        } else {
+            let maxDisplay = CGFloat(limits.maximumDisplayDimension)
+            if width > maxDisplay || height > maxDisplay {
+                if preserveAspectRatio {
+                    let factor = min(maxDisplay / width, maxDisplay / height)
+                    width *= factor
+                    height *= factor
+                } else {
+                    width = min(width, maxDisplay)
+                    height = min(height, maxDisplay)
+                }
+            }
+            guard width.isFinite, height.isFinite, width > 0, height > 0 else {
+                return
+            }
+            maxRows = limits.maximumDisplayRows
+        }
+
+        let rowsDouble = ceil (height / cellDimension.height)
+        let colsDouble = ceil (width / cellDimension.width)
+        guard rowsDouble.isFinite, colsDouble.isFinite,
+              rowsDouble >= 1, colsDouble >= 1,
+              rowsDouble <= Double(maxRows) else {
+            rejectKittyIfNeeded()
+            return
+        }
+        if placementContext != nil, colsDouble > Double(terminal.kittyMaxPlacementCellsLimit) {
+            rejectKittyIfNeeded()
+            return
+        }
+        let rows = Int (rowsDouble)
+        let cols = Int (colsDouble)
+
+        let stripeSize = CGSize (width: width, height: cellDimension.height)
+        let stripePixelWidth = max(1, Int(stripeSize.width.rounded(.up)))
+        let stripePixelHeight = max(1, Int(cellDimension.height.rounded(.up)))
+
+        if placementContext != nil {
+            #if os(macOS)
+            let backingScale = max(displayScale, NSScreen.main?.backingScaleFactor ?? 1.0)
+            #else
+            let backingScale = max(displayScale, traitCollection.displayScale > 0 ? traitCollection.displayScale : 1.0)
+            #endif
+            let backingWidthDouble = (stripeSize.width * backingScale).rounded(.up)
+            let backingHeightDouble = (cellDimension.height * backingScale).rounded(.up)
+            guard backingWidthDouble.isFinite, backingHeightDouble.isFinite,
+                  backingWidthDouble >= 1, backingHeightDouble >= 1,
+                  backingWidthDouble <= Double(Int64.max),
+                  backingHeightDouble <= Double(Int64.max) else {
+                rejectKittyIfNeeded()
+                return
+            }
+            let backingStripeWidth = Int64(backingWidthDouble)
+            let backingStripeHeight = Int64(backingHeightDouble)
+            let stripeArea = backingStripeWidth.multipliedReportingOverflow(by: backingStripeHeight)
+            let totalStripePixels = stripeArea.overflow
+                ? (partialValue: Int64.max, overflow: true)
+                : stripeArea.partialValue.multipliedReportingOverflow(by: Int64(rows))
+            let maxStripePixels = terminal.kittyMaxPlacementStripePixelsLimit
+            guard maxStripePixels > 0,
+                  !totalStripePixels.overflow,
+                  totalStripePixels.partialValue <= maxStripePixels else {
+                rejectKittyIfNeeded()
+                return
+            }
+        }
+
+        if needsScale {
+            img = scale (image: img, size: CGSize (width: width, height: height))
+            guard img.size.width.isFinite, img.size.height.isFinite,
+                  img.size.width > 0, img.size.height > 0 else {
+                rejectKittyIfNeeded()
+                return
+            }
+        }
+
+        let heightRatio = img.size.height / height
+        guard heightRatio.isFinite, heightRatio > 0 else {
+            rejectKittyIfNeeded()
+            return
+        }
+
+        if placementContext != nil {
+            terminal.kittyPlacementContext?.actualPlacementGrid = (cols: cols, rows: rows)
+        }
+
         let placementRow = buffer.y + buffer.yBase
         let placementCol = buffer.x
         if let context = placementContext,
@@ -3103,7 +3436,6 @@ extension TerminalView {
                                             isVirtual: false)
         }
         
-        let stripeSize = CGSize (width: width, height: cellDimension.height)
         var didScroll = false
         #if os(iOS) || os(visionOS)
         var srcY: CGFloat = 0
@@ -3111,47 +3443,48 @@ extension TerminalView {
         var srcY: CGFloat = img.size.height
         #endif
         
-        let heightRatio = img.size.height/height
         for _ in 0..<rows {
-            #if os(macOS)
-            srcY -= cellDimension.height * heightRatio
-            #endif
-            guard let stripe = drawImageInStripe (image: img, srcY: srcY, width: width, srcHeight: cellDimension.height * heightRatio, dstHeight: cellDimension.height, size: stripeSize) else {
-                continue
-            }
-            #if os(iOS) || os(visionOS)
-            srcY += cellDimension.height * heightRatio
-            #endif
-            
-            let attachedImage = AppleImage (image: stripe, width: Int (stripeSize.width), height: Int (cellDimension.height), onCol: terminal.buffer.x)
-            if let context = placementContext {
-                attachedImage.kittyIsKitty = true
-                attachedImage.kittyImageId = context.imageId
-                attachedImage.kittyImageNumber = context.imageNumber
-                attachedImage.kittyPlacementId = context.placementId
-                attachedImage.kittyZIndex = context.zIndex
-                attachedImage.kittyCol = placementCol
-                attachedImage.kittyRow = placementRow
-                attachedImage.kittyCols = cols
-                attachedImage.kittyRows = rows
-                attachedImage.kittyPixelOffsetX = context.pixelOffsetX
-                attachedImage.kittyPixelOffsetY = context.pixelOffsetY
-            }
-            
-            buffer.attachImage(attachedImage, toLineAt: buffer.y+buffer.yBase)
+            autoreleasepool {
+                #if os(macOS)
+                srcY -= cellDimension.height * heightRatio
+                #endif
+                guard let stripe = drawImageInStripe (image: img, srcY: srcY, width: width, srcHeight: cellDimension.height * heightRatio, dstHeight: cellDimension.height, size: stripeSize) else {
+                    return
+                }
+                #if os(iOS) || os(visionOS)
+                srcY += cellDimension.height * heightRatio
+                #endif
+                
+                let attachedImage = AppleImage (image: stripe, width: stripePixelWidth, height: stripePixelHeight, onCol: terminal.buffer.x)
+                if let context = placementContext {
+                    attachedImage.kittyIsKitty = true
+                    attachedImage.kittyImageId = context.imageId
+                    attachedImage.kittyImageNumber = context.imageNumber
+                    attachedImage.kittyPlacementId = context.placementId
+                    attachedImage.kittyZIndex = context.zIndex
+                    attachedImage.kittyCol = placementCol
+                    attachedImage.kittyRow = placementRow
+                    attachedImage.kittyCols = cols
+                    attachedImage.kittyRows = rows
+                    attachedImage.kittyPixelOffsetX = context.pixelOffsetX
+                    attachedImage.kittyPixelOffsetY = context.pixelOffsetY
+                }
+                
+                buffer.attachImage(attachedImage, toLineAt: buffer.y+buffer.yBase)
 
-            terminal.updateRange (buffer.y)
+                terminal.updateRange (buffer.y)
 
-            // The buffer.x position would have changed depending on the lineFeedMode (LNM)
-            // for image rendering, we want the x to remain the same
-            let savedX = buffer.x
-            let previousYBase = buffer.yBase
-            let previousLinesTop = buffer.linesTop
-            terminal.cmdLineFeed()
-            if buffer.yBase != previousYBase || buffer.linesTop != previousLinesTop {
-                didScroll = true
+                // The buffer.x position would have changed depending on the lineFeedMode (LNM)
+                // for image rendering, we want the x to remain the same
+                let savedX = buffer.x
+                let previousYBase = buffer.yBase
+                let previousLinesTop = buffer.linesTop
+                terminal.cmdLineFeed()
+                if buffer.yBase != previousYBase || buffer.linesTop != previousLinesTop {
+                    didScroll = true
+                }
+                buffer.x = savedX
             }
-            buffer.x = savedX
         }
         if didScroll {
             terminal.updateFullScreen()
@@ -3161,10 +3494,13 @@ extension TerminalView {
            !context.isRelative {
             let moveCols = max(1, cols)
             let moveRows = max(1, rows)
-            let targetCol = placementCol + moveCols
-            let targetRow = placementRow + moveRows
+            let colAdd = placementCol.addingReportingOverflow(moveCols)
+            let rowAdd = placementRow.addingReportingOverflow(moveRows)
+            let targetCol = colAdd.overflow ? Int.max : colAdd.partialValue
+            let targetRow = rowAdd.overflow ? Int.max : rowAdd.partialValue
+            let ySub = targetRow.subtractingReportingOverflow(buffer.yBase)
             buffer.x = targetCol
-            buffer.y = targetRow - buffer.yBase
+            buffer.y = ySub.overflow ? Int.max : ySub.partialValue
             terminal.restrictCursor()
         }
     }

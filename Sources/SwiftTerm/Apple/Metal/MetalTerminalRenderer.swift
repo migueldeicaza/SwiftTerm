@@ -1475,6 +1475,9 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                 }
 
                 let offsetScale = terminalView.getImageScale()
+                guard offsetScale.isFinite, offsetScale > 0, scale.isFinite, scale > 0 else {
+                    continue
+                }
                 let offsetX = CGFloat(record.pixelOffsetX) / offsetScale
                 let offsetY = CGFloat(record.pixelOffsetY) / offsetScale
                 let placementOriginX = lineOrigin.x + CGFloat(placeholder.col - placeholder.placeholderCol) * cellWidth + offsetX
@@ -1484,11 +1487,17 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                                            y: placementOriginY,
                                            width: CGFloat(record.cols) * cellWidth,
                                            height: CGFloat(record.rows) * cellHeight)
-                if placementRect.width <= 0 || placementRect.height <= 0 {
+                guard placementRect.origin.x.isFinite, placementRect.origin.y.isFinite,
+                      placementRect.width.isFinite, placementRect.height.isFinite,
+                      placementRect.width > 0, placementRect.height > 0 else {
                     continue
                 }
                 let imageSize = CGSize(width: CGFloat(texture.width) / scale, height: CGFloat(texture.height) / scale)
                 let imageRect = kittyAspectFitRect(imageSize: imageSize, in: placementRect)
+                guard imageRect.width.isFinite, imageRect.height.isFinite,
+                      imageRect.width > 0, imageRect.height > 0 else {
+                    continue
+                }
                 let cellRect = CGRect(x: lineOrigin.x + CGFloat(placeholder.col) * cellWidth,
                                       y: lineOrigin.y,
                                       width: cellWidth,
@@ -2522,7 +2531,14 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         let texture: MTLTexture?
         switch kittyImage.payload {
         case .png(let data):
-            texture = try? textureLoader.newTexture(data: data, options: textureOptions())
+            if let decoded = TerminalView.decodeInlineCGImage(
+                data: data,
+                terminal: terminalView.terminal,
+                useKittyLimits: true) {
+                texture = try? textureLoader.newTexture(cgImage: decoded.cgImage, options: textureOptions())
+            } else {
+                texture = nil
+            }
         case .rgba(let bytes, let width, let height):
             texture = textureFromRGBA(bytes: bytes, width: width, height: height)
         }

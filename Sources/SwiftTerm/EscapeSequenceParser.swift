@@ -341,11 +341,15 @@ public class EscapeSequenceParser {
     
     // buffers over several calls
     var _osc: cstring
+    var _oscLimitExceeded: Bool
     var _apc: cstring
+    var _apcLimitExceeded: Bool
     var _pars: [Int]
     var _parsTxt: [UInt8]
     var _collect: cstring
     var _parameterLimitExceeded: Bool
+    var maximumOscBytes: Int
+    var maximumApcBytes: Int
     var printHandler: PrintHandler = { (slice : ArraySlice<UInt8>) -> () in }
     var printStateReset: () -> () = {  }
     
@@ -356,14 +360,51 @@ public class EscapeSequenceParser {
 
     /// Sequences beyond this limit are dropped instead of growing parser state without bound.
     static let maximumParameterCount = 24
+    /// Maximum bytes accepted for one untrusted OSC sequence.
+    static let maximumOscBytes = 65 * 1024 * 1024
+    /// An oversized OSC must not pin its peak allocation for the terminal's lifetime.
+    static let maximumRetainedOscBytes = 1024 * 1024
+    /// Kitty-compatible upper bound for one APC sequence.
+    static let maximumApcBytes = 65 * 1024 * 1024
+    /// An oversized APC must not pin its peak allocation for the terminal's lifetime.
+    static let maximumRetainedApcBytes = 1024 * 1024
+
+    @inline(__always)
+    static func resetApc (_ apc: inout cstring, _ limitExceeded: inout Bool)
+    {
+        if limitExceeded || apc.capacity > maximumRetainedApcBytes {
+            apc = []
+        } else if !apc.isEmpty {
+            apc.removeAll (keepingCapacity: true)
+        }
+        limitExceeded = false
+    }
+
+    @inline(__always)
+    static func resetOsc (_ osc: inout cstring, _ limitExceeded: inout Bool)
+    {
+        if limitExceeded || osc.capacity > maximumRetainedOscBytes {
+            osc = []
+        } else if !osc.isEmpty {
+            osc.removeAll (keepingCapacity: true)
+        }
+        limitExceeded = false
+    }
+
     let table: TransitionTable
     
-    init (terminal: Terminal? = nil)
+    init (terminal: Terminal? = nil,
+          maximumOscBytes: Int = EscapeSequenceParser.maximumOscBytes,
+          maximumApcBytes: Int = EscapeSequenceParser.maximumApcBytes)
     {
         self.terminal = terminal
+        self.maximumOscBytes = max(0, maximumOscBytes)
+        self.maximumApcBytes = max(0, maximumApcBytes)
         table = EscapeSequenceParser.sharedVt500Table
         _osc = []
+        _oscLimitExceeded = false
         _apc = []
+        _apcLimitExceeded = false
         _pars = [0]
         _parsTxt = []
         _collect = []
@@ -641,7 +682,9 @@ public class EscapeSequenceParser {
     {
         currentState = initialState
         _osc = []
+        _oscLimitExceeded = false
         _apc = []
+        _apcLimitExceeded = false
         _pars = [0]
         _parsTxt = []
         _collect = []
@@ -684,14 +727,37 @@ public class EscapeSequenceParser {
         var currentState = self.currentState
         var print = -1
         var dcs = -1
+        // Move buffers out of properties so they remain uniquely referenced
+        // across chunked feeds and do not trigger copy-on-write copies.
         var osc = self._osc
+        self._osc = []
+        var oscLimitExceeded = self._oscLimitExceeded
         var apc = self._apc
+        self._apc = []
+        var apcLimitExceeded = self._apcLimitExceeded
         var collect = self._collect
+        self._collect = []
         var pars = self._pars
+        self._pars = []
         var parsTxt = self._parsTxt
+        self._parsTxt = []
         var parameterLimitExceeded = self._parameterLimitExceeded
+        let maximumOscBytes = max(0, self.maximumOscBytes)
+        let maximumApcBytes = max(0, self.maximumApcBytes)
         let tableData = table.table
         var dcsHandler = activeDcsHandler
+        defer {
+            _osc = osc
+            _oscLimitExceeded = oscLimitExceeded
+            _apc = apc
+            _apcLimitExceeded = apcLimitExceeded
+            _collect = collect
+            _pars = pars
+            _parsTxt = parsTxt
+            _parameterLimitExceeded = parameterLimitExceeded
+            activeDcsHandler = dcsHandler
+            self.currentState = currentState
+        }
         
         //dump (data)
             
@@ -814,8 +880,8 @@ public class EscapeSequenceParser {
                     printHandler (data [print..<i])
                     print = -1
                 }
-                osc = []
-                apc = []
+                EscapeSequenceParser.resetOsc (&osc, &oscLimitExceeded)
+                EscapeSequenceParser.resetApc (&apc, &apcLimitExceeded)
                 pars = [0]
                 parsTxt = []
                 collect = []
@@ -834,15 +900,15 @@ public class EscapeSequenceParser {
                 if let d = dcsHandler {
                     if ~dcs != 0 {
                         d.put (data: data[dcs..<i])
-                        d.unhook ()
-                        dcsHandler = nil
                     }
+                    d.unhook ()
+                    dcsHandler = nil
                 }
                 if code == 0x1b {
                     transition |= ParserState.escape.rawValue
                 }
-                osc = []
-                apc = []
+                EscapeSequenceParser.resetOsc (&osc, &oscLimitExceeded)
+                EscapeSequenceParser.resetApc (&apc, &apcLimitExceeded)
                 pars = [0]
                 parsTxt = []
                 collect = []
@@ -856,35 +922,89 @@ public class EscapeSequenceParser {
                 }
                 let nextState = ParserState (rawValue: transition & 15)!
                 if nextState == .apcString {
-                    apc = []
+                    EscapeSequenceParser.resetApc (&apc, &apcLimitExceeded)
                 } else {
-                    osc = []
+                    EscapeSequenceParser.resetOsc (&osc, &oscLimitExceeded)
                 }
             case .oscPut:
                 var j = i
-                while j < end {
-                    let c = data [j]
-                    if c == ControlCodes.BEL || c == ControlCodes.CAN || c == ControlCodes.ESC {
-                        break
-                    } else if c >= 0x20 {
-                        if currentState == .apcString {
-                            apc.append (c)
+                if currentState == .apcString {
+                    var runStart = -1
+                    while j < end {
+                        let c = data [j]
+                        if c == ControlCodes.BEL || c == ControlCodes.CAN || c == ControlCodes.ESC {
+                            break
+                        } else if c >= 0x20 {
+                            if !apcLimitExceeded && runStart == -1 {
+                                runStart = j
+                            }
+                        } else if runStart != -1 {
+                            let runCount = j - runStart
+                            if runCount <= maximumApcBytes - apc.count {
+                                apc.append (contentsOf: data[runStart..<j])
+                            } else {
+                                apc = []
+                                apcLimitExceeded = true
+                            }
+                            runStart = -1
+                        }
+                        j += 1
+                    }
+                    if runStart != -1 && !apcLimitExceeded {
+                        let runCount = j - runStart
+                        if runCount <= maximumApcBytes - apc.count {
+                            apc.append (contentsOf: data[runStart..<j])
                         } else {
-                            osc.append (c)
+                            apc = []
+                            apcLimitExceeded = true
                         }
                     }
-                    j += 1
+                } else {
+                    var runStart = -1
+                    while j < end {
+                        let c = data [j]
+                        if c == ControlCodes.BEL || c == ControlCodes.CAN || c == ControlCodes.ESC {
+                            break
+                        } else if c >= 0x20 {
+                            if !oscLimitExceeded && runStart == -1 {
+                                runStart = j
+                            }
+                        } else if runStart != -1 {
+                            let runCount = j - runStart
+                            if runCount <= maximumOscBytes - osc.count {
+                                osc.append (contentsOf: data[runStart..<j])
+                            } else {
+                                osc = []
+                                oscLimitExceeded = true
+                            }
+                            runStart = -1
+                        }
+                        j += 1
+                    }
+                    if runStart != -1 && !oscLimitExceeded {
+                        let runCount = j - runStart
+                        if runCount <= maximumOscBytes - osc.count {
+                            osc.append (contentsOf: data[runStart..<j])
+                        } else {
+                            osc = []
+                            oscLimitExceeded = true
+                        }
+                    }
                 }
                 i = j - 1
             case .oscEnd:
                 if currentState == .apcString {
-                    if apc.count != 0 && code != ControlCodes.CAN && code != ControlCodes.SUB {
+                    if apcLimitExceeded {
+                        terminal?.log ("SwiftTerm: APC sequence exceeded maximum size and was dropped")
+                    } else if apc.count != 0 && code != ControlCodes.CAN && code != ControlCodes.SUB {
                         let command = apc[apc.startIndex]
                         let content = apc.count > 1 ? apc[(apc.startIndex+1)...] : ArraySlice<UInt8>()
                         dispatchApc(command: command, content: content)
                     }
                 } else {
-                    if osc.count != 0 && code != ControlCodes.CAN && code != ControlCodes.SUB {
+                    if oscLimitExceeded {
+                        terminal?.log ("SwiftTerm: OSC sequence exceeded maximum size and was dropped")
+                    } else if osc.count != 0 && code != ControlCodes.CAN && code != ControlCodes.SUB {
                         let oscCode: Int?
                         var content: ArraySlice<UInt8>
                         let semiColonAscii = 59 // ';'
@@ -904,8 +1024,8 @@ public class EscapeSequenceParser {
                 if code == 0x1b {
                     transition |= ParserState.escape.rawValue
                 }
-                osc = []
-                apc = []
+                EscapeSequenceParser.resetOsc (&osc, &oscLimitExceeded)
+                EscapeSequenceParser.resetApc (&apc, &apcLimitExceeded)
                 pars = [0]
                 parsTxt = []
                 collect = []
@@ -922,21 +1042,6 @@ public class EscapeSequenceParser {
         } else if currentState == .dcsPassthrough && (~dcs != 0) && dcsHandler != nil {
             dcsHandler!.put (data: data [dcs..<end])
         }
-        // save non pushable buffers
-        _osc = osc
-        _apc = apc
-        _collect = collect
-        _pars = pars
-        _parsTxt = parsTxt
-        _parameterLimitExceeded = parameterLimitExceeded
-        
-        // save active dcs handler reference
-        activeDcsHandler = dcsHandler
-        
-        // save state
-        
-        self.currentState = currentState
-        
     }
     
     /// Parses a complete decimal value, rejecting malformed input and integer overflow.
