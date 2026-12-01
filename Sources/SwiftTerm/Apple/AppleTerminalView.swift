@@ -16,6 +16,9 @@ import MetalKit
 #if canImport(ImageIO)
 import ImageIO
 #endif
+#if canImport(os)
+import os.log
+#endif
 import SwiftUI
 
 let SwiftTermUnderlineStyleKey = NSAttributedString.Key("SwiftTermUnderlineStyle")
@@ -4392,7 +4395,7 @@ extension TerminalView {
         let tick = Profiling.begin(.frameTick)
         defer { tick.end() }
         guard let viewState = captureFrameViewState() else { return }
-#if os(macOS) && canImport(MetalKit)
+#if canImport(MetalKit)
         if usesRenderLoop {
             publishFrameViewState(viewState)
             renderLoop?.signal()
@@ -4496,6 +4499,30 @@ extension TerminalView {
         updateDebugDisplay()
     }
 
+    /// Delivers `effects` on a later main-actor turn, filtering out state that
+    /// a newer frame or shutdown has superseded before the task runs.
+    func scheduleDeferredFrameSideEffects (_ effects: MainFrameEffects)
+    {
+        Task { @MainActor [weak self] in
+            guard let self, self.uiShutdownState == .active else { return }
+            var effects = effects
+            // Output can arrive, and a display-link frame can run, before this
+            // Task: report the current scroll position, and drop a size that a
+            // newer frame has already reported.
+            let (current, scrollPosition) = self.withTerminal {
+                (FrameTerminalSize(cols: $0.cols, rows: $0.rows), self.scrollPositionLocked())
+            }
+            effects.scrollPosition = scrollPosition
+            // Use the blink rows from the latest frame. The captured rows can
+            // stop a timer that a newer frame started, or start an old timer.
+            effects.blinkRows = self.publishedBlinkRows()
+            if let resized = effects.resizedTo, resized != current {
+                effects.resizedTo = nil
+            }
+            self.applyFrameSideEffects(effects)
+        }
+    }
+
     /// Hands the prepared frame to whichever renderer is active.
     func submitFrameDraw (_ prepared: PreparedFrame)
     {
@@ -4539,6 +4566,196 @@ extension TerminalView {
             viewState: viewState,
             renderer: renderer,
             target: target)
+    }
+#endif
+
+#if canImport(MetalKit)
+    /// The running render loop, or nil. Safe from any thread.
+    ///
+    /// The loop is assigned on main but read from the parse thread as well, so
+    /// every access goes through `viewStateLock`.
+    func activeRenderLoop () -> RenderLoop? {
+        viewStateLock.lock()
+        let loop = renderLoopStorage
+        viewStateLock.unlock()
+        guard let loop, loop.isRunning else { return nil }
+        return loop
+    }
+
+    var renderLoop: RenderLoop? {
+        viewStateLock.lock()
+        defer { viewStateLock.unlock() }
+        return renderLoopStorage
+    }
+
+    /// True when frames are prepared and drawn on the render loop rather than
+    /// on the main thread.
+    ///
+    /// Only the layer surface can do this: `MTKView` draws from the view
+    /// system's display cycle, which is main-thread only (io-gaps.md G1, WO-F4).
+    var usesRenderLoop: Bool {
+        activeRenderLoop() != nil
+    }
+
+    /// Whether frames are being prepared and drawn on a render loop rather
+    /// than on the main thread.
+    ///
+    /// Public because a report that names the renderer must ask what actually
+    /// ran rather than re-derive it from the launch flags — the two drifted
+    /// apart the moment the default changed, and a mislabelled row is worse
+    /// than no row.
+    public var isUsingRenderLoop: Bool {
+        usesRenderLoop
+    }
+
+    func startRenderLoopIfNeeded () {
+        guard usesMetalLayerSurfaceSetting, metalView?.needsExternalDrawCall == true,
+              renderLoop == nil else {
+            return
+        }
+        let owner = renderOwner
+        let applyEffects: @MainActor @Sendable (MainFrameEffects) -> Void = { [weak self] effects in
+            guard let self else { return }
+            var effects = effects
+            // A resize applied at once on main can come after this frame
+            // resized the terminal, and it has reported the newer size.
+            // Do not report the older one after it.
+            if let resized = effects.resizedTo {
+                let current = self.withTerminal {
+                    FrameTerminalSize(cols: $0.cols, rows: $0.rows)
+                }
+                if resized != current {
+                    effects.resizedTo = nil
+                }
+            }
+            self.applyFrameSideEffects(effects)
+        }
+        let loop = RenderLoop {
+            guard let effects = owner.renderPublishedFrame() else { return }
+            Task { @MainActor in applyEffects(effects) }
+        }
+#if !os(macOS)
+        if frameDriver?.isVisibilitySuspended == true {
+            loop.pause()
+        }
+#endif
+        viewStateLock.lock()
+        renderLoopStorage = loop
+        viewStateLock.unlock()
+        loop.start()
+    }
+
+    /// Runs `body` on the main thread with no frame in flight.
+    ///
+    /// Use it for anything structural: replacing the surface, tearing the
+    /// renderer down, drawing a frame synchronously. Must not be called while
+    /// holding the terminal lock — see `RenderLoop.frameLock`.
+    func withRenderLoopSuspended<T> (_ body: () -> T) -> T {
+        guard let renderLoop, renderLoop.isRunning else { return body() }
+        renderLoop.frameLock.lock()
+        defer { renderLoop.frameLock.unlock() }
+        return body()
+    }
+
+#if !os(macOS)
+    /// Pauses the render loop and waits for the GPU while nothing can see the
+    /// terminal, and lets it draw again when something can. Runs before the
+    /// background notification returns: iOS terminates an app that submits
+    /// GPU work in the background.
+    func holdRenderLoop (while hidden: Bool) {
+        if hidden {
+            renderLoop?.pause()
+            if !renderOwner.waitForMetalIdle() {
+#if canImport(os)
+                os_log("SwiftTerm: Metal renderer remained busy while pausing for background",
+                       log: .default, type: .error)
+#endif
+            }
+        } else {
+            if let viewState = captureFrameViewState() {
+                publishFrameViewState(viewState)
+            }
+            renderLoop?.resume()
+        }
+    }
+#endif
+
+    func stopRenderLoop () {
+        viewStateLock.lock()
+        let loop = renderLoopStorage
+        renderLoopStorage = nil
+        viewStateLock.unlock()
+        loop?.invalidate()
+    }
+
+    /// The value `usesMetalLayerSurface` starts at. `SWIFTTERM_METAL_LAYER=0`
+    /// picks the `MTKView` surface at launch, the same way `--metal` picks the
+    /// renderer at launch — an initial value, not the switch itself.
+    static let defaultUsesMetalLayerSurface =
+        ProcessInfo.processInfo.environment["SWIFTTERM_METAL_LAYER"] != "0"
+
+    /// Whether the renderer draws into a `CAMetalLayer` this view owns, which
+    /// is what lets frames be prepared and drawn on a render loop instead of
+    /// the main thread (io-gaps.md G1).
+    ///
+    /// **On by default since WO-F5.** On the bidi flood the main-thread stall
+    /// p99 is 0.03–0.12 ms against 6.9–19.1 ms for `MTKView`, with throughput
+    /// and frame production unchanged.
+    ///
+    /// Settable at runtime, like ``setUseMetal(_:)``: setting it while Metal
+    /// is active rebuilds the surface in place, so a misbehaving frame can be
+    /// compared against the other surface without relaunching and losing
+    /// whatever provoked it.
+    public var usesMetalLayerSurface: Bool {
+        get { usesMetalLayerSurfaceSetting }
+        set { try? setUsesMetalLayerSurface(newValue) }
+    }
+
+    /// Selects the Metal surface, rebuilding it if Metal is already running.
+    ///
+    /// Throws for the same reasons ``setUseMetal(_:)`` does — the rebuild can
+    /// fail to create a device, renderer or shader library — in which case the
+    /// view falls back to Core Graphics rather than keeping a dead surface.
+    public func setUsesMetalLayerSurface(_ enabled: Bool) throws {
+        guard usesMetalLayerSurfaceSetting != enabled else { return }
+        usesMetalLayerSurfaceSetting = enabled
+        // Not running Metal: the choice applies the next time it starts.
+        guard useMetalRenderer else { return }
+        try updateMetalRenderer(enabled: false)
+        try updateMetalRenderer(enabled: true)
+    }
+
+    /// Connects a surface to its renderer.
+    ///
+    /// The two surfaces are driven differently, and this is the only place
+    /// that difference lives: `MTKView` calls its delegate from the view
+    /// system's display cycle, while the layer surface has no delegate and
+    /// asks us for a frame through a closure — which is what lets a render
+    /// loop take over in WO-F4.
+    func bindSurface(_ surface: any MetalRenderTarget) -> MetalMainActorDrawDelegate? {
+        if let mtkView = surface as? MTKView {
+            let delegate = MetalMainActorDrawDelegate(terminalView: self,
+                                                       renderOwner: renderOwner)
+            mtkView.delegate = delegate
+            return delegate
+        } else if let layerView = surface as? TerminalMetalLayerView {
+            let frameSignal = frameDriver.signal
+            layerView.onNeedsDisplay = {
+                // Marking dirty, not rendering: the surface asks for a frame
+                // from the layout pass, and the render loop is what turns
+                // that into a draw on the next tick.
+                frameSignal.markDirty()
+            }
+        }
+        return nil
+    }
+
+    func unbindSurface(_ surface: (any MetalRenderTarget)?) {
+        if let mtkView = surface as? MTKView {
+            mtkView.delegate = nil
+        } else if let layerView = surface as? TerminalMetalLayerView {
+            layerView.onNeedsDisplay = nil
+        }
     }
 #endif
 
@@ -4700,7 +4917,7 @@ extension TerminalView {
     /// each tick carried the 6 ms draw.
     func requestImmediateFrame ()
     {
-#if os(macOS) && canImport(MetalKit)
+#if canImport(MetalKit)
         // Not while nothing can see the terminal: signalling the loop bypasses
         // the display link, which is where the occlusion pause lives, so this
         // is the one path that could keep a render thread drawing into an
@@ -4845,8 +5062,6 @@ extension TerminalView {
             result.metalRowsRebuilt = counters.rowsRebuilt
             result.atlasInvalidationBuildAttempts = counters.atlasInvalidationBuildAttempts
         }
-#endif
-#if os(macOS) && canImport(MetalKit)
         if let loopCounters = renderLoop?.currentCounters {
             result.renderLoopFrames = loopCounters.frames
             result.renderLoopCoalesced = loopCounters.coalesced
@@ -4862,8 +5077,6 @@ extension TerminalView {
         frameDriver?.resetCounters()
 #if canImport(MetalKit)
         renderOwner.resetMetalCounters()
-#endif
-#if os(macOS) && canImport(MetalKit)
         renderLoop?.resetCounters()
 #endif
     }
@@ -4888,9 +5101,16 @@ extension TerminalView {
         driver.onViewUpdate = { [weak self] in
             self?.applyPendingViewUpdates()
         }
+        if driver.isVisibilitySuspended {
+            renderOwner.setTerminalVisibility(.notVisible)
+        }
         driver.onVisibilityChanged = { [weak self] visible in
-            self?.renderOwner.setTerminalVisibility(
+            guard let self else { return }
+            self.renderOwner.setTerminalVisibility(
                 visible ? .potentiallyVisible : .notVisible)
+#if canImport(MetalKit) && !os(macOS)
+            self.holdRenderLoop(while: !visible)
+#endif
         }
         frameDriver = driver
     }

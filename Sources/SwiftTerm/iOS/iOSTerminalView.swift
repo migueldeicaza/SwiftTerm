@@ -394,9 +394,16 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// reset, so the text input can tell whether output arrived since a backspace.
     nonisolated let outputGeneration = Locked(0)
 #if canImport(MetalKit)
-    var metalView: MTKView?
+    var metalView: (UIView & MetalRenderTarget)?
     private var metalDrawDelegate: MetalMainActorDrawDelegate?
-    private var useMetalRenderer = false
+    /// Prepares and draws frames off the main thread. Non-nil only for the
+    /// layer surface (io-gaps.md G1, WO-F4).
+    ///
+    /// Assigned on main, but read from the parse thread as well, so every
+    /// access goes through `viewStateLock` — see `activeRenderLoop()`.
+    var renderLoopStorage: RenderLoop?
+    var usesMetalLayerSurfaceSetting = TerminalView.defaultUsesMetalLayerSurface
+    var useMetalRenderer = false
 
     /// Whether the terminal view is currently using the Metal GPU renderer.
     ///
@@ -645,10 +652,27 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     open override func didMoveToWindow() {
         super.didMoveToWindow()
         guard uiShutdownState == .active else { return }
+#if canImport(MetalKit)
+        // Nothing can see a frame drawn while the view is out of a window, and
+        // the render loop is the one path that does not wait for the frame
+        // driver, so it stops with the window and starts again with the next.
+        // The loop starts before the view is reported attached: it starts
+        // paused, and the attach resumes it, so the work queued while detached
+        // is drawn on the render thread rather than on main.
+        if window != nil, useMetalRenderer {
+            refreshCachedViewState()
+            startRenderLoopIfNeeded()
+        }
+#endif
         frameDriver.setWindowAttachedOnMain(window != nil)
         refreshCachedViewState()
         frameDriver.markDirty()
         updateTextBlinkLifecycle()
+#if canImport(MetalKit)
+        if window == nil {
+            stopRenderLoop()
+        }
+#endif
     }
 
 #if canImport(MetalKit)
@@ -685,7 +709,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
-    private func updateMetalRenderer(enabled: Bool) throws {
+    func updateMetalRenderer(enabled: Bool) throws {
         if enabled {
             if metalView != nil {
                 return
@@ -693,54 +717,78 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             guard let device = MTLCreateSystemDefaultDevice() else {
                 throw MetalError.deviceUnavailable
             }
-            let mtkView = MTKView(frame: bounds, device: device)
-            mtkView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            mtkView.isPaused = true
-            mtkView.enableSetNeedsDisplay = true
-            mtkView.framebufferOnly = true
-            mtkView.colorPixelFormat = .bgra8Unorm
-            mtkView.isUserInteractionEnabled = false
-            // Tag the metal layer with sRGB so the compositor color-manages our
-            // pixels the same way as a regular UIView's layer. Without this,
-            // CAMetalLayer is untagged and raw bytes are treated as
-            // already-in-display-gamut, oversaturating colors on wide-gamut
-            // displays.
-            if let metalLayer = mtkView.layer as? CAMetalLayer {
-                metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-                // Composite through the layer when the background is translucent
-                metalLayer.isOpaque = backgroundOpacity >= 1.0
-            }
-            let renderer = try MetalTerminalRenderer(target: mtkView)
+            let surface = makeMetalView(frame: bounds, device: device)
+            let renderer = try MetalTerminalRenderer(target: surface)
             let frameSignal = frameDriver.signal
             renderer.requestRedraw = { frameSignal.markDirty() }
-            renderOwner.installMetalRenderer(renderer, needsExternalDraw: false)
-            let drawDelegate = MetalMainActorDrawDelegate(terminalView: self,
-                                                          renderOwner: renderOwner)
-            mtkView.delegate = drawDelegate
+            renderOwner.installMetalRenderer(
+                renderer,
+                needsExternalDraw: surface.needsExternalDrawCall)
+            metalDrawDelegate = bindSurface(surface)
+            // Below every other subview: the caret is out of the hierarchy
+            // while the cursor is hidden, so placing the surface relative to
+            // it can put the surface over the progress bar.
+            insertSubview(surface, at: 0)
             if let caretView = caretView {
-                insertSubview(mtkView, belowSubview: caretView)
                 caretView.disableAnimations()
                 caretView.isHidden = true
-            } else {
-                addSubview(mtkView)
             }
-            metalView = mtkView
-            metalDrawDelegate = drawDelegate
+            metalView = surface
+            startRenderLoopIfNeeded()
             setNeedsDisplay(bounds)
-            mtkView.setNeedsDisplay(mtkView.bounds)
+            surface.requestDisplay()
         } else {
             precondition(terminal == nil || !terminal.terminalLock.isLockedByCurrentThread,
                          "Metal teardown cannot wait while the terminal lock is held")
+            stopRenderLoop()
             guard renderOwner.removeMetalRenderer() else {
+                if window != nil {
+                    startRenderLoopIfNeeded()
+                }
                 throw MetalError.rendererBusy
             }
             detachMetalRendererUI()
         }
     }
 
+    /// Builds the Metal surface that ``usesMetalLayerSurface`` selects.
+    private func makeMetalView(frame: CGRect, device: MTLDevice) -> (UIView & MetalRenderTarget) {
+        if usesMetalLayerSurfaceSetting {
+            let layerView = TerminalMetalLayerView(frame: frame)
+            layerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            layerView.isUserInteractionEnabled = false
+            layerView.renderDevice = device
+            // The renderer lays cells out at the view's scale and sizes its
+            // viewport from the drawable, so the two must agree.
+            layerView.hostContentsScale = backingScaleFactor()
+            // Composite through the layer when the background is translucent.
+            // The layer view tags itself sRGB, as the MTKView path does below.
+            layerView.metalLayer.isOpaque = backgroundOpacity >= 1.0
+            return layerView
+        }
+        let mtkView = MTKView(frame: frame, device: device)
+        mtkView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        mtkView.isPaused = true
+        mtkView.enableSetNeedsDisplay = true
+        mtkView.framebufferOnly = true
+        mtkView.colorPixelFormat = .bgra8Unorm
+        mtkView.isUserInteractionEnabled = false
+        // Tag the metal layer with sRGB so the compositor color-manages our
+        // pixels the same way as a regular UIView's layer. Without this,
+        // CAMetalLayer is untagged and raw bytes are treated as
+        // already-in-display-gamut, oversaturating colors on wide-gamut
+        // displays.
+        if let metalLayer = mtkView.layer as? CAMetalLayer {
+            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+            // Composite through the layer when the background is translucent
+            metalLayer.isOpaque = backgroundOpacity >= 1.0
+        }
+        return mtkView
+    }
+
     /// Detaches the Metal surface after the render owner has released it.
     private func detachMetalRendererUI() {
-        metalView?.delegate = nil
+        unbindSurface(metalView)
         metalView?.removeFromSuperview()
         metalView = nil
         metalDrawDelegate = nil
@@ -822,6 +870,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         uiShutdownState = .stopping
         frameDriver.shutdown()
 #if canImport(MetalKit)
+        stopRenderLoop()
         if useMetalRenderer {
             guard renderOwner.removeMetalRenderer() else { return false }
             detachMetalRendererUI()
@@ -2647,6 +2696,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 #if canImport(MetalKit)
         if useMetalRenderer, let metalView = metalView {
             metalView.frame = bounds
+            if sizeChanged, window != nil, frameDriver?.isVisibilitySuspended != true,
+               bounds.width > 0, bounds.height > 0,
+               let layerView = metalView as? TerminalMetalLayerView {
+                presentResizedFrame(layerView)
+            }
             frameDriver.markDirty()
         } else {
 	    if sizeChanged || originChanged {
@@ -2661,6 +2715,44 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
         lastLayoutBounds = currentBounds
     }
+
+#if canImport(MetalKit)
+    /// Draws the resized layer surface inside the layout's Core Animation
+    /// transaction.
+    ///
+    /// The layer takes its new bounds in this transaction. A frame drawn on
+    /// the render loop instead is presented outside it: until it lands, the
+    /// previous drawable is shown scaled to the new bounds, and during a
+    /// rotation the system holds the transition for it, so the text stays
+    /// stretched for an instant before the rotation moves. `sizeChanged`
+    /// has already run in `processSizeChange` during this layout; the other
+    /// side effects of the frame (scroller, accessibility) run on a later
+    /// main-actor turn.
+    private func presentResizedFrame(_ surface: TerminalMetalLayerView) {
+        withRenderLoopSuspended {
+            // One frame can be in flight, and the renderer drops a frame that
+            // finds it there, which would leave the resize to the loop.
+            guard renderOwner.waitForMetalIdle() else { return }
+            // The drawable size changes here, with no frame acquiring one.
+            surface.layoutIfNeeded()
+            guard let viewState = captureFrameViewState() else { return }
+            // The loop's next frame reads the published state; it must see
+            // the new bounds, not the ones from before the resize.
+            publishFrameViewState(viewState)
+            let prepared = prepareFrame(viewState: viewState)
+            if prepared == nil {
+                guard refreshSnapshotForMetal() else { return }
+            }
+            surface.setPresentsWithTransaction(true)
+            defer { surface.setPresentsWithTransaction(false) }
+            renderOwner.renderMetal()
+            renderOwner.discardPreparedMetalSnapshot()
+            guard let prepared else { return }
+            updateCursorPosition(from: prepared.cursor, rowCount: prepared.cursorRowCount)
+            scheduleDeferredFrameSideEffects(prepared.mainEffects)
+        }
+    }
+#endif
 
     open override var contentOffset: CGPoint {
         didSet {
