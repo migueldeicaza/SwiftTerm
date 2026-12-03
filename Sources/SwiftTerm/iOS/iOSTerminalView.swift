@@ -124,43 +124,43 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         let bold: UIFont
         let italic: UIFont
         let boldItalic: UIFont
+        let baseNormal: UIFont
+        let baseBold: UIFont
+        let baseItalic: UIFont
+        let baseBoldItalic: UIFont
+        let unCascadedPrimaryFaces: [CTFont]
+        let cascadeSignature: UInt64
         
         static var defaultFont: UIFont {
             UIFont.monospacedSystemFont (ofSize: 12, weight: .regular)
         }
         
-        public init(font baseFont: UIFont) {
-            self.normal = baseFont
-            if let boldDescriptor = baseFont.fontDescriptor.withSymbolicTraits ([.traitBold]) {
-                self.bold = UIFont (descriptor: boldDescriptor, size: 0)
-            } else {
-                self.bold = baseFont
-            }
-            
-            if let italicDescriptor = baseFont.fontDescriptor.withSymbolicTraits ([.traitItalic]) {
-                self.italic = UIFont (descriptor: italicDescriptor, size: 0)
-            } else {
-                self.italic = baseFont
-            }
-            
-            if let boldItalicDescriptor = baseFont.fontDescriptor.withSymbolicTraits ([.traitItalic, .traitBold]) {
-                self.boldItalic = UIFont (descriptor: boldItalicDescriptor, size: 0)
-            } else {
-                if self.italic != baseFont {
-                    self.boldItalic = self.italic
-                } else if self.bold != baseFont {
-                    self.boldItalic = self.bold
-                } else {
-                    self.boldItalic = baseFont
-                }
-            }
+        public init(font baseFont: UIFont, fallbackFonts: [UIFont] = []) {
+            let resolved = FontCascade.buildFaces(from: baseFont, fallbackFonts: fallbackFonts)
+            self.baseNormal = resolved.baseNormal
+            self.baseBold = resolved.baseBold
+            self.baseItalic = resolved.baseItalic
+            self.baseBoldItalic = resolved.baseBoldItalic
+            self.normal = resolved.normal
+            self.bold = resolved.bold
+            self.italic = resolved.italic
+            self.boldItalic = resolved.boldItalic
+            self.unCascadedPrimaryFaces = resolved.unCascadedPrimaryFaces
+            self.cascadeSignature = resolved.cascadeSignature
         }
         
-        public init (normal: UIFont, bold: UIFont, italic: UIFont, boldItalic: UIFont) {
-            self.normal = normal
-            self.bold = bold
-            self.italic = italic
-            self.boldItalic = boldItalic
+        public init (normal: UIFont, bold: UIFont, italic: UIFont, boldItalic: UIFont, fallbackFonts: [UIFont] = []) {
+            let resolved = FontCascade.buildFaces(normal: normal, bold: bold, italic: italic, boldItalic: boldItalic, fallbackFonts: fallbackFonts)
+            self.baseNormal = resolved.baseNormal
+            self.baseBold = resolved.baseBold
+            self.baseItalic = resolved.baseItalic
+            self.baseBoldItalic = resolved.baseBoldItalic
+            self.normal = resolved.normal
+            self.bold = resolved.bold
+            self.italic = resolved.italic
+            self.boldItalic = resolved.boldItalic
+            self.unCascadedPrimaryFaces = resolved.unCascadedPrimaryFaces
+            self.cascadeSignature = resolved.cascadeSignature
         }
         
         // Expected by the shared rendering code
@@ -194,6 +194,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// You can change this property at any time; the renderer picks up the
     /// new mode on the next frame.
     public var metalBufferingMode: MetalBufferingMode = .perRowPersistent
+
+    /// Controls how monochrome glyph coverage is blended by the Metal renderer.
+    public var metalTextBlending: MetalTextBlending = .native {
+        didSet {
+            guard metalTextBlending != oldValue else { return }
+            withTerminal { $0.updateFullScreen() }
+            frameDriver.markDirty()
+        }
+    }
     
     /**
      * Whether mouse events are sent to the application running in the terminal once it has
@@ -222,6 +231,34 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
+    /// Where the view copies the selected text each time the user completes
+    /// a selection gesture. iOS and visionOS have no primary selection, thus
+    /// only ``CopyOnSelectMode/clipboard`` and ``CopyOnSelectMode/both`` copy,
+    /// and they write the general pasteboard.
+    ///
+    /// The copy occurs at the end of the gesture (a double tap, a triple tap,
+    /// the Select and Select All commands, and the end of a selection drag),
+    /// not during the drag. Selections that the search functions or the host
+    /// API make are not copied, and a selection of only white space is not
+    /// copied. The default is ``CopyOnSelectMode/off``.
+    ///
+    /// The delegate method ``TerminalViewDelegate/selectionFinished(source:)``
+    /// reports the same event, for hosts that use a different policy.
+    public var copyOnSelect: CopyOnSelectMode = .off
+
+    func writeCopyOnSelectText (_ text: String) {
+        if copyOnSelect == .clipboard || copyOnSelect == .both {
+            writeSelectionToPasteboard(text)
+        }
+    }
+
+    /// The selection revision when the current user gesture started.
+    var selectionRevisionAtGestureStart: UInt64 = 0
+
+    func writeSelectionToPasteboard (_ text: String) {
+        UIPasteboard.general.string = text
+    }
+
     /// Controls how link tracking resolves hovered links:
     /// `.explicit` = OSC 8 only, `.implicit` = explicit + implicit fallback, `.none` = off.
     public var linkReporting: LinkReporting = .implicit
@@ -234,6 +271,13 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             frameDriver.markDirty()
         }
     }
+
+    /// Controls how a touch on a link activates it.
+    ///
+    /// A finger cannot hover, so the ``linkHighlightMode`` rules that apply to
+    /// pointer clicks never accept a touch. This property sets the touch
+    /// behavior. Pointer clicks (a mouse or a trackpad) do not use it.
+    public var touchLinkActivation: TouchLinkActivation = .tap
 
     /// The color used to draw link text and its underline, or `nil` (the
     /// default) to draw each link in its cell's own foreground color.
@@ -262,15 +306,19 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     private var lastReportedLink: String?
     var commandActive = false
     private var activeCommandKeys: Set<UIKeyboardHIDUsage> = []
+    private var shiftActive = false
+    private var activeShiftKeys: Set<UIKeyboardHIDUsage> = []
+    var lastPointerModifiers: UIKeyModifierFlags = []
+    var isLocalPointerSelectionDrag = false
     private var pointerInteraction: UIPointerInteraction?
     private var hoverGesture: UIHoverGestureRecognizer?
     private var didFinishSetup = false
-    private enum UIShutdownState {
+    enum UIShutdownState {
         case active
         case stopping
         case stopped
     }
-    private var uiShutdownState = UIShutdownState.active
+    private(set) var uiShutdownState = UIShutdownState.active
     var linkHighlightRange: [Terminal.LinkMatch.RowRange]?
     private var lastPointerLocation: CGPoint?
     
@@ -342,10 +390,20 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     let textBuilder = SnapshotTextBuilder()
 
     nonisolated let diagnosticsState = Locked(TerminalView.Diagnostics())
+    /// Counts the output batches fed to the terminal. Unlike the diagnostics it is never
+    /// reset, so the text input can tell whether output arrived since a backspace.
+    nonisolated let outputGeneration = Locked(0)
 #if canImport(MetalKit)
-    var metalView: MTKView?
+    var metalView: (UIView & MetalRenderTarget)?
     private var metalDrawDelegate: MetalMainActorDrawDelegate?
-    private var useMetalRenderer = false
+    /// Prepares and draws frames off the main thread. Non-nil only for the
+    /// layer surface (io-gaps.md G1, WO-F4).
+    ///
+    /// Assigned on main, but read from the parse thread as well, so every
+    /// access goes through `viewStateLock` — see `activeRenderLoop()`.
+    var renderLoopStorage: RenderLoop?
+    var usesMetalLayerSurfaceSetting = TerminalView.defaultUsesMetalLayerSurface
+    var useMetalRenderer = false
 
     /// Whether the terminal view is currently using the Metal GPU renderer.
     ///
@@ -361,8 +419,12 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     var caretView: CaretView?
     var _lineSpacing: CGFloat = 1.0
     var terminal: Terminal!
-    private var progressBarView: TerminalProgressBarView?
-    private var progressReportTimer: Timer?
+    private(set) var progressBarView: TerminalProgressBarView?
+    private(set) var progressReportTimer: Timer?
+    /// The OSC 9;4 report the application has up and has not removed, or `nil`
+    /// when none is live: what a host mirroring the session should show. A
+    /// delegate attached while a report is live reads it here.
+    public internal(set) var currentProgressReport: Terminal.ProgressReport?
     
     /// Tracks the selection state of the terminal, and can be used to set it
     /// programmatically (see `SelectionService`).
@@ -386,11 +448,51 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     
     // We use this as temporary storage for UITextInput, which we send to the terminal on demand
     var textInputStorage: String = ""
+    /// True while `textInputStorage` holds placeholder spaces for text the program wrote,
+    /// not typed text: see `seedTextInputPlaceholder`. The next typed text replaces it.
+    var textInputStorageIsPlaceholder = false
+    /// Backspaces sent since the program last wrote output, which the screen may not show
+    /// yet. Any output is taken to echo them all, since a program answers in order.
+    private var backspacesSinceOutput = 0
+    private var outputGenerationAtLastBackspace = 0
     var pendingAutoPeriodDeleteWasSpace: Bool = false
-    private var koreanResyllabificationTransaction = HangulInput.ResyllabificationTransaction()
+    var koreanResyllabificationTransaction = HangulInput.ResyllabificationTransaction()
 
     func resetKoreanResyllabificationTransaction() {
         koreanResyllabificationTransaction.reset()
+    }
+
+    var koreanResyllabificationIsPending: Bool { koreanResyllabificationTransaction.isPending }
+
+    private var currentOutputGeneration: Int { outputGeneration.withLock { $0 } }
+
+    /// Backspaces sent that the screen does not show yet.
+    var unechoedBackspaceCount: Int {
+        currentOutputGeneration == outputGenerationAtLastBackspace ? backspacesSinceOutput : 0
+    }
+
+    /// Sends `count` backspaces and counts them as not yet echoed. The generation is read
+    /// before sending: a host that echoes inside `send` moves it, and that echo must count.
+    private func sendCountedBackspaces(_ count: Int, _ sendOne: () -> Void) {
+        guard count > 0 else { return }
+        let generation = currentOutputGeneration
+        if generation != outputGenerationAtLastBackspace {
+            backspacesSinceOutput = 0
+            outputGenerationAtLastBackspace = generation
+        }
+        backspacesSinceOutput += count
+        for _ in 0..<count {
+            sendOne()
+        }
+    }
+
+    func sendCountedBackspaceKeys(_ count: Int) {
+        sendCountedBackspaces(count) { sendBackspaceKey() }
+    }
+
+    /// A raw DEL, as `replace` has always sent, without the key encoding.
+    func sendCountedRawBackspaces(_ count: Int) {
+        sendCountedBackspaces(count) { send([0x7f]) }
     }
 
     // This tracks the marked text, part of the UITextInput protocol, which is used to flag temporary data entry, that might
@@ -419,13 +521,46 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// API instead
     public var font: UIFont {
         get {
-            return fontSet.normal
+            return fontSet.baseNormal
         }
         set {
-            fontSet = FontSet (font: newValue)
+            fontSet = FontSet (font: newValue, fallbackFonts: fallbackFonts)
             resetFont()
             selectNone()
         }
+    }
+
+    /// Ordered fallback fonts consulted when the primary terminal font lacks a
+    /// glyph, ahead of any caller-supplied cascade list on ``font`` and the
+    /// system default cascade list.
+    ///
+    /// Each fallback font is automatically resized to match `font.pointSize`,
+    /// and bold/italic variants are derived for styled terminal cells.
+    /// `fallbackFonts` is preserved across ``font`` changes and
+    /// ``setFonts(normal:bold:italic:boldItalic:)``. Changing this property
+    /// invalidates renderer caches and triggers a redraw without altering
+    /// terminal cell metrics or grid dimensions.
+    ///
+    /// For per-codepoint symbol placement policies (such as Nerd Font icons),
+    /// see ``glyphFallbackProvider``. For full details, see <doc:Customization>.
+    public var fallbackFonts: [UIFont] = [] {
+        didSet {
+            applyFallbackFontsChange()
+        }
+    }
+
+    private func applyFallbackFontsChange () {
+        fontSet = FontSet (normal: fontSet.baseNormal,
+                           bold: fontSet.baseBold,
+                           italic: fontSet.baseItalic,
+                           boldItalic: fontSet.baseBoldItalic,
+                           fallbackFonts: fallbackFonts)
+        resetCaches ()
+        if terminal != nil {
+            withTerminal { $0.updateFullScreen () }
+        }
+        invalidateTerminalContents ()
+        setNeedsDisplay (bounds)
     }
     
     /// Sets the various fonts to be used by the terminal to render text, their size is ignored
@@ -435,7 +570,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     ///  - italic: The font used for italic text
     ///  - boldItalic: The font used for text that is both bold and italic.
     public func setFonts (normal: UIFont, bold: UIFont, italic: UIFont, boldItalic: UIFont) {
-        fontSet = FontSet (normal: normal, bold: bold, italic: italic, boldItalic: boldItalic)
+        fontSet = FontSet (normal: normal, bold: bold, italic: italic, boldItalic: boldItalic, fallbackFonts: fallbackFonts)
         resetFont ()
         selectNone ()
     }
@@ -517,10 +652,27 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     open override func didMoveToWindow() {
         super.didMoveToWindow()
         guard uiShutdownState == .active else { return }
+#if canImport(MetalKit)
+        // Nothing can see a frame drawn while the view is out of a window, and
+        // the render loop is the one path that does not wait for the frame
+        // driver, so it stops with the window and starts again with the next.
+        // The loop starts before the view is reported attached: it starts
+        // paused, and the attach resumes it, so the work queued while detached
+        // is drawn on the render thread rather than on main.
+        if window != nil, useMetalRenderer {
+            refreshCachedViewState()
+            startRenderLoopIfNeeded()
+        }
+#endif
         frameDriver.setWindowAttachedOnMain(window != nil)
         refreshCachedViewState()
         frameDriver.markDirty()
         updateTextBlinkLifecycle()
+#if canImport(MetalKit)
+        if window == nil {
+            stopRenderLoop()
+        }
+#endif
     }
 
 #if canImport(MetalKit)
@@ -557,7 +709,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
-    private func updateMetalRenderer(enabled: Bool) throws {
+    func updateMetalRenderer(enabled: Bool) throws {
         if enabled {
             if metalView != nil {
                 return
@@ -565,54 +717,78 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             guard let device = MTLCreateSystemDefaultDevice() else {
                 throw MetalError.deviceUnavailable
             }
-            let mtkView = MTKView(frame: bounds, device: device)
-            mtkView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            mtkView.isPaused = true
-            mtkView.enableSetNeedsDisplay = true
-            mtkView.framebufferOnly = true
-            mtkView.colorPixelFormat = .bgra8Unorm
-            mtkView.isUserInteractionEnabled = false
-            // Tag the metal layer with sRGB so the compositor color-manages our
-            // pixels the same way as a regular UIView's layer. Without this,
-            // CAMetalLayer is untagged and raw bytes are treated as
-            // already-in-display-gamut, oversaturating colors on wide-gamut
-            // displays.
-            if let metalLayer = mtkView.layer as? CAMetalLayer {
-                metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-                // Composite through the layer when the background is translucent
-                metalLayer.isOpaque = backgroundOpacity >= 1.0
-            }
-            let renderer = try MetalTerminalRenderer(target: mtkView)
+            let surface = makeMetalView(frame: bounds, device: device)
+            let renderer = try MetalTerminalRenderer(target: surface)
             let frameSignal = frameDriver.signal
             renderer.requestRedraw = { frameSignal.markDirty() }
-            renderOwner.installMetalRenderer(renderer, needsExternalDraw: false)
-            let drawDelegate = MetalMainActorDrawDelegate(terminalView: self,
-                                                          renderOwner: renderOwner)
-            mtkView.delegate = drawDelegate
+            renderOwner.installMetalRenderer(
+                renderer,
+                needsExternalDraw: surface.needsExternalDrawCall)
+            metalDrawDelegate = bindSurface(surface)
+            // Below every other subview: the caret is out of the hierarchy
+            // while the cursor is hidden, so placing the surface relative to
+            // it can put the surface over the progress bar.
+            insertSubview(surface, at: 0)
             if let caretView = caretView {
-                insertSubview(mtkView, belowSubview: caretView)
                 caretView.disableAnimations()
                 caretView.isHidden = true
-            } else {
-                addSubview(mtkView)
             }
-            metalView = mtkView
-            metalDrawDelegate = drawDelegate
+            metalView = surface
+            startRenderLoopIfNeeded()
             setNeedsDisplay(bounds)
-            mtkView.setNeedsDisplay(mtkView.bounds)
+            surface.requestDisplay()
         } else {
             precondition(terminal == nil || !terminal.terminalLock.isLockedByCurrentThread,
                          "Metal teardown cannot wait while the terminal lock is held")
+            stopRenderLoop()
             guard renderOwner.removeMetalRenderer() else {
+                if window != nil {
+                    startRenderLoopIfNeeded()
+                }
                 throw MetalError.rendererBusy
             }
             detachMetalRendererUI()
         }
     }
 
+    /// Builds the Metal surface that ``usesMetalLayerSurface`` selects.
+    private func makeMetalView(frame: CGRect, device: MTLDevice) -> (UIView & MetalRenderTarget) {
+        if usesMetalLayerSurfaceSetting {
+            let layerView = TerminalMetalLayerView(frame: frame)
+            layerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            layerView.isUserInteractionEnabled = false
+            layerView.renderDevice = device
+            // The renderer lays cells out at the view's scale and sizes its
+            // viewport from the drawable, so the two must agree.
+            layerView.hostContentsScale = backingScaleFactor()
+            // Composite through the layer when the background is translucent.
+            // The layer view tags itself sRGB, as the MTKView path does below.
+            layerView.metalLayer.isOpaque = backgroundOpacity >= 1.0
+            return layerView
+        }
+        let mtkView = MTKView(frame: frame, device: device)
+        mtkView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        mtkView.isPaused = true
+        mtkView.enableSetNeedsDisplay = true
+        mtkView.framebufferOnly = true
+        mtkView.colorPixelFormat = .bgra8Unorm
+        mtkView.isUserInteractionEnabled = false
+        // Tag the metal layer with sRGB so the compositor color-manages our
+        // pixels the same way as a regular UIView's layer. Without this,
+        // CAMetalLayer is untagged and raw bytes are treated as
+        // already-in-display-gamut, oversaturating colors on wide-gamut
+        // displays.
+        if let metalLayer = mtkView.layer as? CAMetalLayer {
+            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+            // Composite through the layer when the background is translucent
+            metalLayer.isOpaque = backgroundOpacity >= 1.0
+        }
+        return mtkView
+    }
+
     /// Detaches the Metal surface after the render owner has released it.
     private func detachMetalRendererUI() {
-        metalView?.delegate = nil
+        unbindSurface(metalView)
         metalView?.removeFromSuperview()
         metalView = nil
         metalDrawDelegate = nil
@@ -660,38 +836,26 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// a wait that is already running.
     public var progressReportTimeout: TimeInterval? = TerminalView.defaultProgressReportTimeout {
         didSet {
-            guard progressBarView?.isHidden == false else { return }
+            guard currentProgressReport != nil else { return }
             resetProgressReportTimer()
         }
     }
 
-    private func resetProgressReportTimer() {
-        progressReportTimer?.invalidate()
-        progressReportTimer = nil
+    func resetProgressReportTimer() {
+        cancelProgressReportTimer()
         guard let progressReportTimeout else { return }
         progressReportTimer = Timer.scheduledTimer(withTimeInterval: progressReportTimeout, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.clearProgressReport()
+                self?.endProgressReport()
             }
         }
     }
 
-    private func clearProgressReport() {
+    func cancelProgressReportTimer() {
         progressReportTimer?.invalidate()
         progressReportTimer = nil
-        progressBarView?.apply(state: .remove, progress: nil)
     }
 
-    private func handleProgressReport(_ report: Terminal.ProgressReport) {
-        if report.state == .remove {
-            clearProgressReport()
-            return
-        }
-
-        progressBarView?.apply(state: report.state, progress: report.progress)
-        resetProgressReportTimer()
-    }
-    
     /// Permanently releases UI drivers and renderer resources.
     ///
     /// An owner must call this method when it permanently releases the view.
@@ -706,6 +870,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         uiShutdownState = .stopping
         frameDriver.shutdown()
 #if canImport(MetalKit)
+        stopRenderLoop()
         if useMetalRenderer {
             guard renderOwner.removeMetalRenderer() else { return false }
             detachMetalRendererUI()
@@ -713,9 +878,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
 #endif
         stopTextBlinking()
-        clearProgressReport()
+        let owesProgressRemoval = shutdownProgressReport()
         renderOwner.invalidateSynchronizedOutputWatchdog()
         uiShutdownState = .stopped
+        if owesProgressRemoval { reportClosedProgressRemoval() }
         return true
     }
     
@@ -728,25 +894,29 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
 
     @objc open override func copy(_ sender: Any?) {
-        UIPasteboard.general.string = withTerminal { _ in
+        writeSelectionToPasteboard(withTerminal { _ in
             let text = selection.getSelectedText()
             selection.selectNone()
             return text
-        }
+        })
         disableSelectionPanGesture()
     }
         
     @objc open override func selectAll(_ sender: Any?) {
-        withTerminal { _ in selection.selectAll() }
+        userSelectionGesture {
+            withTerminal { _ in selection.selectAll() }
+        }
         enableSelectionPanGesture()
     }
     
     /// Invoked when the user has long-pressed and then clicked "Select"
     @objc public override func select (_ sender: Any?)  {
         if let loc = lastLongSelect {
-            withTerminal { terminal in
-                selection.selectWordOrExpression(at: Position (col: loc.col, row: loc.row), in: terminal.displayBuffer)
-                selection.selectionMode = .character
+            userSelectionGesture {
+                withTerminal { terminal in
+                    selection.selectWordOrExpression(at: Position (col: loc.col, row: loc.row), in: terminal.displayBuffer)
+                    selection.selectionMode = .character
+                }
             }
             enableSelectionPanGesture()
             DispatchQueue.main.async {
@@ -1029,8 +1199,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
 
     /// Whether a single tap can skip waiting for the double tap to fail: the view is
-    /// not first responder, no application tracks the mouse and no link is under the
-    /// tap, so `singleTap(_:)` would only make the view first responder.
+    /// not first responder, no application tracks the mouse and the tap does not
+    /// activate a link, so `singleTap(_:)` would only make the view first responder.
     func singleTapSkipsDoubleTapWait(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         // Same test as doubleTap(_:): while a tracking application is active, an unfocused
         // double tap must reach doubleTap(_:) still unfocused so that it only focuses,
@@ -1039,8 +1209,37 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
               !(allowMouseReporting && withTerminal({ $0.mouseMode.sendButtonPress() })) else {
             return false
         }
-        let hit = calculateTapHit(gesture: gestureRecognizer).grid
-        return linkForClick(at: hit, hasCommandModifier: commandActive) == nil
+        let touchType = (gestureRecognizer as? TerminalTapGestureRecognizer)?.touchType
+        return linkRequestForTap(at: gestureRecognizer.location(in: self), touchType: touchType) == nil
+    }
+
+    /// Returns the link at a point in the view's coordinates, or nil when the
+    /// point is not on a link.
+    ///
+    /// The lookup finds OSC 8 links and links that SwiftTerm detects in the
+    /// text. It ignores ``linkHighlightMode``, the hover state and the modifier
+    /// keys. Use it with ``touchLinkActivation`` set to `.none` to show your
+    /// own menu or to use your own gesture for links.
+    public func linkRequest(at point: CGPoint) -> TerminalLinkRequest?
+    {
+        let hit = calculateTapHit(point: point).grid
+        return withTerminal { _ in linkAtPositionLocked(hit) }.map {
+            TerminalLinkRequest(link: $0.link, params: $0.params, isExplicit: $0.isExplicit)
+        }
+    }
+
+    /// The link that a single tap activates, or nil.
+    func linkRequestForTap(at point: CGPoint, touchType: UITouch.TouchType?) -> TerminalLinkRequest?
+    {
+        let hit = calculateTapHit(point: point).grid
+        if let result = linkForClick(at: hit, hasCommandModifier: commandActive) {
+            return TerminalLinkRequest(link: result.link, params: result.params, isExplicit: result.isExplicit)
+        }
+        guard TerminalTapPolicy.touchActivatesLink(
+            tapActivates: touchLinkActivation == .tap, isPointer: touchType == .indirectPointer) else {
+            return nil
+        }
+        return linkRequest(at: point)
     }
 
     @objc func singleTap (_ gestureRecognizer: UITapGestureRecognizer)
@@ -1049,8 +1248,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
               gestureRecognizer.state == .ended else { return }
 
         let tapHit = calculateTapHit(gesture: gestureRecognizer).grid
-        if let result = linkForClick(at: tapHit, hasCommandModifier: commandActive) {
-            let request = TerminalLinkRequest(link: result.link, params: result.params, isExplicit: result.isExplicit)
+        let touchType = (gestureRecognizer as? TerminalTapGestureRecognizer)?.touchType
+        if let request = linkRequestForTap(at: gestureRecognizer.location(in: self), touchType: touchType) {
             terminalDelegate?.requestOpenLink(source: self, request: request)
             return
         }
@@ -1137,9 +1336,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
         if tapAction(tapCount: 2, gestureRecognizer: gestureRecognizer) == .selectWord {
             let hit = calculateTapHit(gesture: gestureRecognizer).grid
-            withTerminal { terminal in
-                selection.selectWordOrExpression(at: hit, in: terminal.displayBuffer)
-                selection.selectionMode = .character
+            userSelectionGesture {
+                withTerminal { terminal in
+                    selection.selectWordOrExpression(at: hit, in: terminal.displayBuffer)
+                    selection.selectionMode = .character
+                }
             }
             enableSelectionPanGesture()
             showContextMenu (forRegion: makeContextMenuRegionForSelection(), pos: hit)
@@ -1157,7 +1358,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
         if tapAction(tapCount: 3, gestureRecognizer: gestureRecognizer) == .selectLine {
             let hit = calculateTapHit(gesture: gestureRecognizer).grid
-            withTerminal { _ in selection.select(row: hit.row) }
+            userSelectionGesture {
+                withTerminal { _ in selection.select(row: hit.row) }
+            }
             enableSelectionPanGesture()
             showContextMenu (forRegion: makeContextMenuRegionForSelection(), pos: hit)
             frameDriver.markDirty()
@@ -1417,6 +1620,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         
         switch gestureRecognizer.state {
         case .began:
+            isLocalPointerSelectionDrag = true
+            invalidatePointerForHiddenOverrideIfNeeded()
+            beginUserSelectionGesture()
             let hit = calculateTapHit(gesture: gestureRecognizer).grid
             let extended = withTerminal { _ -> Bool in
                 if selection.active {
@@ -1468,14 +1674,29 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 }
             }
         case .ended:
+            if isLocalPointerSelectionDrag {
+                isLocalPointerSelectionDrag = false
+                invalidatePointerForHiddenOverrideIfNeeded()
+            }
             stopSelectionTimer()
             if withTerminal({ _ in selection.active }) {
+                endUserSelectionGesture()
                 showContextMenu (forRegion: makeContextMenuRegionForSelection(), pos: calculateTapHit(gesture: gestureRecognizer).grid)
             }
             break
         case .cancelled:
+            if isLocalPointerSelectionDrag {
+                isLocalPointerSelectionDrag = false
+                invalidatePointerForHiddenOverrideIfNeeded()
+            }
             stopSelectionTimer()
             withTerminal { _ in selection.active = false }
+        case .failed:
+            if isLocalPointerSelectionDrag {
+                isLocalPointerSelectionDrag = false
+                invalidatePointerForHiddenOverrideIfNeeded()
+            }
+            stopSelectionTimer()
         default:
             break
         }
@@ -1513,6 +1734,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
     
     func disableSelectionPanGesture() {
+        if isLocalPointerSelectionDrag {
+            isLocalPointerSelectionDrag = false
+            invalidatePointerForHiddenOverrideIfNeeded()
+        }
         guard let gesture = panSelectionGesture else {
             return
         }
@@ -1526,7 +1751,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         longPress.minimumPressDuration = 0.7
         addGestureRecognizer(longPress)
         
-        let singleTap = UITapGestureRecognizer (target: self, action: #selector(singleTap(_:)))
+        let singleTap = TerminalTapGestureRecognizer (target: self, action: #selector(singleTap(_:)))
         addGestureRecognizer(singleTap)
         
         let doubleTap = UITapGestureRecognizer (target: self, action: #selector(doubleTap(_:)))
@@ -1575,10 +1800,115 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     public func pointerInteraction(_ interaction: UIPointerInteraction, regionFor request: UIPointerRegionRequest, defaultRegion: UIPointerRegion) -> UIPointerRegion?
     {
         lastPointerLocation = request.location
+        #if os(iOS)
+        let hadShift = lastPointerModifiers.contains(.shift)
+        lastPointerModifiers = request.modifiers
+        if hadShift != request.modifiers.contains(.shift) {
+            invalidatePointerForHiddenOverrideIfNeeded()
+        }
+        #endif
         reportLinkIfNeeded(at: request.location, modifiers: request.modifiers, force: false)
         updateLinkHighlightIfNeeded(at: request.location, modifiers: request.modifiers, force: false)
+        #if os(iOS)
+        return currentMousePointerShape != nil ? defaultRegion : nil
+        #else
         return nil
+        #endif
     }
+
+    #if os(iOS)
+    private func invalidatePointerForHiddenOverrideIfNeeded() {
+        guard currentMousePointerShape == .hidden else { return }
+        if #available(iOS 13.4, *) {
+            pointerInteraction?.invalidate()
+        }
+    }
+
+    @available(iOS 13.4, *)
+    public func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle?
+    {
+        guard let shape = currentMousePointerShape else { return nil }
+        let beamHeight = cellDimension.height.isFinite ? max(cellDimension.height, 14) : 14
+        let beamWidth = cellDimension.width.isFinite ? max(cellDimension.width, 14) : 14
+        switch shape {
+        case .hidden:
+            let tracking = allowMouseReporting && mouseModeState.withLock { $0 } != .off
+            let shiftBypasses = !tracking || !mouseShiftCaptureState.withLock { $0 }
+            let shiftReveals = shiftBypasses && (shiftActive || lastPointerModifiers.contains(.shift))
+            if isLocalPointerSelectionDrag || shiftReveals {
+                return UIPointerStyle(shape: .verticalBeam(length: beamHeight))
+            }
+            return .hidden()
+        case .text:
+            return UIPointerStyle(shape: .verticalBeam(length: beamHeight))
+        case .verticalText:
+            return UIPointerStyle(shape: .horizontalBeam(length: beamWidth))
+        case .crosshair, .cell:
+            return UIPointerStyle(shape: .path(Self.makePlusPointerPath()))
+        case .defaultShape:
+            if #available(iOS 15, *) {
+                return .system()
+            }
+            return nil
+        case .nResize, .eResize, .sResize, .wResize,
+             .neResize, .nwResize, .seResize, .swResize,
+             .ewResize, .nsResize, .neswResize, .nwseResize,
+             .colResize, .rowResize, .move, .allScroll:
+            if #available(iOS 15, *) {
+                return Self.makeAccessoryPointerStyle(for: shape)
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    @available(iOS 15, *)
+    private static func makeAccessoryPointerStyle(for shape: MousePointerShape) -> UIPointerStyle? {
+        let positions: [UIPointerAccessory.Position]
+        switch shape {
+        case .nResize: positions = [.top]
+        case .eResize: positions = [.right]
+        case .sResize: positions = [.bottom]
+        case .wResize: positions = [.left]
+        case .neResize: positions = [.topRight]
+        case .nwResize: positions = [.topLeft]
+        case .seResize: positions = [.bottomRight]
+        case .swResize: positions = [.bottomLeft]
+        case .ewResize, .colResize: positions = [.left, .right]
+        case .nsResize, .rowResize: positions = [.top, .bottom]
+        case .neswResize: positions = [.topRight, .bottomLeft]
+        case .nwseResize: positions = [.topLeft, .bottomRight]
+        case .move, .allScroll: positions = [.top, .right, .bottom, .left]
+        default: return nil
+        }
+        let style = UIPointerStyle.system()
+        style.accessories = positions.map { UIPointerAccessory.arrow($0) }
+        return style
+    }
+
+    private static func makePlusPointerPath() -> UIBezierPath {
+        let halfArm: CGFloat = 1
+        let halfSpan: CGFloat = 7
+        let path = UIBezierPath()
+        path.move(to: CGPoint(x: -halfArm, y: -halfSpan))
+        path.addLine(to: CGPoint(x: halfArm, y: -halfSpan))
+        path.addLine(to: CGPoint(x: halfArm, y: -halfArm))
+        path.addLine(to: CGPoint(x: halfSpan, y: -halfArm))
+        path.addLine(to: CGPoint(x: halfSpan, y: halfArm))
+        path.addLine(to: CGPoint(x: halfArm, y: halfArm))
+        path.addLine(to: CGPoint(x: halfArm, y: halfSpan))
+        path.addLine(to: CGPoint(x: -halfArm, y: halfSpan))
+        path.addLine(to: CGPoint(x: -halfArm, y: halfArm))
+        path.addLine(to: CGPoint(x: -halfSpan, y: halfArm))
+        path.addLine(to: CGPoint(x: -halfSpan, y: -halfArm))
+        path.addLine(to: CGPoint(x: -halfArm, y: -halfArm))
+        path.close()
+        return path
+    }
+    #else
+    private func invalidatePointerForHiddenOverrideIfNeeded() {}
+    #endif
 
     @objc func handleHover (_ gestureRecognizer: UIHoverGestureRecognizer)
     {
@@ -1963,6 +2293,45 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             frameDriver.markDirty()
         }
     }
+
+    /// Paints all matches of the current search pattern at the same time.
+    ///
+    /// The pattern is the term and the options of the last
+    /// ``findNext(_:options:scrollToResult:)`` or
+    /// ``findPrevious(_:options:scrollToResult:)``. The matches on the visible
+    /// rows are painted with ``searchMatchBackgroundColor``. The current match
+    /// stays as the selection and keeps the selection colors.
+    /// ``clearSearchHighlights()`` and ``clearSearch()`` remove the highlights.
+    /// The default is `false`.
+    ///
+    /// The highlights are found again for the visible rows when the content
+    /// changes. For a line that wraps across more rows than the view shows, a
+    /// match far from the visible rows can be different from the match that
+    /// `findNext` selects.
+    public var highlightsAllSearchMatches: Bool = false {
+        didSet {
+            if highlightsAllSearchMatches != oldValue {
+                frameDriver?.markDirty()
+            }
+        }
+    }
+
+    /// The background color of the matches that ``highlightsAllSearchMatches`` paints.
+    public var searchMatchBackgroundColor: UIColor = UIColor(red: 1, green: 0.84, blue: 0.2, alpha: 1) {
+        didSet {
+            withTerminal { $0.updateFullScreen() }
+            frameDriver?.markDirty()
+        }
+    }
+
+    /// The text color of the matches that ``highlightsAllSearchMatches`` paints,
+    /// or `nil` to keep the color of each cell. The default is black.
+    public var searchMatchForegroundColor: UIColor? = .black {
+        didSet {
+            withTerminal { $0.updateFullScreen() }
+            frameDriver?.markDirty()
+        }
+    }
     
     var _selectionHandleColor: UIColor = UIColor.systemBlue
     /// The color used to render the selection handles
@@ -2056,7 +2425,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
     
     nonisolated func scale (image: UIImage, size: CGSize) -> UIImage {
+        guard image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0,
+              size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0,
+              size.width <= 32_768, size.height <= 32_768 else {
+            return image
+        }
         UIGraphicsBeginImageContext(size)
+        defer { UIGraphicsEndImageContext() }
         
         let srcRatio = image.size.height/image.size.width
         let scaledRatio = size.width/size.height
@@ -2072,14 +2449,29 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
         image.draw (in: dstRect)
         
-        let ret = UIGraphicsGetImageFromCurrentImageContext() ?? image
-        UIGraphicsEndImageContext()
-        return ret
+        return UIGraphicsGetImageFromCurrentImageContext() ?? image
     }
     
     nonisolated func drawImageInStripe (image: TTImage, srcY: CGFloat, width: CGFloat, srcHeight: CGFloat, dstHeight: CGFloat, size: CGSize) -> TTImage? {
-        let srcRect = CGRect(x: 0, y: CGFloat(srcY), width: image.size.width, height: srcHeight)
-        guard let cropCG = image.cgImage?.cropping(to: srcRect) else {
+        guard image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0,
+              srcY.isFinite, width.isFinite, srcHeight.isFinite, dstHeight.isFinite,
+              size.width.isFinite, size.height.isFinite,
+              width > 0, srcHeight > 0, dstHeight > 0,
+              size.width > 0, size.height > 0,
+              size.width <= 32_768, size.height <= 32_768 else {
+            return nil
+        }
+        guard let source = image.cgImage else {
+            return nil
+        }
+        let scaleX = CGFloat(source.width) / image.size.width
+        let scaleY = CGFloat(source.height) / image.size.height
+        let srcRect = CGRect(x: 0,
+                             y: srcY * scaleY,
+                             width: image.size.width * scaleX,
+                             height: srcHeight * scaleY).integral
+        guard let cropCG = source.cropping(to: srcRect) else {
             return nil
         }
         let uicrop = UIImage (cgImage: cropCG)
@@ -2087,6 +2479,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         let destRect = CGRect(x: 0, y: 0, width: width, height: dstHeight)
         
         UIGraphicsBeginImageContextWithOptions(size, false, 0.0)
+        defer { UIGraphicsEndImageContext() }
         guard let ctx = UIGraphicsGetCurrentContext() else {
             return nil
         }
@@ -2095,9 +2488,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
         uicrop.draw(in: destRect)
         
-        let stripe = UIGraphicsGetImageFromCurrentImageContext()
-        UIGraphicsEndImageContext()
-        return stripe
+        return UIGraphicsGetImageFromCurrentImageContext()
     }
 
     func updateScroller ()
@@ -2324,6 +2715,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 #if canImport(MetalKit)
         if useMetalRenderer, let metalView = metalView {
             metalView.frame = bounds
+            if sizeChanged, window != nil, frameDriver?.isVisibilitySuspended != true,
+               bounds.width > 0, bounds.height > 0,
+               let layerView = metalView as? TerminalMetalLayerView {
+                presentResizedFrame(layerView)
+            }
             frameDriver.markDirty()
         } else {
 	    if sizeChanged || originChanged {
@@ -2338,6 +2734,44 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
         lastLayoutBounds = currentBounds
     }
+
+#if canImport(MetalKit)
+    /// Draws the resized layer surface inside the layout's Core Animation
+    /// transaction.
+    ///
+    /// The layer takes its new bounds in this transaction. A frame drawn on
+    /// the render loop instead is presented outside it: until it lands, the
+    /// previous drawable is shown scaled to the new bounds, and during a
+    /// rotation the system holds the transition for it, so the text stays
+    /// stretched for an instant before the rotation moves. `sizeChanged`
+    /// has already run in `processSizeChange` during this layout; the other
+    /// side effects of the frame (scroller, accessibility) run on a later
+    /// main-actor turn.
+    private func presentResizedFrame(_ surface: TerminalMetalLayerView) {
+        withRenderLoopSuspended {
+            // One frame can be in flight, and the renderer drops a frame that
+            // finds it there, which would leave the resize to the loop.
+            guard renderOwner.waitForMetalIdle() else { return }
+            // The drawable size changes here, with no frame acquiring one.
+            surface.layoutIfNeeded()
+            guard let viewState = captureFrameViewState() else { return }
+            // The loop's next frame reads the published state; it must see
+            // the new bounds, not the ones from before the resize.
+            publishFrameViewState(viewState)
+            let prepared = prepareFrame(viewState: viewState)
+            if prepared == nil {
+                guard refreshSnapshotForMetal() else { return }
+            }
+            surface.setPresentsWithTransaction(true)
+            defer { surface.setPresentsWithTransaction(false) }
+            renderOwner.renderMetal()
+            renderOwner.discardPreparedMetalSnapshot()
+            guard let prepared else { return }
+            updateCursorPosition(from: prepared.cursor, rowCount: prepared.cursorRowCount)
+            scheduleDeferredFrameSideEffects(prepared.mainEffects)
+        }
+    }
+#endif
 
     open override var contentOffset: CGPoint {
         didSet {
@@ -2417,9 +2851,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// Whether the delete key has anything to act on.
     ///
     /// `open` rather than `public` because the answer belongs to the embedder: this
-    /// reports the input-session shadow, which is empty at an ordinary shell prompt,
-    /// while `deleteBackward()` — already `open` — sends a backspace in that same state.
-    /// A host that knows its far side always has something to delete can say so.
+    /// reports the input-session shadow: what was typed, or after a delete that emptied it,
+    /// placeholder spaces for the text left of the cursor (`seedTextInputPlaceholder`). It is
+    /// empty at a fresh prompt and at the start of a row, while `deleteBackward()`, already
+    /// `open`, sends a backspace in that same state. A host that knows its far side always
+    /// has something to delete can say so.
     open var hasText: Bool {
         return !textInputStorage.isEmpty
     }
@@ -2483,8 +2919,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         return " "
     }
 
-    private func commitTextInput(_ text: String, applyModifiers: Bool) {
+    func commitTextInput(_ text: String, applyModifiers: Bool) {
+        // Read before the drop: deleting the only typed character, a space, leaves the
+        // placeholder in the buffer, and the drop's reset clears the flag.
         let hadPendingAutoPeriodDelete = pendingAutoPeriodDeleteWasSpace
+        dropTextInputPlaceholder()
         if !isAutoPeriodReplacement(text) {
             pendingAutoPeriodDeleteWasSpace = false
         }
@@ -3071,9 +3510,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             // event so the encoder can report its matching release.
             pendingKittyKeyEvent = nil
         }
-        for _ in 0..<charactersToDelete {
-            sendBackspaceKey()
-        }
+        sendCountedBackspaceKeys(charactersToDelete)
         if kittyEnabled {
             pendingKittyKeyEvent = pendingEvent
             sendKittyTextInput(textToInsert, applyModifiers: applyModifiers)
@@ -3124,8 +3561,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 // text input buffer.  This happens for example when text has been pasted.
                 // In that scenario, we should just send the backspace character to the terminal
                 pendingAutoPeriodDeleteWasSpace = false
-                self.sendBackspaceKey()
+                sendCountedBackspaceKeys(1)
                 uitiLog("deleteBackward() no text to delete, sending backspace")
+                // Only an empty buffer: the cursor can be at its start with text after it
+                // (moved there with the space-bar trackpad).
+                seedTextInputPlaceholder()
                 return
             }
 
@@ -3133,7 +3573,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
             guard let deleteRange = textInputStorage.textInputCharacterRange(beforeUTF16Offset: rangeStartIndex) else {
                 pendingAutoPeriodDeleteWasSpace = false
-                self.sendBackspaceKey()
+                sendCountedBackspaceKeys(1)
                 uitiLog("deleteBackward() no text to delete, sending backspace")
                 endTextInputEdit()
                 return
@@ -3145,7 +3585,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             textInputStorage.removeSubrange(deleteRange)
             rangeStartPosition = TextPosition(offset: rangeStartIndex)
 
-            self.sendBackspaceKey()
+            sendCountedBackspaceKeys(1)
         } else {
             pendingAutoPeriodDeleteWasSpace = false
             beginTextInputEdit()
@@ -3153,18 +3593,16 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             // pressing the backspace, it will delete chunks of text at a time.
             let oldText = textInputStorage[rangeToDelete.fullRange(in: textInputStorage)]
             trackKoreanResyllabificationDeletion(oldText, range: rangeToDelete)
-            let backspaces = oldText.count
-            for _ in 0..<backspaces {
-                self.sendBackspaceKey()
-            }
+            sendCountedBackspaceKeys(oldText.count)
 
             textInputStorage.removeSubrange(rangeToDelete.fullRange(in: textInputStorage))
         }
-        
+
         _markedTextRange = nil
         _selectedTextRange = TextRange(from: rangeStartPosition, to: rangeStartPosition)
 
         endTextInputEdit()
+        seedTextInputPlaceholder()
     }
 
     enum SendData {
@@ -3262,6 +3700,17 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             (terminal.keyboardEnhancementFlags, terminal.applicationCursor)
         }
         let kittyFlags = terminalState.0
+
+        for press in presses {
+            guard let key = press.key else { continue }
+            if key.keyCode == .keyboardLeftShift || key.keyCode == .keyboardRightShift {
+                activeShiftKeys.insert(key.keyCode)
+                if !shiftActive {
+                    shiftActive = true
+                    invalidatePointerForHiddenOverrideIfNeeded()
+                }
+            }
+        }
 
         if _markedTextRange != nil {
             pendingKittyKeyEvent = nil
@@ -3584,11 +4033,18 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             switch key.keyCode {
             case .keyboardLeftGUI, .keyboardRightGUI:
                 activeCommandKeys.remove(key.keyCode)
+            case .keyboardLeftShift, .keyboardRightShift:
+                activeShiftKeys.remove(key.keyCode)
             default:
                 break
             }
         }
         commandActive = !activeCommandKeys.isEmpty
+        let wasShiftActive = shiftActive
+        shiftActive = !activeShiftKeys.isEmpty
+        if shiftActive != wasShiftActive {
+            invalidatePointerForHiddenOverrideIfNeeded()
+        }
         if !commandActive {
             lastReportedLink = nil
             if linkHighlightMode == .hoverWithModifier {
@@ -3639,8 +4095,16 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             if key.keyCode == .keyboardLeftGUI || key.keyCode == .keyboardRightGUI {
                 activeCommandKeys.remove(key.keyCode)
             }
+            if key.keyCode == .keyboardLeftShift || key.keyCode == .keyboardRightShift {
+                activeShiftKeys.remove(key.keyCode)
+            }
         }
         commandActive = !activeCommandKeys.isEmpty
+        let wasShiftActive = shiftActive
+        shiftActive = !activeShiftKeys.isEmpty
+        if shiftActive != wasShiftActive {
+            invalidatePointerForHiddenOverrideIfNeeded()
+        }
         super.pressesCancelled(presses, with: event)
     }
     
@@ -3701,8 +4165,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
-    /// Controls how this view responds to the bell character; `.sound`
-    /// preserves the historical behavior of invoking the delegate's `bell`
+    /// Controls how this view responds to the bell character. The default
+    /// is `.sound`.
+    ///
+    /// For each style but `.none`, the view calls
+    /// ``TerminalViewDelegate/bell(source:style:)``.
     public var bellStyle: BellStyle = .sound {
         didSet {
             bellPolicy.setStyle(bellStyle)
@@ -3715,6 +4182,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// Coalescing channel for idempotent notifications (io-gaps.md G6).
     nonisolated let eventQueue = TerminalEventQueue()
     nonisolated let programStatusState = Locked<[TerminalProgramStatus]>([])
+    nonisolated private let mouseModeState = Locked<Terminal.MouseMode>(.off)
+    nonisolated private let mouseShiftCaptureState = Locked(false)
+    nonisolated private let mousePointerShapeState = Locked<MousePointerShape?>(nil)
+
+    /// The active screen's OSC 22 pointer shape, or nil for the usual pointer.
+    /// This copied read does not take the terminal lock.
+    public var currentMousePointerShape: MousePointerShape? {
+        mousePointerShapeState.withLock { $0 }
+    }
 
     nonisolated open func bell(source: Terminal) {
         // See the macOS view and io-gaps.md G9: push and forget, debounce at
@@ -3730,8 +4206,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             updateScroller()
             refreshProgramScrollGesture()
         case .mouseModeChanged:
-            // iOS has no tracking-area equivalent to update.
-            break
+            #if os(iOS)
+            invalidatePointerForHiddenOverrideIfNeeded()
+            #endif
+        case .mousePointerShapeChanged:
+            #if os(iOS)
+            if #available(iOS 13.4, *) {
+                pointerInteraction?.invalidate()
+            }
+            #endif
         case .bell:
             deliverBell()
         case .programStatusChanged:
@@ -3740,15 +4223,27 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
 
     private func deliverBell () {
+        // The policy drops each bell when the style is `.none`.
         guard bellPolicy.shouldDeliver() else { return }
-        switch bellStyle {
-        case .none: break
-        case .sound: terminalDelegate?.bell(source: self)
-        case .visual: flashVisualBell()
-        case .soundAndVisual:
-            terminalDelegate?.bell(source: self)
+        let style = bellStyle
+        // The delegate comes first and the flash second.
+        terminalDelegate?.bell(source: self, style: style)
+        if style.flashes {
             flashVisualBell()
         }
+    }
+
+    /// Plays the default bell. On iOS, it gives haptic feedback. On visionOS,
+    /// it does nothing.
+    ///
+    /// The default implementation of ``TerminalViewDelegate/bell(source:)``
+    /// calls this method. A delegate that gets a bell and wants the default
+    /// bell also calls it.
+    public func playDefaultBell () {
+        #if os(iOS)
+        let generator = UINotificationFeedbackGenerator()
+        generator.notificationOccurred(.warning)
+        #endif
     }
 
     /// Briefly flashes the view with the foreground color, the "visual bell"
@@ -3816,10 +4311,39 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     
     nonisolated open func mouseModeChanged(source: Terminal) {
         let mouseMode = source.mouseMode
+        mouseModeState.withLock { $0 = mouseMode }
+        mouseShiftCaptureState.withLock { $0 = source.mouseShiftCapture }
+        eventQueue.post(.mouseModeChanged)
         onMain { [weak self] in
             guard let self else { return }
             self.refreshProgramScrollGesture(mouseMode: mouseMode)
         }
+    }
+
+    nonisolated open func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool {
+        #if os(iOS)
+        switch shape {
+        case .hidden, .defaultShape, .text, .verticalText, .crosshair, .cell:
+            return true
+        case .nResize, .eResize, .sResize, .wResize,
+             .neResize, .nwResize, .seResize, .swResize,
+             .ewResize, .nsResize, .neswResize, .nwseResize,
+             .colResize, .rowResize, .move, .allScroll:
+            if #available(iOS 15, *) {
+                return true
+            }
+            return false
+        default:
+            return false
+        }
+        #else
+        return false
+        #endif
+    }
+
+    nonisolated open func mousePointerShapeChanged(source: Terminal) {
+        mousePointerShapeState.withLock { $0 = source.mousePointerShape }
+        eventQueue.post(.mousePointerShapeChanged)
     }
 
     private func refreshProgramScrollGesture(mouseMode: Terminal.MouseMode? = nil) {
@@ -4004,10 +4528,7 @@ extension TerminalViewDelegate {
 
     public func bell (source: TerminalView)
     {
-        #if os(iOS)
-        let generator = UINotificationFeedbackGenerator()
-        generator.notificationOccurred(.warning)
-        #endif
+        source.playDefaultBell()
     }
     
     public func iTermContent (source: TerminalView, content: ArraySlice<UInt8>) {

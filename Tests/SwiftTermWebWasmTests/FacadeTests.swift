@@ -204,6 +204,86 @@ final class FacadeTests: XCTestCase {
         }
         for type: UInt8 in [5, 6, 8, 9, 10, 14] { XCTAssertTrue(types.contains(type), "Missing event \(type)") }
     }
+    private func mouseModeEvents(_ entry: TerminalEntry) -> [[UInt32]] {
+        var events: [[UInt32]] = []
+        while !entry.host.events.first.isEmpty {
+            let bytes = entry.host.events.first
+            if bytes[0] == 14 { events.append([word(bytes, 16), word(bytes, 20)]) }
+            entry.host.events.consume()
+        }
+        return events
+    }
+    func testMouseModeEventOnlyWhenTheModeOrShiftCaptureChanges() {
+        let handle = terminalCreate(8, 2, 0)
+        defer { _ = terminalDestroy(handle) }
+        let entry = WasmRuntime.shared.handles.get(handle)!
+        _ = mouseModeEvents(entry)
+        XCTAssertEqual(feed(handle, "\u{1b}[?1002h\u{1b}[?1002h\u{1b}[>1s\u{1b}[>1s\u{1b}[>0s\u{1b}[?1002l"), 0)
+        XCTAssertEqual(mouseModeEvents(entry), [[3, 0], [3, 1], [3, 0], [0, 0]])
+    }
+    func testResetSendsTheMouseModeAfterADroppedEvent() {
+        let handle = terminalCreate(8, 2, 0)
+        defer { _ = terminalDestroy(handle) }
+        let entry = WasmRuntime.shared.handles.get(handle)!
+        _ = mouseModeEvents(entry)
+        XCTAssertEqual(feed(handle, "\u{1b}[?1002h"), 0)
+        XCTAssertEqual(mouseModeEvents(entry), [[3, 0]])
+        XCTAssertTrue(entry.host.events.append(type: 2, payload: [UInt8](repeating: 0, count: ABI.maximumQueue - 16)))
+        _ = feed(handle, "\u{1b}[?1002l")
+        XCTAssertTrue(entry.host.queueFailure)
+        XCTAssertEqual(mouseModeEvents(entry), [])
+        XCTAssertEqual(terminalReset(handle), 0)
+        XCTAssertEqual(mouseModeEvents(entry), [[0, 0]])
+        XCTAssertEqual(terminalReset(handle), 0)
+        XCTAssertEqual(mouseModeEvents(entry), [[0, 0]])
+    }
+    func testResetWithShiftCaptureSendsOneMouseModeEvent() {
+        let handle = terminalCreate(8, 2, 0)
+        defer { _ = terminalDestroy(handle) }
+        let entry = WasmRuntime.shared.handles.get(handle)!
+        _ = mouseModeEvents(entry)
+        XCTAssertEqual(feed(handle, "\u{1b}[?1002h\u{1b}[>1s"), 0)
+        XCTAssertEqual(mouseModeEvents(entry), [[3, 0], [3, 1]])
+        XCTAssertEqual(terminalReset(handle), 0)
+        XCTAssertEqual(mouseModeEvents(entry), [[0, 0]])
+        XCTAssertEqual(feed(handle, "\u{1b}[?1002h\u{1b}[>1s"), 0)
+        XCTAssertEqual(mouseModeEvents(entry), [[3, 0], [3, 1]])
+        XCTAssertEqual(feed(handle, "\u{1b}c"), 0)
+        XCTAssertEqual(mouseModeEvents(entry), [[0, 0]])
+    }
+    private func pointerShapeEvents(_ entry: TerminalEntry) -> [String] {
+        var events: [String] = []
+        while !entry.host.events.first.isEmpty {
+            let bytes = entry.host.events.first
+            if bytes[0] == 15 {
+                events.append(String(decoding: bytes.dropFirst(16), as: UTF8.self))
+            }
+            entry.host.events.consume()
+        }
+        return events
+    }
+    func testPointerShapeEventSupportDeduplicationAndReset() {
+        let handle = terminalCreate(8, 2, 0)
+        defer { _ = terminalDestroy(handle) }
+        let entry = WasmRuntime.shared.handles.get(handle)!
+        _ = pointerShapeEvents(entry)
+
+        // All 35 shapes are supported.
+        let query = "\u{1b}]22;?" + MousePointerShape.allCases.map(\.rawValue).joined(separator: ",") + "\u{1b}\\"
+        XCTAssertEqual(feed(handle, query), 0)
+        let expectedReply = "\u{1b}]22;" + Array(repeating: "1", count: 35).joined(separator: ",") + "\u{1b}\\"
+        XCTAssertEqual(String(decoding: entry.host.output.bytes, as: UTF8.self), expectedReply)
+        _ = entry.host.output.consume(entry.host.output.count)
+
+        // Kind 15 emits on change, deduplicates identical shapes, and emits "" on reset.
+        XCTAssertEqual(feed(handle, "\u{1b}]22;zoom-in\u{1b}\\\u{1b}]22;zoom-in\u{1b}\\\u{1b}]22;>none\u{1b}\\\u{1b}]22;<\u{1b}\\"), 0)
+        XCTAssertEqual(pointerShapeEvents(entry), ["zoom-in", "none", "zoom-in"])
+
+        XCTAssertEqual(terminalReset(handle), 0)
+        XCTAssertEqual(pointerShapeEvents(entry), [""])
+        XCTAssertEqual(feed(handle, "\u{1b}]22;pointer\u{1b}\\"), 0)
+        XCTAssertEqual(pointerShapeEvents(entry), ["pointer"])
+    }
     func testTimeoutQueueFailureStillAdvancesRevision() {
         let handle = terminalCreate(8, 2, 0)
         defer { _ = terminalDestroy(handle) }

@@ -125,8 +125,34 @@ public protocol TerminalViewDelegate: AnyObject {
     
     /**
      * This method will be invoked when the host beeps.
+     *
+     * The default implementation of ``bell(source:style:)`` calls this method
+     * for the `.sound` and `.soundAndVisual` bell styles. The default
+     * implementation of this method calls `TerminalView.playDefaultBell()`.
      */
     func bell (source: TerminalView)
+
+    /// Tells the delegate that the view delivered a bell (BEL). It runs on
+    /// the main actor.
+    ///
+    /// The view calls this method for the `.sound`, `.visual` and
+    /// `.soundAndVisual` bell styles. It does not call it for `.none`.
+    ///
+    /// The delegate plays the sound. The view does not. The default
+    /// implementation calls ``bell(source:)`` if `style.playsSound` is true.
+    /// A delegate that implements this method and wants the default sound
+    /// calls `source.playDefaultBell()`.
+    ///
+    /// If `style.flashes` is true, the view flashes after this call.
+    ///
+    /// The view drops a bell that comes less than 100 ms after the last
+    /// delivered bell. A burst of BEL characters thus gives one call. Do not
+    /// use the number of calls as a count of BEL characters.
+    ///
+    /// - Parameters:
+    ///   - source: The view that rang the bell.
+    ///   - style: The bell style of the view. It is never `.none`.
+    func bell (source: TerminalView, style: BellStyle)
     
     /**
      * This method is invoked when the client application has issued a OSC 52
@@ -212,9 +238,83 @@ public protocol TerminalViewDelegate: AnyObject {
     /// Updates can be combined before delivery. Text is untrusted plain text.
     func programStatusChanged(source: TerminalView, records: [TerminalProgramStatus])
 
+    /// Tells the host that the user completed a selection gesture.
+    ///
+    /// The view calls this once at the end of a gesture that left a selection
+    /// that is not empty: a drag, a word or line selection, a selection
+    /// extension, or the Select All command. The view does not call it during
+    /// the drag, and does not call it for selections that the program, the
+    /// search functions or the host API make.
+    ///
+    /// Each click of a multiple click is a gesture, and the view does not
+    /// wait for a possible subsequent click. Thus a triple-click gives two
+    /// calls: one for the word after the second click, and one for the row
+    /// after the third click.
+    ///
+    /// Use ``TerminalView/getSelection()`` to get the text. The call occurs
+    /// with any value of ``TerminalView/copyOnSelect``, thus a host can keep
+    /// that property at ``CopyOnSelectMode/off`` and apply its own policy here.
+    ///
+    /// The default implementation does nothing.
+    func selectionFinished(source: TerminalView)
+
+    /**
+     * Invoked every time the terminal view handles an OSC 9;4 progress report, with the
+     * report it just applied to the progress bar.
+     *
+     * The bar draws the progress itself; this callback exists for hosts that also want to
+     * know whether the session is busy — a launcher that shows a spinner next to the tab,
+     * an editor that holds back input until the command finishes. The view keeps its own
+     * state, so an implementation only has to mirror what it is told.
+     *
+     * `set` and `indeterminate` mean the application is working. `error` and `pause` keep
+     * the report live too: the work stopped on a failure, or is paused, so a host that shows
+     * the session as busy should treat them as their own states rather than as work in
+     * progress. Like every live report, they end when the application removes them or when
+     * the silence timer (``TerminalView/progressReportTimeout``) runs out; with the default
+     * timeout, a failure the application leaves up turns into a `remove` after 15 seconds.
+     *
+     * Every live report is followed by exactly one `remove`: from the application, from the
+     * silence timer (``TerminalView/progressReportTimeout``), from the process exiting, or
+     * from the view closing; the last three arrive as a synthetic ``Terminal/ProgressReport``
+     * with the ``Terminal/ProgressReportState/remove`` state. A host that runs its own session
+     * ends a live report with ``TerminalView/endProgressReport()`` when that session ends. A `remove` the application sends
+     * with no report live is not passed on, and nothing is reported once the view closes. A
+     * delegate attached while a report is live reads it from
+     * ``TerminalView/currentProgressReport``.
+     *
+     * The default implementation does nothing.
+     */
+    func progressReport (source: TerminalView, report: Terminal.ProgressReport)
+
+    /**
+     * Invoked when the client application posts a desktop notification with OSC 777
+     * (`ESC ] 777 ; notify ; title ; body BEL`) or with iTerm2's OSC 9
+     * (`ESC ] 9 ; body BEL`), which has no title and arrives with an empty one. An OSC 9
+     * payload that is a number, alone or before a semicolon, is one of ConEmu's commands, not a
+     * notification.
+     *
+     * SwiftTerm never posts a notification itself: what the host does with one — a banner,
+     * a badge, an entry in its own inbox, nothing at all — is the host's policy.
+     *
+     * The title and body are untrusted plain text, passed on verbatim, one call for each
+     * sequence: any program that writes to the terminal can send them, including a remote one
+     * over SSH or a file being printed with `cat`. Do not present them as if they came from
+     * the system, and expect them in bursts.
+     *
+     * The default implementation does nothing.
+     */
+    func notification (source: TerminalView, title: String, body: String)
 }
 
 public extension TerminalViewDelegate {
+    func bell (source: TerminalView, style: BellStyle) {
+        if style.playsSound {
+            bell (source: source)
+        }
+    }
+
+    func selectionFinished(source: TerminalView) {}
     func programStatusChanged(source: TerminalView, records: [TerminalProgramStatus]) {}
 }
 #endif

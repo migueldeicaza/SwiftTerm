@@ -330,6 +330,23 @@ struct TerminalLinkOpeningTests {
         await waitUntil { opened.count == 1 }
     }
 
+    @Test func policyCheckWhileTheTerminalLockIsHeldAnswersAtOnce() throws {
+        let view = TerminalView(frame: .zero)
+        let delegate = Delegate()
+        view.terminalDelegate = delegate
+        defer { withExtendedLifetime(delegate) {} }
+        view.activateLink("https://example.com", params: [:], isExplicit: true)
+        let request = try #require(delegate.requests.first)
+        let allowed = view.terminal.terminalLock.withLock {
+            request.isAllowedByDefaultPolicy()
+        }
+        #expect(allowed)
+        let missing = view.terminal.terminalLock.withLock {
+            request.isAllowedByDefaultPolicy("file:///no/such/file.txt")
+        }
+        #expect(!missing)
+    }
+
     @Test func detectedRelativePathResolvesAgainstTheShellDirectory() throws {
         let (directory, file) = try makeTemporaryFile()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -391,6 +408,56 @@ struct TerminalLinkOpeningTests {
         } open: { opened.append($0) }
         await waitUntil { alerts == 1 }
         #expect(opened.isEmpty)
+    }
+
+    @Test func defaultPolicyCheckMatchesLinkOpeningDecisions() throws {
+        let (directory, file) = try makeTemporaryFile()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let missing = directory.appendingPathComponent("missing.txt")
+
+        #expect(TerminalLinkRequest(link: "https://example.com", params: [:], isExplicit: true).isAllowedByDefaultPolicy())
+        #expect(TerminalLinkRequest(link: "https://example.com", params: [:], isExplicit: false).isAllowedByDefaultPolicy())
+        #expect(TerminalLinkRequest(link: "ssh://example.com", params: [:], isExplicit: true).isAllowedByDefaultPolicy())
+        #expect(TerminalLinkRequest(link: file.absoluteString, params: [:], isExplicit: true).isAllowedByDefaultPolicy())
+        #expect(TerminalLinkRequest(link: file.path, params: [:], isExplicit: false).isAllowedByDefaultPolicy())
+
+        #expect(!TerminalLinkRequest(link: file.path, params: [:], isExplicit: true).isAllowedByDefaultPolicy())
+        #expect(!TerminalLinkRequest(link: missing.absoluteString, params: [:], isExplicit: true).isAllowedByDefaultPolicy())
+        #expect(!TerminalLinkRequest(link: "file:///System/Applications/Calculator.app", params: [:], isExplicit: true).isAllowedByDefaultPolicy())
+        #expect(!TerminalLinkRequest(link: "https:///no-host", params: [:], isExplicit: true).isAllowedByDefaultPolicy())
+        #expect(!TerminalLinkRequest(link: "", params: [:], isExplicit: true).isAllowedByDefaultPolicy())
+    }
+
+    @Test func requestPolicyCheckHonorsViewShellDirectoryRemoteHostAndOsc8Gate() throws {
+        let (directory, file) = try makeTemporaryFile()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let view = TerminalView(frame: .zero)
+        let delegate = Delegate()
+        view.terminalDelegate = delegate
+        defer { withExtendedLifetime(delegate) {} }
+
+        // Local OSC 7 directory with resolvesLinksAgainstShellDirectory enabled:
+        // a detected relative path is allowed by the view's policy.
+        view.resolvesLinksAgainstShellDirectory = true
+        view.feed(text: "\u{1b}]7;file://\(directory.path)\u{07}")
+        view.activateLink("main.txt:12", params: [:], isExplicit: false)
+        let localRequest = try #require(delegate.requests.last)
+        #expect(localRequest.isAllowedByDefaultPolicy())
+        #expect(!localRequest.isAllowedByDefaultPolicy("missing.txt:12"))
+
+        // Remote host in OSC 7 blocks even an existing local path.
+        view.feed(text: "\u{1b}]7;file://remote.example.com\(directory.path)\u{07}")
+        view.activateLink(file.path, params: [:], isExplicit: false)
+        let remoteRequest = try #require(delegate.requests.last)
+        #expect(!remoteRequest.isAllowedByDefaultPolicy())
+
+        // Disabling OSC 8 hyperlinks after creating the request causes the check to deny it.
+        view.activateLink("https://example.com", params: [:], isExplicit: true)
+        let osc8Request = try #require(delegate.requests.last)
+        #expect(osc8Request.isAllowedByDefaultPolicy())
+        view.enableOsc8Hyperlinks = false
+        #expect(!osc8Request.isAllowedByDefaultPolicy())
     }
 }
 
