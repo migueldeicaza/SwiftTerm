@@ -1263,12 +1263,17 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
 
         guard isFirstResponder else {
-            focusTap = nil
-            if !(allowMouseReporting && withTerminal({ $0.mouseMode.sendButtonPress() })),
-               let timestamp = (gestureRecognizer as? TerminalTapGestureRecognizer)?.firstTouchTimestamp {
+            let point = gestureRecognizer.location(in: self)
+            let timestamp = (gestureRecognizer as? TerminalTapGestureRecognizer)?.firstTouchTimestamp
+            focusTap = withTerminal { terminal in
+                guard let timestamp, !(allowMouseReporting && terminal.mouseMode.sendButtonPress()) else { return nil }
                 // The host can scroll the buffer as soon as the keyboard starts to show.
-                let buffer = withTerminal { ObjectIdentifier($0.displayBuffer) }
-                focusTap = (timestamp, buffer, tapHit)
+                let position = calculateTapHitLocked(point: point).grid
+                let buffer = terminal.displayBuffer
+                guard position.row < buffer.lines.count else { return nil }
+                let line = buffer.lines[position.row]
+                return FocusTap(timestamp: timestamp, position: position, columns: buffer.cols,
+                                line: line, recycleGeneration: line.recycleGeneration)
             }
             if !becomeFirstResponder() { focusTap = nil }
             return
@@ -1327,12 +1332,23 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// Uses the original buffer position only for the sequence that began by focusing.
     private func selectionTapHit(_ gestureRecognizer: UITapGestureRecognizer) -> Position {
         defer { focusTap = nil }
-        if let focusTap,
-           (gestureRecognizer as? TerminalTapGestureRecognizer)?.firstTouchTimestamp == focusTap.timestamp,
-           withTerminal({ ObjectIdentifier($0.displayBuffer) }) == focusTap.buffer {
-            return focusTap.position
+        let point = gestureRecognizer.location(in: self)
+        let timestamp = (gestureRecognizer as? TerminalTapGestureRecognizer)?.firstTouchTimestamp
+        return withTerminal { terminal in
+            let buffer = terminal.displayBuffer
+            if let focusTap, timestamp == focusTap.timestamp, let line = focusTap.line,
+               line.recycleGeneration == focusTap.recycleGeneration, buffer.cols == focusTap.columns {
+                let original = focusTap.position
+                if original.row < buffer.lines.count, buffer.lines[original.row] === line {
+                    return original
+                }
+                // A full scrollback can trim old rows during a height-only resize.
+                if let row = buffer.absoluteRow(of: line) {
+                    return Position(col: original.col, row: row)
+                }
+            }
+            return calculateTapHitLocked(point: point).grid
         }
-        return calculateTapHit(gesture: gestureRecognizer).grid
     }
 
     @objc func doubleTap (_ gestureRecognizer: UITapGestureRecognizer)
@@ -4501,7 +4517,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     private var pointerScrollDelegate: PointerScrollGestureDelegate?
     private var singleTapDelegate: SingleTapGestureDelegate?
     /// First tap's buffer position before its focus action can resize the terminal.
-    private var focusTap: (timestamp: TimeInterval, buffer: ObjectIdentifier, position: Position)?
+    private var focusTap: FocusTap?
+
+    private struct FocusTap {
+        let timestamp: TimeInterval
+        let position: Position
+        let columns: Int
+        weak var line: BufferLine?
+        let recycleGeneration: UInt64
+    }
 }
 
 @MainActor

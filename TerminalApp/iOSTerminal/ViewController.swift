@@ -81,9 +81,8 @@ private final class PointerTestViewController: UIViewController, TerminalViewDel
     private let testsTapSelection = ProcessInfo.processInfo.arguments.contains("--tap-selection-test")
     private let tapTarget = UILabel()
     private let keyboardPrewarmField = UITextField()
-    private let tapSelectionBottomInset: CGFloat = 180
+    private var tapSelectionBottomInset: CGFloat = 0
     private var terminalBottom: NSLayoutConstraint!
-    private var keyboardWarmed = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -130,7 +129,6 @@ private final class PointerTestViewController: UIViewController, TerminalViewDel
         terminalBottom = terminalView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)
         if testsTapSelection {
             // The accessibility target stays at the same screen position when the host shrinks.
-            terminalBottom.constant = -tapSelectionBottomInset
             tapTarget.text = "Tap selection target"
             tapTarget.textColor = .clear
             tapTarget.isUserInteractionEnabled = true
@@ -144,7 +142,7 @@ private final class PointerTestViewController: UIViewController, TerminalViewDel
             let center = NotificationCenter.default
             center.addObserver(self, selector: #selector(shrinkForKeyboard),
                                name: UIResponder.keyboardWillShowNotification, object: nil)
-            center.addObserver(self, selector: #selector(dismissPrewarmedKeyboard),
+            center.addObserver(self, selector: #selector(dismissPrewarmedKeyboard(_:)),
                                name: UIResponder.keyboardDidShowNotification, object: nil)
             center.addObserver(self, selector: #selector(armTapSelectionTest),
                                name: UIResponder.keyboardDidHideNotification, object: nil)
@@ -171,46 +169,60 @@ private final class PointerTestViewController: UIViewController, TerminalViewDel
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        if testsTapSelection && !didPopulate {
-            didPopulate = true
-            modeControl.selectedSegmentIndex = 0
-            modeChanged()
-            let dimensions = terminalView.terminalDimensions
-            let grid = terminalView.getOptimalFrameSize()
-            let cell = CGSize(width: grid.width / CGFloat(dimensions.cols),
-                              height: grid.height / CGFloat(dimensions.rows))
-            let row = dimensions.rows - 6
-            // Keep the cursor at the bottom so shrinking scrolls the original row away
-            // from the fixed tap position without moving that point outside the view.
-            let lines = (0..<dimensions.rows).map { $0 == row ? "target first tap" : "other\($0) different row" }
-            terminalView.feed(text: lines.joined(separator: "\r\n"))
-            terminalView.scrollTo(row: Int.max)
-            tapTarget.frame = CGRect(x: cell.width * 2,
-                                     y: terminalView.bounds.minY + CGFloat(row) * cell.height,
-                                     width: cell.width * 3, height: cell.height)
-            keyboardPrewarmField.becomeFirstResponder()
-            Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
-                if let self {
-                    MainActor.assumeIsolated { self.readSelection() }
-                } else {
-                    timer.invalidate()
-                }
-            }
-        }
+        if testsTapSelection && !didPopulate { keyboardPrewarmField.becomeFirstResponder() }
     }
 
-    @objc private func dismissPrewarmedKeyboard() {
-        guard !keyboardWarmed else { return }
+    @objc private func dismissPrewarmedKeyboard(_ notification: Notification) {
+        guard keyboardPrewarmField.isFirstResponder,
+              let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+              let screen = view.window?.screen else { return }
+        // Leave room for the system keyboard so the second and third taps still hit the terminal.
+        let keyboardTop = view.convert(frame, from: screen.coordinateSpace).minY
+        let bottom = view.safeAreaLayoutGuide.layoutFrame.maxY
+        tapSelectionBottomInset = max(0, bottom - keyboardTop)
         keyboardPrewarmField.resignFirstResponder()
     }
 
     @objc private func armTapSelectionTest() {
-        guard !keyboardPrewarmField.isFirstResponder else { return }
-        keyboardWarmed = true
+        guard !keyboardPrewarmField.isFirstResponder, !didPopulate else { return }
+        didPopulate = true
+        terminalBottom.constant = -tapSelectionBottomInset
+        view.layoutIfNeeded()
+        populateTapSelectionTest()
+    }
+
+    private func populateTapSelectionTest() {
+        modeControl.selectedSegmentIndex = 0
+        modeChanged()
+        let dimensions = terminalView.terminalDimensions
+        guard dimensions.rows >= 6, dimensions.cols > 0 else { return }
+        let grid = terminalView.getOptimalFrameSize()
+        let cell = CGSize(width: grid.width / CGFloat(dimensions.cols),
+                          height: grid.height / CGFloat(dimensions.rows))
+        let row = dimensions.rows - 6
+        // Fill scrollback so reducing the viewport also trims the oldest buffer rows.
+        // The tap location stays inside the view after shrinking by four rows.
+        let scrollbackRows = 8
+        terminalView.changeScrollback(scrollbackRows)
+        let lines = (0..<(scrollbackRows + dimensions.rows)).map {
+            $0 == scrollbackRows + row ? "target first tap" : "other\($0) different row"
+        }
+        terminalView.feed(text: lines.joined(separator: "\r\n"))
+        terminalView.scrollTo(row: Int.max)
+        tapTarget.frame = CGRect(x: cell.width * 2,
+                                 y: terminalView.bounds.minY + CGFloat(row) * cell.height,
+                                 width: cell.width * 3, height: cell.height)
+        Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
+            if let self {
+                MainActor.assumeIsolated { self.readSelection() }
+            } else {
+                timer.invalidate()
+            }
+        }
     }
 
     @objc private func shrinkForKeyboard() {
-        guard keyboardWarmed, terminalView.isFirstResponder else { return }
+        guard didPopulate, terminalView.isFirstResponder else { return }
         let rowHeight = terminalView.getOptimalFrameSize().height / CGFloat(terminalView.terminalDimensions.rows)
         let targetInHost = terminalView.convert(tapTarget.frame, to: view)
         terminalBottom.constant = -tapSelectionBottomInset - rowHeight * 4
@@ -220,7 +232,6 @@ private final class PointerTestViewController: UIViewController, TerminalViewDel
     }
 
     private func readSelection() {
-        guard keyboardWarmed else { return }
         let selection = terminalView.getSelection() ?? "none"
         let result = "\(terminalBottom.constant < -tapSelectionBottomInset ? "Shrunk" : "Full"): \(selection.trimmingCharacters(in: .whitespacesAndNewlines))"
         if countLabel.text != result { countLabel.text = result }

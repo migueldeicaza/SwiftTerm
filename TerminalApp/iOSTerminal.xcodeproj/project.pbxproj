@@ -434,6 +434,19 @@
 			};
 			name = Debug;
 		};
+		865AF001A9C94C5B8200000A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.tirania.SwiftTerm.iosSampleApp.UITests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = iOSTerminal;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -457,7 +470,10 @@
 		};
 		865AF001A9C94C5B82000009 /* Build configuration list for PBXNativeTarget "iOSTerminalUITests" */ = {
 			isa = XCConfigurationList;
-			buildConfigurations = (865AF001A9C94C5B82000008 /* Debug */,);
+			buildConfigurations = (
+				865AF001A9C94C5B82000008 /* Debug */,
+				865AF001A9C94C5B8200000A /* Release */,
+			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
