@@ -191,6 +191,25 @@ Link activation is also gated by `linkHighlightMode`. The reporting mode chooses
 how links are discovered during tracking, while highlight mode decides whether a
 click/tap is allowed to open the link.
 
+### Underlining Detected Links
+
+With `linkHighlightMode` set to `.always` or `.alwaysWithModifier`, only
+explicit links are underlined. Set `underlineDetectedLinks` to `true` to also
+underline the URLs that SwiftTerm detects in the text. This is useful on touch
+devices, where the hover modes cannot show a link:
+
+```swift
+terminalView.linkHighlightMode = .always
+terminalView.underlineDetectedLinks = true
+```
+
+With `.alwaysWithModifier`, the URLs are underlined only while the modifier
+key is pressed. The `.hover` and `.hoverWithModifier` modes ignore the
+property. Only URLs that start with a scheme, such as `https://`, are
+underlined; detected file paths are not. A click or tap that follows the
+highlight mode rules opens an underlined URL. `linkColor` and
+`linkUnderlineColor` apply to these URLs too. The default is `false`.
+
 ### Touch Link Activation (iOS and visionOS)
 
 A finger cannot hover, so the `linkHighlightMode` rules apply only to pointer

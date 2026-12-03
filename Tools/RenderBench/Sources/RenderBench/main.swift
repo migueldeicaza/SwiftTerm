@@ -7,8 +7,8 @@
 //  byte-identical input and their profiles are directly comparable.
 //
 //  Usage:
-//    RenderBench [--metal] [--seconds N]
-//                [--scenario dense|medium|scroll|arabic|arabic-line|stalled-frame]
+//    RenderBench [--metal] [--seconds N] [--underline-links]
+//                [--scenario dense|medium|links|scroll|arabic|arabic-line|stalled-frame]
 //    RenderBench [--metal] [--seconds N] --vtebench NAME|all
 //    RenderBench --list-vtebench
 //
@@ -16,11 +16,17 @@
 //    dense   every cell gets its own truecolor foreground and background
 //            (vtebench dense_cells shape: many one-cell attribute runs)
 //    medium  a color change every 8 cells (longer runs, fewer segments)
+//    links   every row is full of URLs that change on each frame (the worst
+//            case for --underline-links: each row is searched and has links)
 //    scroll  plain ASCII lines that scroll the screen
 //    arabic  scrolling Arabic words (exercises the BiDi shaping path)
 //    stalled-frame
 //            hold the Metal frame permit before the first draw, then feed
 //            terminal output. The pane stays black while the model changes.
+//
+//  --underline-links sets linkHighlightMode to .always and
+//  underlineDetectedLinks to true, so each frame also searches the changed
+//  lines for URLs. Without it the view keeps its defaults.
 //
 //  Profile it with Instruments:
 //    swift build -c release
@@ -34,13 +40,15 @@ import VTEBenchWorkloads
 import os
 
 let usage = """
-    usage: RenderBench [--metal] [--seconds N] [--scenario dense|medium|scroll|arabic|arabic-line|stalled-frame]
+    usage: RenderBench [--metal] [--seconds N] [--underline-links]
+                       [--scenario dense|medium|links|scroll|arabic|arabic-line|stalled-frame]
            RenderBench [--metal] [--seconds N] --vtebench NAME|all
            RenderBench --list-vtebench
     """
 
 var seconds = 15.0
 var useMetal = false
+var underlineLinks = false
 var scenario = "dense"
 var scenarioWasSpecified = false
 var vteBenchSelection: String?
@@ -51,6 +59,8 @@ while let argument = argIterator.next() {
     switch argument {
     case "--metal":
         useMetal = true
+    case "--underline-links":
+        underlineLinks = true
     case "--seconds":
         guard let value = argIterator.next(), !value.hasPrefix("--"),
               let parsedSeconds = Double(value), parsedSeconds.isFinite,
@@ -88,7 +98,7 @@ guard seconds.isFinite, seconds > 0 else {
     print("--seconds must be greater than zero")
     exit(1)
 }
-guard ["dense", "medium", "scroll", "arabic", "arabic-line", "stalled-frame"].contains(scenario) else {
+guard ["dense", "medium", "links", "scroll", "arabic", "arabic-line", "stalled-frame"].contains(scenario) else {
     print("unknown scenario: \(scenario)")
     exit(1)
 }
@@ -176,6 +186,8 @@ final class FrameSource {
             return coloredFrame(cols: cols, rows: rows, runLength: 1)
         case "medium":
             return coloredFrame(cols: cols, rows: rows, runLength: 8)
+        case "links":
+            return linkFrame(cols: cols, rows: rows)
         case "scroll":
             return scrollChunk(cols: cols, rows: rows)
         case "arabic-line":
@@ -205,6 +217,21 @@ final class FrameSource {
                 }
                 col += runLength
             }
+        }
+        return out
+    }
+
+    /// One full screen addressed row by row; every row is full of URLs, and
+    /// each frame has other URLs.
+    private func linkFrame(cols: Int, rows: Int) -> [UInt8] {
+        var out: [UInt8] = []
+        out.reserveCapacity(rows * (cols + 8))
+        for row in 1...rows {
+            var line = ""
+            while line.count < cols {
+                line += "https://ex.io/\(rng.below(100_000)) "
+            }
+            out.append(contentsOf: Array("\u{1b}[\(row);1H\(line.prefix(cols))".utf8))
         }
         return out
     }
@@ -293,6 +320,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.title = "RenderBench: \(runName)\(useMetal ? " (Metal)" : " (CG)")"
         terminalView = TerminalView(frame: window.contentView!.bounds)
         terminalView.terminalDelegate = terminalViewDelegate
+        if underlineLinks {
+            terminalView.linkHighlightMode = .always
+            terminalView.underlineDetectedLinks = true
+        }
         window.contentView!.addSubview(terminalView)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -309,7 +340,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if selectedVTEBenchWorkloads.isEmpty {
             let dimensions = terminalView.terminalDimensions
             print("renderer=\(rendererName) scenario=\(scenario) " +
-                  "cols=\(dimensions.cols) rows=\(dimensions.rows) seconds=\(seconds)")
+                  "cols=\(dimensions.cols) rows=\(dimensions.rows) seconds=\(seconds)" +
+                  (underlineLinks ? " underline-links" : ""))
             if scenario == "stalled-frame" {
                 print("FAULT ACTIVE: the Metal frame permit is held before the first draw.")
                 print("EXPECTED: the pane stays black while the terminal accepts synthetic output.")
