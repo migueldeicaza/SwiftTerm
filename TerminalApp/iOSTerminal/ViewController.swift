@@ -210,7 +210,7 @@ private final class PointerTestViewController: UIViewController, TerminalViewDel
         terminalView.feed(text: lines.joined(separator: "\r\n"))
         terminalView.scrollTo(row: Int.max)
         tapTarget.frame = CGRect(x: cell.width * 2,
-                                 y: terminalView.bounds.minY + CGFloat(row) * cell.height,
+                                 y: CGFloat(scrollbackRows + row) * cell.height,
                                  width: cell.width * 3, height: cell.height)
         Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
             if let self {
