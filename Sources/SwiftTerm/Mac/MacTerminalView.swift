@@ -3069,6 +3069,14 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     ///
     /// The background is mapped the way the renderer fills cells: bold never
     /// brightens it, only the foreground.
+    ///
+    /// TUIs that hide the hardware cursor and draw their own (Claude Code, for
+    /// one) toggle reverse video on the single character under the caret. That
+    /// character is the cursor, not the row. The TUI draws it by toggling the
+    /// row's own colors, so the overlay toggles reverse video back before it
+    /// reads the cell. This applies only while the hardware cursor is hidden,
+    /// and only when the cells on both sides of the character have the other
+    /// reverse-video state, so a longer reversed run keeps its colors.
     private func markedTextColorsAtCaret() -> (foreground: NSColor, background: NSColor) {
         withTerminal { terminal in
             let buffer = terminal.displayBuffer
@@ -3076,9 +3084,22 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             guard row >= 0, row < buffer.lines.count, buffer.x >= 0, buffer.x < buffer.cols else {
                 return (effectiveNativeForegroundColor, effectiveNativeBackgroundColor)
             }
-            let attribute = buffer.lines[row][buffer.x].attribute
+            let line = buffer.lines[row]
+            let cell = line[buffer.x]
+            let attribute = cell.attribute
+            let isInverse = attribute.style.contains(.inverse)
+            var isDrawnCursor = false
+            if terminal.cursorHidden {
+                // A wide character's second column (width 0) belongs to its first.
+                let start = cell.width == 0 && buffer.x > 0 ? buffer.x - 1 : buffer.x
+                let end = start + max(1, Int(line[start].width))
+                let neighbors = [start - 1, end].filter { $0 >= 0 && $0 < buffer.cols }
+                isDrawnCursor = !neighbors.isEmpty && neighbors.allSatisfy {
+                    line[$0].attribute.style.contains(.inverse) != isInverse
+                }
+            }
             let isBold = attribute.style.contains(.bold)
-            guard attribute.style.contains(.inverse) else {
+            guard isInverse != isDrawnCursor else {
                 return (effectiveNativeForegroundColor,
                         mapColor(color: attribute.bg, isFg: false, isBold: false, useBrightColors: useBrightColors))
             }
