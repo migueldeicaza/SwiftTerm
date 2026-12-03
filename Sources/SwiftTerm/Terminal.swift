@@ -1694,6 +1694,14 @@ open class Terminal {
             defer { bytes = [] }
             return bytes
         }
+
+        mutating func restore(_ restoredBytes: [UInt8]?) {
+            if let restoredBytes, restoredBytes.count <= limit {
+                bytes = restoredBytes
+            } else {
+                bytes = nil
+            }
+        }
     }
 
     // DCS + q Pt ST
@@ -1738,6 +1746,10 @@ open class Terminal {
         func put (data: ArraySlice<UInt8>)
         {
             payload.append (data)
+        }
+
+        func restorePayload(_ bytes: [UInt8]?) {
+            payload.restore(bytes)
         }
 
         func unhook ()
@@ -1865,6 +1877,10 @@ open class Terminal {
         func put (data : ArraySlice<UInt8>)
         {
             payload.append (data)
+        }
+
+        func restorePayload(_ bytes: [UInt8]?) {
+            payload.restore(bytes)
         }
         
         func unhook ()
@@ -10871,3 +10887,988 @@ public extension TerminalDelegate {
     func createImage (source: Terminal, data: TerminalData, width: ImageSizeRequest, height: ImageSizeRequest, preserveAspectRatio: Bool) {
     }    
 }
+
+// MARK: - TerminalStateSnapshot Capture & Restore
+
+#if !SWIFTTERM_EMBEDDED
+extension Terminal {
+    /// Captures a complete, lossless snapshot of this terminal's emulator state
+    /// under ``terminalLock``.
+    ///
+    /// Do not call this method while already holding ``terminalLock`` or from
+    /// a ``TerminalDelegate`` callback.
+    public func captureStateSnapshot() -> TerminalStateSnapshot {
+        terminalLock.withLock { captureStateSnapshotLocked() }
+    }
+
+    /// Captures a complete, lossless snapshot of this terminal's emulator state.
+    /// Caller must hold ``terminalLock``.
+    public func captureStateSnapshotLocked() -> TerminalStateSnapshot {
+        terminalLock.preconditionLocked()
+
+        var styles: [Attribute] = [CharData.defaultAttr]
+        var styleMap: [UInt16: UInt16] = [0: 0]
+        var graphemes: [[UInt32]] = []
+        var graphemeMap: [UInt32: UInt32] = [:]
+        var hyperlinks: [String] = []
+        var hyperlinkByCode: [UInt16: UInt16] = [:]
+        var hyperlinkByString: [String: UInt16] = [:]
+
+        func remapCell(_ cell: PackedCell, arena: CellArena) -> UInt64 {
+            let tag = cell.contentTag
+            var newContent = cell.content
+            var newStyleID = cell.styleID
+            var newPayloadCode: UInt16 = 0
+
+            if tag == .codepoint || tag == .grapheme {
+                if let mapped = styleMap[cell.styleID] {
+                    newStyleID = mapped
+                } else {
+                    let attr = arena.attribute(for: cell.styleID)
+                    let idx = UInt16(styles.count)
+                    styles.append(attr)
+                    styleMap[cell.styleID] = idx
+                    newStyleID = idx
+                }
+            }
+
+            if tag == .grapheme {
+                if let mapped = graphemeMap[cell.content] {
+                    newContent = mapped
+                } else if let scalars = arena.grapheme(for: cell.content), !scalars.isEmpty {
+                    graphemes.append(scalars)
+                    let idx = UInt32(graphemes.count)
+                    graphemeMap[cell.content] = idx
+                    newContent = idx
+                } else {
+                    // Fallback to U+FFFD if an invalid grapheme ID is ever encountered.
+                    return PackedCell.makeUnchecked(
+                        contentTag: .codepoint,
+                        content: 0xfffd,
+                        styleID: newStyleID,
+                        widthState: cell.widthState,
+                        isProtected: cell.isProtected,
+                        payloadCode: 0,
+                        semanticContentCode: cell.semanticContentCode
+                    ).rawValue
+                }
+            }
+
+            let rawPayload = cell.payloadCode
+            if rawPayload != 0 {
+                if let mapped = hyperlinkByCode[rawPayload] {
+                    newPayloadCode = mapped
+                } else if let str = TinyAtom.stored(code: rawPayload).target as? String {
+                    if let existing = hyperlinkByString[str] {
+                        hyperlinkByCode[rawPayload] = existing
+                        newPayloadCode = existing
+                    } else if hyperlinks.count < Int(UInt16.max) {
+                        hyperlinks.append(str)
+                        let idx = UInt16(hyperlinks.count)
+                        hyperlinkByString[str] = idx
+                        hyperlinkByCode[rawPayload] = idx
+                        newPayloadCode = idx
+                    }
+                }
+            }
+
+            return PackedCell.makeUnchecked(
+                contentTag: tag,
+                content: newContent,
+                styleID: newStyleID,
+                widthState: cell.widthState,
+                isProtected: cell.isProtected,
+                payloadCode: newPayloadCode,
+                semanticContentCode: cell.semanticContentCode
+            ).rawValue
+        }
+
+        func captureBuffer(_ buf: Buffer) -> TerminalStateSnapshot.BufferSnapshot {
+            let lineCount = buf.lines.count
+            var capturedLines: [TerminalStateSnapshot.LineSnapshot] = []
+            capturedLines.reserveCapacity(lineCount)
+            for idx in 0..<lineCount {
+                let line = buf.lines[idx]
+                let cellCount = line.count
+                var runs: [TerminalStateSnapshot.CellRun] = []
+                if cellCount > 0 {
+                    var currentRaw = remapCell(line.packedCell(at: 0), arena: buf.cellArena)
+                    var currentCount: UInt32 = 1
+                    for col in 1..<cellCount {
+                        let nextRaw = remapCell(line.packedCell(at: col), arena: buf.cellArena)
+                        if nextRaw == currentRaw {
+                            currentCount += 1
+                        } else {
+                            runs.append(TerminalStateSnapshot.CellRun(count: currentCount, rawCell: currentRaw))
+                            currentRaw = nextRaw
+                            currentCount = 1
+                        }
+                    }
+                    runs.append(TerminalStateSnapshot.CellRun(count: currentCount, rawCell: currentRaw))
+                }
+                capturedLines.append(TerminalStateSnapshot.LineSnapshot(
+                    wrapCause: line.wrapCause,
+                    bidiState: line.bidiState,
+                    renderMode: line.renderMode,
+                    semanticMarks: line.semanticMarks,
+                    semanticHardContinuationGroup: line.semanticHardContinuationGroup,
+                    cellCount: cellCount,
+                    runs: runs
+                ))
+            }
+
+            return TerminalStateSnapshot.BufferSnapshot(
+                cols: buf.cols,
+                rows: buf.rows,
+                hasScrollback: buf.hasScrollback,
+                scrollback: buf.scrollback,
+                linesTop: buf.linesTop,
+                x: buf.x,
+                y: buf.y,
+                yBase: buf.yBase,
+                yDisp: buf.yDisp,
+                xDisp: buf.xDisp,
+                xBase: buf.xBase,
+                pendingWrap: buf.pendingWrap,
+                scrollTop: buf.scrollTop,
+                scrollBottom: buf.scrollBottom,
+                marginLeft: buf.marginLeft,
+                marginRight: buf.marginRight,
+                tabStops: buf.tabStops,
+                savedX: buf.savedX,
+                savedY: buf.savedY,
+                savedAttr: buf.savedAttr,
+                savedCharsetKey: CharSets.key(for: buf.savedCharset),
+                savedOriginMode: buf.savedOriginMode,
+                savedMarginMode: buf.savedMarginMode,
+                savedCharacterProtection: buf.savedCharacterProtection,
+                savedPendingWrap: buf.savedPendingWrap,
+                semanticContent: buf.semanticContent,
+                semanticInput: buf.semanticInput,
+                semanticClickMode: buf.semanticClickMode,
+                semanticUsesSpecialCursorKeys: buf.semanticUsesSpecialCursorKeys,
+                semanticGroupCounter: buf.semanticGroupCounterValue,
+                activeSemanticGroupID: buf.activeSemanticGroupID,
+                semanticPromptStartRowIndex: buf.semanticPromptStartRow,
+                mousePointerShapes: buf.mousePointerShapes,
+                lines: capturedLines
+            )
+        }
+
+        func captureKittyScreen(_ screen: KittyGraphicsScreenState) -> TerminalStateSnapshot.KittyScreenSnapshot {
+            let images = screen.imagesById.keys.sorted().compactMap { id -> TerminalStateSnapshot.KittyImageSnapshot? in
+                guard let img = screen.imagesById[id] else { return nil }
+                let (rgba, width, height): ([UInt8], Int, Int)
+                switch img.payload {
+                case .rgba(let bytes, let w, let h):
+                    (rgba, width, height) = (bytes, w, h)
+                }
+                let animSnap: TerminalStateSnapshot.KittyAnimationSnapshot? = img.animation.map { anim in
+                    let playbackRaw: UInt8
+                    switch anim.playbackState {
+                    case .stopped: playbackRaw = 0
+                    case .runningWait: playbackRaw = 1
+                    case .running: playbackRaw = 2
+                    }
+                    return TerminalStateSnapshot.KittyAnimationSnapshot(
+                        frames: anim.frames.map {
+                            TerminalStateSnapshot.KittyAnimationFrameSnapshot(rgba: $0.rgba, gapMilliseconds: $0.gapMilliseconds)
+                        },
+                        currentIndex: anim.currentIndex,
+                        playbackStateRaw: playbackRaw,
+                        maxLoops: anim.maxLoops,
+                        currentLoop: anim.currentLoop,
+                        frameShownAtNanoseconds: anim.frameShownAtNanoseconds
+                    )
+                }
+                return TerminalStateSnapshot.KittyImageSnapshot(
+                    id: id,
+                    rgba: rgba,
+                    width: width,
+                    height: height,
+                    byteSize: img.byteSize,
+                    lastAccessTick: img.lastAccessTick,
+                    imageNumber: img.imageNumber,
+                    contentGeneration: img.contentGeneration,
+                    transient: img.transient,
+                    animation: animSnap
+                )
+            }
+            let imageNumbers = screen.imageNumbers.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+            let placements = screen.placementsByKey.values
+                .sorted { $0.insertionOrder < $1.insertionOrder }
+                .map { p in
+                    TerminalStateSnapshot.KittyPlacementSnapshot(
+                        token: p.token,
+                        imageId: p.imageId,
+                        clientPlacementId: p.clientPlacementId,
+                        placementId: p.placementId,
+                        parentImageId: p.parentImageId,
+                        parentPlacementId: p.parentPlacementId,
+                        parentPlacementIsAnonymous: p.parentPlacementIsAnonymous,
+                        parentOffsetH: p.parentOffsetH,
+                        parentOffsetV: p.parentOffsetV,
+                        pixelOffsetX: p.pixelOffsetX,
+                        pixelOffsetY: p.pixelOffsetY,
+                        col: p.col,
+                        row: p.row,
+                        cols: p.cols,
+                        rows: p.rows,
+                        zIndex: p.zIndex,
+                        isVirtual: p.isVirtual,
+                        isAlternateBuffer: p.isAlternateBuffer,
+                        sourceX: p.sourceX,
+                        sourceY: p.sourceY,
+                        sourceWidth: p.sourceWidth,
+                        sourceHeight: p.sourceHeight,
+                        insertionOrder: p.insertionOrder
+                    )
+                }
+            return TerminalStateSnapshot.KittyScreenSnapshot(
+                images: images,
+                imageNumbers: imageNumbers,
+                nextImplicitImageId: screen.nextImplicitImageId,
+                nextPlacementId: screen.nextPlacementId,
+                placements: placements,
+                totalImageBytes: screen.totalImageBytes,
+                nextImageAccessTick: screen.nextImageAccessTick,
+                generation: screen.generation,
+                nextToken: screen.nextToken,
+                nextInsertionOrder: screen.nextInsertionOrder
+            )
+        }
+
+        let kittyPending: TerminalStateSnapshot.KittyPendingSnapshot? = kittyGraphicsState.pending.map { pending in
+            let c = pending.control
+            let ctrl = TerminalStateSnapshot.KittyControlSnapshot(
+                actionScalar: c.action.unicodeScalars.first?.value ?? 0,
+                suppressResponses: c.suppressResponses,
+                format: c.format,
+                transmissionScalar: c.transmission.unicodeScalars.first?.value ?? 0,
+                width: c.width,
+                height: c.height,
+                cropX: c.cropX,
+                cropY: c.cropY,
+                cropWidth: c.cropWidth,
+                cropHeight: c.cropHeight,
+                dataSize: c.dataSize,
+                dataOffset: c.dataOffset,
+                imageId: c.imageId,
+                imageNumber: c.imageNumber,
+                placementId: c.placementId,
+                parentImageId: c.parentImageId,
+                parentPlacementId: c.parentPlacementId,
+                offsetH: c.offsetH,
+                offsetV: c.offsetV,
+                pixelOffsetX: c.pixelOffsetX,
+                pixelOffsetY: c.pixelOffsetY,
+                unicodePlaceholder: c.unicodePlaceholder,
+                zIndex: c.zIndex,
+                more: c.more,
+                compressionScalar: c.compression?.unicodeScalars.first?.value,
+                columns: c.columns,
+                rows: c.rows,
+                cursorPolicy: c.cursorPolicy,
+                deleteModeScalar: c.deleteMode?.unicodeScalars.first?.value,
+                usage: c.usage,
+                invalidControl: c.invalidControl
+            )
+            return TerminalStateSnapshot.KittyPendingSnapshot(
+                control: ctrl,
+                base64Payload: pending.base64Payload,
+                overflowed: pending.overflowed
+            )
+        }
+
+        let activeHyperlinkString: String?
+        switch activeHyperlink {
+        case .none, .unavailable:
+            activeHyperlinkString = nil
+        case .pending(let payload):
+            activeHyperlinkString = payload
+        case .resolved(let atom):
+            activeHyperlinkString = atom.target as? String
+        }
+
+        let charProtRaw: UInt8
+        switch characterProtectionMode {
+        case .off: charProtRaw = 0
+        case .dec: charProtRaw = 1
+        case .iso: charProtRaw = 2
+        }
+
+        let mouseProtocolRaw: UInt8
+        switch mouseProtocol {
+        case .x10: mouseProtocolRaw = 0
+        case .utf8: mouseProtocolRaw = 1
+        case .sgr: mouseProtocolRaw = 2
+        case .urxvt: mouseProtocolRaw = 3
+        case .sgrPixel: mouseProtocolRaw = 4
+        }
+
+        let conformanceRaw: UInt8
+        switch conformance {
+        case .vt100: conformanceRaw = 0
+        case .vt200: conformanceRaw = 1
+        case .vt300: conformanceRaw = 2
+        case .vt400: conformanceRaw = 3
+        case .vt500: conformanceRaw = 4
+        }
+
+        let semanticScanRaw: UInt8
+        switch semanticScanState {
+        case .ground: semanticScanRaw = 0
+        case .escape: semanticScanRaw = 1
+        case .csi: semanticScanRaw = 2
+        case .ss3: semanticScanRaw = 3
+        }
+
+        let activeDcsSnap: TerminalStateSnapshot.ActiveDcsSnapshot
+        if let xt = parser.activeDcsHandler as? XTGETTCAP {
+            activeDcsSnap = .xtgettcap(bytes: xt.payload.bytes)
+        } else if let dec = parser.activeDcsHandler as? DECRQSS {
+            activeDcsSnap = .decrqss(bytes: dec.payload.bytes)
+        } else if let sixel = parser.activeDcsHandler as? SixelDcsHandler {
+            activeDcsSnap = .sixel(bytes: sixel.data, invalid: sixel.invalid)
+        } else {
+            activeDcsSnap = .none
+        }
+
+        let normalSnap = captureBuffer(normalBuffer)
+        let altSnap = captureBuffer(altBuffer)
+
+        let parserSnap = TerminalStateSnapshot.ParserSnapshot(
+            utf8PutbackBuffer: readingBuffer.putbackBuffer,
+            cursorStartsNewGrapheme: cursorStartsNewGrapheme,
+            semanticScanStateRaw: semanticScanRaw,
+            semanticScanInPaste: semanticScanInPaste,
+            semanticScanParams: semanticScanParams,
+            currentStateRaw: parser.currentState.rawValue,
+            oscBuffer: parser._osc,
+            oscLimitExceeded: parser._oscLimitExceeded,
+            oscIgnoredPrefixBytes: parser._oscIgnoredPrefixBytes,
+            oscStartedWithC1: parser._oscStartedWithC1,
+            apcBuffer: parser._apc,
+            apcLimitExceeded: parser._apcLimitExceeded,
+            csiParams: parser._pars.copyValues(),
+            csiColonMask: parser._parsColonMask,
+            parameterLimitExceeded: parser._parameterLimitExceeded,
+            collectBuffer: parser._collect,
+            activeDcs: activeDcsSnap
+        )
+
+        return TerminalStateSnapshot(
+            cols: _cols,
+            rows: _rows,
+            tabStopWidth: tabStopWidth,
+            scrollbackLimit: _options.scrollback,
+            isAlternateBuffer: isCurrentBufferAlternate,
+            userScrolling: userScrolling,
+            styles: styles,
+            graphemes: graphemes,
+            hyperlinks: hyperlinks,
+            normalBuffer: normalSnap,
+            altBuffer: altSnap,
+            curAttr: curAttr,
+            cursorStyle: _options.cursorStyle,
+            cursorBlink: cursorBlink,
+            cursorHidden: cursorHidden,
+            applicationKeypad: applicationKeypad,
+            applicationCursor: applicationCursor,
+            reverseColors: reverseColors,
+            keyboardModeNormal: TerminalStateSnapshot.KeyboardModeSnapshot(
+                flags: keyboardModeNormal.flags,
+                stack: keyboardModeNormal.stack
+            ),
+            keyboardModeAlt: TerminalStateSnapshot.KeyboardModeSnapshot(
+                flags: keyboardModeAlt.flags,
+                stack: keyboardModeAlt.stack
+            ),
+            sendFocus: sendFocus,
+            reportedFocusState: reportedFocusState,
+            currentBidiState: _currentBidiState,
+            bidiArrowKeySwap: bidiArrowKeySwap,
+            savedPrivateModes: savedPrivateModes,
+            originMode: originMode,
+            marginMode: marginMode,
+            insertMode: insertMode,
+            wraparound: wraparound,
+            keyboardActionMode: keyboardActionMode,
+            sendReceiveMode: sendReceiveMode,
+            backarrowKeyMode: backarrowKeyMode,
+            characterProtectionModeRaw: charProtRaw,
+            characterProtection: characterProtection,
+            bracketedPasteMode: bracketedPasteMode,
+            alternateScrollMode: alternateScrollMode,
+            synchronizedOutputActive: synchronizedOutputActive,
+            colorSchemeUpdatesEnabled: colorSchemeUpdatesEnabled,
+            colorSchemeIsLight: colorScheme == .light,
+            visibilityReportsEnabled: visibilityReportsEnabled,
+            reportedVisibility: reportedVisibility,
+            inBandSizeReportsEnabled: inBandSizeReportsEnabled,
+            kittyPasteEventsEnabled: kittyPasteEventsEnabled,
+            reverseWraparound: reverseWraparound,
+            reverseWraparoundExtended: reverseWraparoundExtended,
+            allow80To132: allow80To132,
+            noClearOnColumnChange: noClearOnColumnChange,
+            lineFeedMode: lineFeedMode,
+            smoothScroll: smoothScroll,
+            mouseMode: mouseMode,
+            mouseProtocolRaw: mouseProtocolRaw,
+            mouseShiftCapture: mouseShiftCapture,
+            xtermTitleSetUtf: xtermTitleSetUtf,
+            xtermTitleSetHex: xtermTitleSetHex,
+            xtermTitleQueryUtf: xtermTitleQueryUtf,
+            xtermTitleQueryHex: xtermTitleQueryHex,
+            conformanceRaw: conformanceRaw,
+            send8bit: cc.send8bit,
+            reportedOnlyDecModes: Array(reportedOnly.decModes).sorted(),
+            reportedOnlyAttributeChangeExtent: reportedOnly.attributeChangeExtent,
+            coldMoreFix: cold.moreFix,
+            coldForegroundOverrideHost: cold.foregroundOverride?.host,
+            coldForegroundOverrideOsc: cold.foregroundOverride?.osc,
+            coldBackgroundOverrideHost: cold.backgroundOverride?.host,
+            coldBackgroundOverrideOsc: cold.backgroundOverride?.osc,
+            gCharsetKeys: gCharsets.map { CharSets.key(for: $0) },
+            activeCharsetKey: CharSets.key(for: charset),
+            gcharset: gcharset,
+            gLevel: gLevel,
+            installedColors: installedColors,
+            defaultAnsiColors: defaultAnsiColors,
+            ansiColors: ansiColors,
+            foregroundColor: foregroundColor,
+            backgroundColor: backgroundColor,
+            cursorColor: cursorColor,
+            terminalTitle: terminalTitle,
+            iconTitle: iconTitle,
+            terminalTitleStack: terminalTitleStack,
+            terminalIconStack: terminalIconStack,
+            hostCurrentDirectory: hostCurrentDirectory,
+            hostCurrentDocument: hostCurrentDocument,
+            activeHyperlink: activeHyperlinkString,
+            programStatusRecords: programStatusRecords,
+            kittyGraphics: TerminalStateSnapshot.KittyGraphicsSnapshot(
+                activeIsAlternate: kittyGraphicsState.activeIsAlternate,
+                nextGeneration: kittyGraphicsState.nextGeneration,
+                primary: captureKittyScreen(kittyGraphicsState.primary),
+                alternate: captureKittyScreen(kittyGraphicsState.alternate),
+                pending: kittyPending
+            ),
+            parserState: parserSnap
+        )
+    }
+
+    /// Restores this terminal to the exact state captured in `snapshot` under
+    /// ``terminalLock``.
+    ///
+    /// Do not call this method while already holding ``terminalLock`` or from
+    /// a ``TerminalDelegate`` callback.
+    public func restoreStateSnapshot(_ snapshot: TerminalStateSnapshot) throws {
+        try terminalLock.withLock {
+            try restoreStateSnapshotLocked(snapshot)
+        }
+    }
+
+    /// Restores this terminal to the exact state captured in `snapshot`.
+    /// Caller must hold ``terminalLock``.
+    public func restoreStateSnapshotLocked(_ snapshot: TerminalStateSnapshot) throws {
+        terminalLock.preconditionLocked()
+
+        guard snapshot.cols >= MINIMUM_COLS, snapshot.rows >= MINIMUM_ROWS else {
+            throw TerminalStateSnapshotError.invalidData("dimensions below minimum")
+        }
+        guard snapshot.gCharsetKeys.count == 4 else {
+            throw TerminalStateSnapshotError.invalidData("expected 4 gCharset slots")
+        }
+        guard let restoredParserState = ParserState(rawValue: snapshot.parserState.currentStateRaw) else {
+            throw TerminalStateSnapshotError.invalidData("invalid ParserState \(snapshot.parserState.currentStateRaw)")
+        }
+        guard snapshot.installedColors.count == 16,
+              snapshot.defaultAnsiColors.count == 256,
+              snapshot.ansiColors.count == 256 else {
+            throw TerminalStateSnapshotError.invalidData("invalid palette array lengths")
+        }
+
+        // 1. Build fresh CellArena and pre-intern snapshot styles and graphemes.
+        let newArena = CellArena(
+            styleCapacity: max(cellArena.attributeLimit, snapshot.styles.count),
+            graphemeCapacity: max(cellArena.graphemeLimit, snapshot.graphemes.count)
+        )
+        var styleIDMap = [UInt16](repeating: 0, count: max(1, snapshot.styles.count))
+        for (idx, attr) in snapshot.styles.enumerated() {
+            if idx == 0 {
+                styleIDMap[0] = 0
+            } else {
+                styleIDMap[idx] = newArena.intern(attribute: attr) ?? 0
+            }
+        }
+        var graphemeIDMap = [UInt32](repeating: 0, count: snapshot.graphemes.count + 1)
+        for (idx, scalars) in snapshot.graphemes.enumerated() {
+            guard !scalars.isEmpty, scalars.allSatisfy(PackedCell.isValidUnicodeScalar) else {
+                throw TerminalStateSnapshotError.invalidData("invalid grapheme scalar sequence")
+            }
+            if let id = newArena.intern(grapheme: scalars) {
+                graphemeIDMap[idx + 1] = id
+            }
+        }
+
+        // Validate and expand both buffers BEFORE mutating `self` so failures leave terminal untouched.
+        func validateBuffer(_ buf: TerminalStateSnapshot.BufferSnapshot) throws {
+            for line in buf.lines {
+                for run in line.runs {
+                    let cell = PackedCell(rawValue: run.rawCell)
+                    guard cell.hasValidEncoding else {
+                        throw TerminalStateSnapshotError.invalidData("invalid PackedCell encoding")
+                    }
+                    if cell.contentTag == .codepoint || cell.contentTag == .grapheme {
+                        guard Int(cell.styleID) < styleIDMap.count else {
+                            throw TerminalStateSnapshotError.invalidData("styleID out of bounds")
+                        }
+                    }
+                    if cell.contentTag == .grapheme {
+                        guard Int(cell.content) > 0 && Int(cell.content) < graphemeIDMap.count else {
+                            throw TerminalStateSnapshotError.invalidData("graphemeID out of bounds")
+                        }
+                    }
+                    if cell.payloadCode != 0 {
+                        guard Int(cell.payloadCode) <= snapshot.hyperlinks.count else {
+                            throw TerminalStateSnapshotError.invalidData("hyperlink index out of bounds")
+                        }
+                    }
+                }
+            }
+        }
+        try validateBuffer(snapshot.normalBuffer)
+        try validateBuffer(snapshot.altBuffer)
+
+        // 2. Replace hyperlink TinyAtoms cleanly.
+        let oldAtoms = payloads.releaseAll()
+        if !oldAtoms.isEmpty {
+            TinyAtom.release(codes: oldAtoms)
+        }
+        var hyperlinkCodeMap = [UInt16](repeating: 0, count: snapshot.hyperlinks.count + 1)
+        for (idx, link) in snapshot.hyperlinks.enumerated() {
+            if let atom = makePayload(value: link) {
+                hyperlinkCodeMap[idx + 1] = atom.code
+                payloads.setLinkCode(atom.code, for: link, slot: PayloadState.slot(for: link))
+            }
+        }
+
+        func rebuildLines(_ buf: TerminalStateSnapshot.BufferSnapshot) -> [BufferLine] {
+            var rebuilt: [BufferLine] = []
+            rebuilt.reserveCapacity(buf.lines.count)
+            for lineSnap in buf.lines {
+                var cells: [PackedCell] = []
+                cells.reserveCapacity(lineSnap.cellCount)
+                for run in lineSnap.runs {
+                    let src = PackedCell(rawValue: run.rawCell)
+                    let tag = src.contentTag
+                    let mappedStyle = (tag == .codepoint || tag == .grapheme)
+                        ? styleIDMap[Int(src.styleID)]
+                        : src.styleID
+                    let mappedContent = (tag == .grapheme)
+                        ? graphemeIDMap[Int(src.content)]
+                        : src.content
+                    let mappedPayload = src.payloadCode != 0
+                        ? hyperlinkCodeMap[Int(src.payloadCode)]
+                        : 0
+                    let cell = PackedCell.makeUnchecked(
+                        contentTag: tag,
+                        content: mappedContent,
+                        styleID: mappedStyle,
+                        widthState: src.widthState,
+                        isProtected: src.isProtected,
+                        payloadCode: mappedPayload,
+                        semanticContentCode: src.semanticContentCode
+                    )
+                    for _ in 0..<run.count {
+                        cells.append(cell)
+                    }
+                }
+                rebuilt.append(BufferLine(
+                    restoringCells: cells,
+                    wrapCause: lineSnap.wrapCause,
+                    bidiState: lineSnap.bidiState,
+                    renderMode: lineSnap.renderMode,
+                    semanticMarks: lineSnap.semanticMarks,
+                    semanticHardContinuationGroup: lineSnap.semanticHardContinuationGroup,
+                    arena: newArena
+                ))
+            }
+            return rebuilt
+        }
+
+        // 3. Apply arena, dimensions, and buffers.
+        self.cellArena = newArena
+        self.styleReclamationRetryBytes = 0
+        self._cols = snapshot.cols
+        self._rows = snapshot.rows
+        self._options.cols = snapshot.cols
+        self._options.rows = snapshot.rows
+        self._options.scrollback = max(0, snapshot.scrollbackLimit)
+        self.tabStopWidth = max(1, snapshot.tabStopWidth)
+        self.userScrolling = snapshot.userScrolling
+
+        func applyBuffer(_ target: Buffer, from snap: TerminalStateSnapshot.BufferSnapshot) {
+            let lines = rebuildLines(snap)
+            target.restoreFromSnapshot(
+                cols: snap.cols,
+                rows: snap.rows,
+                hasScrollback: snap.hasScrollback,
+                scrollback: snap.scrollback,
+                linesTop: snap.linesTop,
+                x: snap.x,
+                y: snap.y,
+                yBase: snap.yBase,
+                yDisp: snap.yDisp,
+                xDisp: snap.xDisp,
+                xBase: snap.xBase,
+                pendingWrap: snap.pendingWrap,
+                scrollTop: snap.scrollTop,
+                scrollBottom: snap.scrollBottom,
+                marginLeft: snap.marginLeft,
+                marginRight: snap.marginRight,
+                tabStops: snap.tabStops,
+                savedX: snap.savedX,
+                savedY: snap.savedY,
+                savedAttr: snap.savedAttr,
+                savedCharset: CharSets.table(for: snap.savedCharsetKey),
+                savedOriginMode: snap.savedOriginMode,
+                savedMarginMode: snap.savedMarginMode,
+                savedCharacterProtection: snap.savedCharacterProtection,
+                savedPendingWrap: snap.savedPendingWrap,
+                semanticContent: snap.semanticContent,
+                semanticInput: snap.semanticInput,
+                semanticClickMode: snap.semanticClickMode,
+                semanticUsesSpecialCursorKeys: snap.semanticUsesSpecialCursorKeys,
+                semanticGroupCounter: snap.semanticGroupCounter,
+                activeSemanticGroupID: snap.activeSemanticGroupID,
+                semanticPromptStartRowIndex: snap.semanticPromptStartRowIndex,
+                mousePointerShapes: snap.mousePointerShapes,
+                arena: newArena,
+                restoredLines: lines
+            )
+        }
+
+        applyBuffer(normalBuffer, from: snapshot.normalBuffer)
+        applyBuffer(altBuffer, from: snapshot.altBuffer)
+        self._buffer = snapshot.isAlternateBuffer ? altBuffer : normalBuffer
+
+        // 4. Restore modes & attributes.
+        self.curAttr = CharData.defaultAttr
+        self.curStyleID = 0
+        self.currentEraseAttribute = CharData.defaultAttr
+        self.currentEraseBlankCell = PackedCell()
+        self.currentEraseSpaceCell = PackedCell(rawValue: UInt64(32) << PackedCell.contentShift)
+        setCurrentAttribute(snapshot.curAttr)
+
+        self._options.cursorStyle = snapshot.cursorStyle
+        self.cursorBlink = snapshot.cursorBlink
+        self.cursorHidden = snapshot.cursorHidden
+        self.applicationKeypad = snapshot.applicationKeypad
+        self.applicationCursor = snapshot.applicationCursor
+        self.reverseColors = snapshot.reverseColors
+        self.keyboardModeNormal = KeyboardModeState(
+            flags: snapshot.keyboardModeNormal.flags,
+            stack: snapshot.keyboardModeNormal.stack
+        )
+        self.keyboardModeAlt = KeyboardModeState(
+            flags: snapshot.keyboardModeAlt.flags,
+            stack: snapshot.keyboardModeAlt.stack
+        )
+        self.sendFocus = snapshot.sendFocus
+        self.reportedFocusState = snapshot.reportedFocusState
+        self._currentBidiState = snapshot.currentBidiState
+        self.bidiArrowKeySwap = snapshot.bidiArrowKeySwap
+        self.savedPrivateModes = snapshot.savedPrivateModes
+        self.originMode = snapshot.originMode
+        setMarginMode(snapshot.marginMode)
+        setInsertMode(snapshot.insertMode)
+        setWraparound(snapshot.wraparound)
+        self.keyboardActionMode = snapshot.keyboardActionMode
+        self.sendReceiveMode = snapshot.sendReceiveMode
+        self.backarrowKeyMode = snapshot.backarrowKeyMode
+        switch snapshot.characterProtectionModeRaw {
+        case 1: self.characterProtectionMode = .dec
+        case 2: self.characterProtectionMode = .iso
+        default: self.characterProtectionMode = .off
+        }
+        setCharacterProtection(snapshot.characterProtection)
+        self.bracketedPasteMode = snapshot.bracketedPasteMode
+        self.alternateScrollMode = snapshot.alternateScrollMode
+        self.synchronizedOutputActive = snapshot.synchronizedOutputActive
+        self.synchronizedOutputGeneration &+= 1
+        self.colorSchemeUpdatesEnabled = snapshot.colorSchemeUpdatesEnabled
+        self.colorScheme = snapshot.colorSchemeIsLight ? .light : .dark
+        self.visibilityReportsEnabled = snapshot.visibilityReportsEnabled
+        self.reportedVisibility = snapshot.reportedVisibility
+        self.inBandSizeReportsEnabled = snapshot.inBandSizeReportsEnabled
+        self.kittyPasteEventsEnabled = snapshot.kittyPasteEventsEnabled
+        self.reverseWraparound = snapshot.reverseWraparound
+        self.reverseWraparoundExtended = snapshot.reverseWraparoundExtended
+        self.allow80To132 = snapshot.allow80To132
+        self.noClearOnColumnChange = snapshot.noClearOnColumnChange
+        self.lineFeedMode = snapshot.lineFeedMode
+        self.smoothScroll = snapshot.smoothScroll
+
+        self.mouseModeChangesDeferred = true
+        self.mouseMode = snapshot.mouseMode
+        switch snapshot.mouseProtocolRaw {
+        case 1: self.mouseProtocol = .utf8
+        case 2: self.mouseProtocol = .sgr
+        case 3: self.mouseProtocol = .urxvt
+        case 4: self.mouseProtocol = .sgrPixel
+        default: self.mouseProtocol = .x10
+        }
+        self.mouseShiftCapture = snapshot.mouseShiftCapture
+        self.mouseModeChangesDeferred = false
+
+        self.xtermTitleSetUtf = snapshot.xtermTitleSetUtf
+        self.xtermTitleSetHex = snapshot.xtermTitleSetHex
+        self.xtermTitleQueryUtf = snapshot.xtermTitleQueryUtf
+        self.xtermTitleQueryHex = snapshot.xtermTitleQueryHex
+        switch snapshot.conformanceRaw {
+        case 0: self.conformance = .vt100
+        case 1: self.conformance = .vt200
+        case 2: self.conformance = .vt300
+        case 3: self.conformance = .vt400
+        default: self.conformance = .vt500
+        }
+        self.cc.send8bit = snapshot.send8bit
+        self.reportedOnly.decModes = Set(snapshot.reportedOnlyDecModes)
+        self.reportedOnly.attributeChangeExtent = snapshot.reportedOnlyAttributeChangeExtent
+        self.cold.moreFix = snapshot.coldMoreFix
+        if let h = snapshot.coldForegroundOverrideHost, let o = snapshot.coldForegroundOverrideOsc {
+            self.cold.foregroundOverride = (host: h, osc: o)
+        } else {
+            self.cold.foregroundOverride = nil
+        }
+        if let h = snapshot.coldBackgroundOverrideHost, let o = snapshot.coldBackgroundOverrideOsc {
+            self.cold.backgroundOverride = (host: h, osc: o)
+        } else {
+            self.cold.backgroundOverride = nil
+        }
+
+        self.gCharsets = snapshot.gCharsetKeys.map { CharSets.table(for: $0) }
+        self.charset = CharSets.table(for: snapshot.activeCharsetKey)
+        self.gcharset = min(max(0, snapshot.gcharset), 3)
+        self.gLevel = snapshot.gLevel
+
+        // 5. Restore colors & palette without triggering palette rebuilds.
+        self.settingFgColor = true
+        self.settingBgColor = true
+        self.settingCursorColor = true
+        self.foregroundColor = snapshot.foregroundColor
+        self.backgroundColor = snapshot.backgroundColor
+        self.cursorColor = snapshot.cursorColor
+        self.installedColors = snapshot.installedColors
+        self.defaultAnsiColors = snapshot.defaultAnsiColors
+        self.ansiColors = snapshot.ansiColors
+        self.settingFgColor = false
+        self.settingBgColor = false
+        self.settingCursorColor = false
+
+        // 6. Restore metadata, active hyperlink, and OSC 7501 records.
+        self.terminalTitle = snapshot.terminalTitle
+        self.iconTitle = snapshot.iconTitle
+        self.terminalTitleStack = snapshot.terminalTitleStack
+        self.terminalIconStack = snapshot.terminalIconStack
+        self.hostCurrentDirectory = snapshot.hostCurrentDirectory
+        self.hostCurrentDocument = snapshot.hostCurrentDocument
+        self.activeHyperlink = snapshot.activeHyperlink.map { .pending($0) }
+        self.programStatusStore.restore(snapshot.programStatusRecords)
+
+        // 7. Restore Kitty graphics state.
+        func restoreKittyScreen(_ dst: KittyGraphicsScreenState, from snap: TerminalStateSnapshot.KittyScreenSnapshot) {
+            dst.imagesById.removeAll(keepingCapacity: true)
+            for img in snap.images {
+                let anim: KittyGraphicsAnimation? = img.animation.map { a in
+                    let playback: KittyGraphicsAnimation.PlaybackState
+                    switch a.playbackStateRaw {
+                    case 1: playback = .runningWait
+                    case 2: playback = .running
+                    default: playback = .stopped
+                    }
+                    return KittyGraphicsAnimation(
+                        frames: a.frames.map { KittyGraphicsAnimationFrame(rgba: $0.rgba, gapMilliseconds: $0.gapMilliseconds) },
+                        currentIndex: a.currentIndex,
+                        playbackState: playback,
+                        maxLoops: a.maxLoops,
+                        currentLoop: a.currentLoop,
+                        frameShownAtNanoseconds: a.frameShownAtNanoseconds
+                    )
+                }
+                dst.imagesById[img.id] = KittyGraphicsImage(
+                    payload: .rgba(bytes: img.rgba, width: img.width, height: img.height),
+                    byteSize: img.byteSize,
+                    lastAccessTick: img.lastAccessTick,
+                    imageNumber: img.imageNumber,
+                    contentGeneration: img.contentGeneration,
+                    transient: img.transient,
+                    animation: anim
+                )
+            }
+            dst.imageNumbers.removeAll(keepingCapacity: true)
+            for (num, id) in snap.imageNumbers {
+                dst.imageNumbers[num] = id
+            }
+            dst.nextImplicitImageId = snap.nextImplicitImageId
+            dst.nextPlacementId = snap.nextPlacementId
+            dst.placementsByKey.removeAll(keepingCapacity: true)
+            for p in snap.placements {
+                let rec = KittyPlacementRecord(
+                    token: p.token,
+                    imageId: p.imageId,
+                    clientPlacementId: p.clientPlacementId,
+                    placementId: p.placementId,
+                    parentImageId: p.parentImageId,
+                    parentPlacementId: p.parentPlacementId,
+                    parentPlacementIsAnonymous: p.parentPlacementIsAnonymous,
+                    parentOffsetH: p.parentOffsetH,
+                    parentOffsetV: p.parentOffsetV,
+                    pixelOffsetX: p.pixelOffsetX,
+                    pixelOffsetY: p.pixelOffsetY,
+                    col: p.col,
+                    row: p.row,
+                    cols: p.cols,
+                    rows: p.rows,
+                    zIndex: p.zIndex,
+                    isVirtual: p.isVirtual,
+                    isAlternateBuffer: p.isAlternateBuffer,
+                    sourceX: p.sourceX,
+                    sourceY: p.sourceY,
+                    sourceWidth: p.sourceWidth,
+                    sourceHeight: p.sourceHeight,
+                    insertionOrder: p.insertionOrder
+                )
+                dst.placementsByKey[rec.key] = rec
+            }
+            dst.totalImageBytes = snap.totalImageBytes
+            dst.nextImageAccessTick = snap.nextImageAccessTick
+            dst.generation = snap.generation
+            dst.nextToken = snap.nextToken
+            dst.nextInsertionOrder = snap.nextInsertionOrder
+        }
+
+        kittyGraphicsState.activeIsAlternate = snapshot.kittyGraphics.activeIsAlternate
+        kittyGraphicsState.nextGeneration = snapshot.kittyGraphics.nextGeneration
+        restoreKittyScreen(kittyGraphicsState.primary, from: snapshot.kittyGraphics.primary)
+        restoreKittyScreen(kittyGraphicsState.alternate, from: snapshot.kittyGraphics.alternate)
+        if let pending = snapshot.kittyGraphics.pending {
+            let c = pending.control
+            let action = UnicodeScalar(c.actionScalar).map(Character.init) ?? "t"
+            let transmission = UnicodeScalar(c.transmissionScalar).map(Character.init) ?? "d"
+            let compression = c.compressionScalar.flatMap(UnicodeScalar.init).map(Character.init)
+            let deleteMode = c.deleteModeScalar.flatMap(UnicodeScalar.init).map(Character.init)
+            kittyGraphicsState.pending = KittyGraphicsPending(
+                control: KittyGraphicsControl(
+                    action: action,
+                    suppressResponses: c.suppressResponses,
+                    format: c.format,
+                    transmission: transmission,
+                    width: c.width,
+                    height: c.height,
+                    cropX: c.cropX,
+                    cropY: c.cropY,
+                    cropWidth: c.cropWidth,
+                    cropHeight: c.cropHeight,
+                    dataSize: c.dataSize,
+                    dataOffset: c.dataOffset,
+                    imageId: c.imageId,
+                    imageNumber: c.imageNumber,
+                    placementId: c.placementId,
+                    parentImageId: c.parentImageId,
+                    parentPlacementId: c.parentPlacementId,
+                    offsetH: c.offsetH,
+                    offsetV: c.offsetV,
+                    pixelOffsetX: c.pixelOffsetX,
+                    pixelOffsetY: c.pixelOffsetY,
+                    unicodePlaceholder: c.unicodePlaceholder,
+                    zIndex: c.zIndex,
+                    more: c.more,
+                    compression: compression,
+                    columns: c.columns,
+                    rows: c.rows,
+                    cursorPolicy: c.cursorPolicy,
+                    deleteMode: deleteMode,
+                    usage: c.usage,
+                    invalidControl: c.invalidControl
+                ),
+                base64Payload: pending.base64Payload,
+                overflowed: pending.overflowed
+            )
+        } else {
+            kittyGraphicsState.pending = nil
+        }
+        updateHasKittyPlacements()
+        kittyAnimationTimerSerial &+= 1
+
+        // 8. Restore mid-escape-sequence parser & print state.
+        let p = snapshot.parserState
+        readingBuffer.putbackBuffer = p.utf8PutbackBuffer
+        cursorStartsNewGrapheme = p.cursorStartsNewGrapheme
+        switch p.semanticScanStateRaw {
+        case 1: semanticScanState = .escape
+        case 2: semanticScanState = .csi
+        case 3: semanticScanState = .ss3
+        default: semanticScanState = .ground
+        }
+        semanticScanInPaste = p.semanticScanInPaste
+        semanticScanParams = p.semanticScanParams
+
+        parser.currentState = restoredParserState
+        parser._osc = p.oscBuffer
+        parser._oscLimitExceeded = p.oscLimitExceeded
+        parser._oscIgnoredPrefixBytes = p.oscIgnoredPrefixBytes
+        parser._oscStartedWithC1 = p.oscStartedWithC1
+        parser._apc = p.apcBuffer
+        parser._apcLimitExceeded = p.apcLimitExceeded
+        parser._pars.restore(p.csiParams)
+        parser._parsColonMask = p.csiColonMask
+        parser._parameterLimitExceeded = p.parameterLimitExceeded
+        parser._collect = p.collectBuffer
+        switch p.activeDcs {
+        case .none:
+            parser.activeDcsHandler = nil
+        case .xtgettcap(let bytes):
+            let handler = XTGETTCAP(terminal: self)
+            handler.restorePayload(bytes)
+            parser.activeDcsHandler = handler
+        case .decrqss(let bytes):
+            let handler = DECRQSS(terminal: self)
+            handler.restorePayload(bytes)
+            parser.activeDcsHandler = handler
+        case .sixel(let bytes, let invalid):
+            let handler = SixelDcsHandler(terminal: self)
+            handler.restore(data: bytes, invalid: invalid)
+            parser.activeDcsHandler = handler
+        }
+
+        // 9. Invalidate caches & notify delegate so UI/host state stays synchronized.
+        portableRenderMetadata = nil
+        portableRenderCursor = nil
+        portableRenderCells = []
+        updateFullScreen()
+
+        tdel?.bufferActivated(source: self)
+        tdel?.setForegroundColor(source: self, color: foregroundColor)
+        tdel?.setBackgroundColor(source: self, color: backgroundColor)
+        tdel?.setCursorColor(source: self, color: cursorColor)
+        tdel?.colorChanged(source: self, idx: nil)
+        tdel?.cursorStyleChanged(source: self, newStyle: _options.cursorStyle)
+        if cursorHidden {
+            tdel?.hideCursor(source: self)
+        } else {
+            tdel?.showCursor(source: self)
+        }
+        tdel?.mouseModeChanged(source: self)
+        tdel?.mousePointerShapeChanged(source: self)
+        tdel?.synchronizedOutputChanged(source: self, active: synchronizedOutputActive)
+        tdel?.setTerminalTitle(source: self, title: terminalTitle)
+        tdel?.setTerminalIconTitle(source: self, title: iconTitle)
+        tdel?.hostCurrentDirectoryUpdated(source: self)
+        tdel?.hostCurrentDocumentUpdated(source: self)
+        tdel?.programStatusChanged(source: self, records: programStatusRecords)
+    }
+}
+#endif // !SWIFTTERM_EMBEDDED

@@ -79,6 +79,20 @@ struct CsiParameterStorage {
             }
         }
     }
+
+    mutating func copyValues() -> [Int] {
+        withView { Array($0) }
+    }
+
+    mutating func restore(_ values: [Int]) {
+        let clamped = min(values.count, Self.capacity)
+        withElements { elements in
+            for i in 0..<clamped {
+                elements[i] = values[i]
+            }
+        }
+        count = clamped
+    }
 }
 
 /// A read-only view of one sequence's parameters, valid for the duration of

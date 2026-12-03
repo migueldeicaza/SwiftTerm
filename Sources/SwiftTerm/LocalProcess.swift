@@ -31,6 +31,8 @@ private enum LocalProcessPhase {
     case idle
     case starting
     case running
+    case pausedForHandoff
+    case handedOff
     case terminating
     case exited
     case windingDown
@@ -112,6 +114,8 @@ private struct LocalProcessSessionState {
     var shellPid: pid_t = 0
     var terminateRequestedDuringStart = false
     var reaper: LocalProcessChildReaper?
+    var adoptedMonitor: AdoptedProcessExitMonitor?
+    var processStartTime: ProcessStartTime?
     var pipeline: TerminalIOPipeline?
     var writeChannel: DispatchIO?
 #if os(macOS)
@@ -426,11 +430,12 @@ public class LocalProcess {
         }
     }
     /// Indicates if the child process is currently running. This stays true
-    /// while the final output drain runs after the child has exited; see
-    /// `windingDown` for the window that follows.
+    /// while the final output drain runs after the child has exited, and while
+    /// paused during a two-phase handoff; see `windingDown` for the window that
+    /// follows exit.
     public var running: Bool {
         session.withLock {
-            $0.phase == .running || $0.phase == .terminating || $0.phase == .exited
+            $0.phase == .running || $0.phase == .pausedForHandoff || $0.phase == .terminating || $0.phase == .exited
         }
     }
 
@@ -446,14 +451,18 @@ public class LocalProcess {
             pipeline: TerminalIOPipeline?,
             writeChannel: DispatchIO?,
             reaper: LocalProcessChildReaper?,
+            adoptedMonitor: AdoptedProcessExitMonitor?,
             monitor: DispatchSourceProcess?,
+            pausedChildFd: Int32,
             killEscalationDelay: TimeInterval
         ) in
             let resources = (
                 state.pipeline,
                 state.writeChannel,
                 state.reaper,
+                state.adoptedMonitor,
                 state.childMonitor,
+                state.phase == .pausedForHandoff ? state.childfd : -1,
                 state.killEscalationDelay
             )
             state = LocalProcessSessionState()
@@ -464,12 +473,16 @@ public class LocalProcess {
             pipeline: TerminalIOPipeline?,
             writeChannel: DispatchIO?,
             reaper: LocalProcessChildReaper?,
+            adoptedMonitor: AdoptedProcessExitMonitor?,
+            pausedChildFd: Int32,
             killEscalationDelay: TimeInterval
         ) in
             let resources = (
                 state.pipeline,
                 state.writeChannel,
                 state.reaper,
+                state.adoptedMonitor,
+                state.phase == .pausedForHandoff ? state.childfd : -1,
                 state.killEscalationDelay
             )
             state = LocalProcessSessionState()
@@ -485,6 +498,9 @@ public class LocalProcess {
             DispatchQueue.global(qos: .utility).async {
                 pipeline.shutdown()
             }
+        }
+        if resources.pausedChildFd >= 0 {
+            close(resources.pausedChildFd)
         }
 #if os(macOS)
         // Deinit cancels the source before detached reaping. The exit event may
@@ -505,6 +521,16 @@ public class LocalProcess {
                 _ = reaper.wait()
                 // A descendant can keep the slave open after this child exits.
                 // End any blocked writes once the graceful attempt is over.
+                writeChannel?.close(flags: .stop)
+            }
+        } else if let adoptedMonitor = resources.adoptedMonitor {
+            adoptedMonitor.signal(SIGTERM)
+            let writeChannel = resources.writeChannel
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + resources.killEscalationDelay
+            ) {
+                adoptedMonitor.signal(SIGKILL)
+                adoptedMonitor.markExitedAndCancel()
                 writeChannel?.close(flags: .stop)
             }
         } else {
@@ -528,6 +554,7 @@ public class LocalProcess {
     private func childDidExit(generation: UInt64, status: Int32?) {
         let drain = session.withLock { state -> (
             pipeline: TerminalIOPipeline?,
+            adoptedMonitor: AdoptedProcessExitMonitor?,
             timeout: TimeInterval
         )? in
             guard state.generation == generation,
@@ -537,12 +564,16 @@ public class LocalProcess {
             state.phase = .exited
             state.shellPid = 0
             state.childfd = -1
+            let adoptedMonitor = state.adoptedMonitor
+            state.adoptedMonitor = nil
+            state.processStartTime = nil
             // Keep the pipeline published during the drain. The receive path
             // uses identity to accept every buffered batch from this pipeline.
-            return (state.pipeline, state.drainTimeout)
+            return (state.pipeline, adoptedMonitor, state.drainTimeout)
         }
         guard let drain else { return }
 
+        drain.adoptedMonitor?.markExitedAndCancel()
         _ = drain.pipeline?.drainAvailableAndShutdown(timeout: drain.timeout)
         let exitCode = Self.exitCode(fromWaitStatus: status)
 
@@ -671,6 +702,15 @@ public class LocalProcess {
             return .failure(.forkFailed(failure))
         }
 
+        // Mark the primary non-blocking before constructing DispatchIO. On
+        // Darwin, DispatchIO snapshots the open file description's flags at
+        // creation and restores them when closed — which would strip O_NONBLOCK
+        // from a live peer's TerminalIOPipeline after an SCM_RIGHTS handoff.
+        let initialFlags = fcntl(childfd, F_GETFL, 0)
+        if initialFlags >= 0 && (initialFlags & O_NONBLOCK) == 0 {
+            _ = fcntl(childfd, F_SETFL, initialFlags | O_NONBLOCK)
+        }
+
         let writeFd = duplicateDescriptor(childfd)
         guard writeFd >= 0 else {
             let failure = errno
@@ -685,6 +725,7 @@ public class LocalProcess {
             close(writeFd)
         }
 
+        let startTime = ProcessStartTime.current(for: shellPid)
         let launch = session.withLock { state -> (
             generation: UInt64,
             reaper: LocalProcessChildReaper,
@@ -700,8 +741,10 @@ public class LocalProcess {
             state.shellPid = shellPid
             state.childfd = childfd
             state.writeChannel = writeChannel
+            state.processStartTime = startTime
             let reaper = LocalProcessChildReaper(pid: shellPid)
             state.reaper = reaper
+            state.adoptedMonitor = nil
             return (state.generation, reaper, terminateRequested)
         }
 
@@ -710,6 +753,15 @@ public class LocalProcess {
         session.withLock { $0.pipeline = pipeline }
         pipeline.start()
 
+        armOwnedExitMonitoring(generation: launch.generation, shellPid: shellPid, reaper: launch.reaper)
+
+        if launch.terminateRequested {
+            launch.reaper.signal(SIGTERM)
+        }
+        return .success(())
+    }
+
+    private func armOwnedExitMonitoring(generation: UInt64, shellPid: pid_t, reaper: LocalProcessChildReaper) {
 #if os(macOS)
         let childMonitor: DispatchSourceProcess? = DispatchSource.makeProcessSource(
             identifier: shellPid, eventMask: .exit, queue: dispatchQueue)
@@ -720,8 +772,6 @@ public class LocalProcess {
             // the handler is set, it is dropped and never delivered again.
             // Also resume the pre-10.12 source because it starts suspended.
             let lifecycleReference = lifecycleReference
-            let reaper = launch.reaper
-            let generation = launch.generation
             childMonitor.setEventHandler {
                 Self.startChildWaiter {
                     let status = reaper.wait()
@@ -746,17 +796,278 @@ public class LocalProcess {
         }
 #else
         let lifecycleReference = lifecycleReference
-        let reaper = launch.reaper
-        let generation = launch.generation
         Self.startChildWaiter {
             let status = reaper.wait()
             let process = lifecycleReference.withLock { $0.value }
             process?.childDidExit(generation: generation, status: status)
         }
 #endif
+    }
+
+    private func armAdoptedExitMonitoring(generation: UInt64, shellPid: pid_t, startTime: ProcessStartTime?) {
+        let monitor = AdoptedProcessExitMonitor(pid: shellPid, startTime: startTime)
+        session.withLock { $0.adoptedMonitor = monitor }
+        let lifecycleReference = lifecycleReference
+        monitor.start { status in
+            lifecycleReference.withLock { $0.value }?.childDidExit(
+                generation: generation,
+                status: status)
+        }
+    }
+
+    /// Pauses PTY reading and exit monitoring for a two-phase `SCM_RIGHTS`
+    /// handoff without closing `childfd` and without signaling or reaping the
+    /// child process.
+    ///
+    /// Every byte already read by `TerminalIOPipeline` is delivered to the
+    /// delegate before this method returns. After this returns non-nil, the
+    /// caller must finish with either ``commitHandoff(reapIfOwned:)`` (once
+    /// the peer acknowledges receipt) or ``resumeAfterAbortedHandoff()`` on
+    /// failure.
+    ///
+    /// Must not be called from a pipeline worker thread.
+    public func pauseForHandoff() -> LocalProcessHandoffState? {
+        let paused = session.withLock { state -> (
+            generation: UInt64,
+            pipeline: TerminalIOPipeline?,
+            childfd: Int32,
+            shellPid: pid_t,
+            startTime: ProcessStartTime?,
+            isAdopted: Bool,
+            adoptedMonitor: AdoptedProcessExitMonitor?,
+            childMonitor: AnyObject?
+        )? in
+            guard state.phase == .running, state.childfd >= 0, state.shellPid > 0 else {
+                return nil
+            }
+            state.phase = .pausedForHandoff
+            let adoptedMonitor = state.adoptedMonitor
+            state.adoptedMonitor = nil
+#if os(macOS)
+            let childMonitor: AnyObject? = state.childMonitor
+            state.childMonitor = nil
+#else
+            let childMonitor: AnyObject? = nil
+#endif
+            // Keep `state.pipeline` published while it drains already-read
+            // ring slots so `pipeline(_:received:)` delivers them cleanly.
+            return (
+                state.generation,
+                state.pipeline,
+                state.childfd,
+                state.shellPid,
+                state.processStartTime,
+                state.reaper == nil,
+                adoptedMonitor,
+                childMonitor
+            )
+        }
+        guard let paused else { return nil }
+
+#if os(macOS)
+        (paused.childMonitor as? DispatchSourceProcess)?.cancel()
+#endif
+        paused.adoptedMonitor?.cancel()
+
+        let preserved = paused.pipeline?.shutdownPreservingDescriptor() ?? true
+        guard preserved else {
+            // The stream closed its descriptor on EOF concurrently.
+            let writeChannel = session.withLock { state -> DispatchIO? in
+                guard state.generation == paused.generation, state.phase == .pausedForHandoff else {
+                    return nil
+                }
+                state.pipeline = nil
+                state.childfd = -1
+                state.shellPid = 0
+                state.reaper = nil
+                state.processStartTime = nil
+                let wc = state.writeChannel
+                state.writeChannel = nil
+                state.phase = .idle
+                return wc
+            }
+            writeChannel?.close(flags: .stop)
+            return nil
+        }
+
+        let startTime = paused.startTime ?? ProcessStartTime.current(for: paused.shellPid)
+        session.withLock { state in
+            guard state.generation == paused.generation, state.phase == .pausedForHandoff else {
+                return
+            }
+            state.pipeline = nil
+            state.processStartTime = startTime
+        }
+        return LocalProcessHandoffState(
+            childfd: paused.childfd,
+            shellPid: paused.shellPid,
+            startTime: startTime,
+            isAdopted: paused.isAdopted
+        )
+    }
+
+    /// Resumes PTY reading and exit monitoring after a failed or aborted
+    /// two-phase handoff, leaving the running shell untouched.
+    public func resumeAfterAbortedHandoff() {
+        let resumed = session.withLock { state -> (
+            generation: UInt64,
+            childfd: Int32,
+            shellPid: pid_t,
+            reaper: LocalProcessChildReaper?,
+            startTime: ProcessStartTime?
+        )? in
+            guard state.phase == .pausedForHandoff, state.childfd >= 0, state.shellPid > 0 else {
+                return nil
+            }
+            state.generation &+= 1
+            state.phase = .running
+            return (state.generation, state.childfd, state.shellPid, state.reaper, state.processStartTime)
+        }
+        guard let resumed else { return }
+
+        let pipeline = TerminalIOPipeline(
+            fd: resumed.childfd, delegate: self, prepareDescriptor: preparePipelineDescriptor)
+        session.withLock { $0.pipeline = pipeline }
+        pipeline.start()
+
+        if let reaper = resumed.reaper {
+            armOwnedExitMonitoring(generation: resumed.generation, shellPid: resumed.shellPid, reaper: reaper)
+        } else {
+            armAdoptedExitMonitoring(generation: resumed.generation, shellPid: resumed.shellPid, startTime: resumed.startTime)
+        }
+    }
+
+    /// Completes a two-phase handoff after the receiving process acknowledges
+    /// receipt of the transferred descriptor.
+    ///
+    /// Closes this process's copies of the PTY descriptor without sending
+    /// `SIGTERM`/`SIGHUP`. When `reapIfOwned` is `true` and this process is
+    /// the kernel parent of the shell, starts a silent background `waitpid`
+    /// reaper so the child never remains a zombie if it exits while this
+    /// process stays alive.
+    public func commitHandoff(reapIfOwned: Bool = true) {
+        let committed = session.withLock { state -> (
+            childfd: Int32,
+            writeChannel: DispatchIO?,
+            reaper: LocalProcessChildReaper?
+        )? in
+            guard state.phase == .pausedForHandoff else {
+                return nil
+            }
+            let result = (state.childfd, state.writeChannel, state.reaper)
+            state.phase = .handedOff
+            state.childfd = -1
+            state.shellPid = 0
+            state.reaper = nil
+            state.adoptedMonitor = nil
+            state.processStartTime = nil
+            state.pipeline = nil
+            state.writeChannel = nil
+#if os(macOS)
+            state.childMonitor = nil
+#endif
+            return result
+        }
+        guard let committed else { return }
+
+        committed.writeChannel?.close(flags: .stop)
+        if committed.childfd >= 0 {
+            close(committed.childfd)
+        }
+        if reapIfOwned, let reaper = committed.reaper {
+            Self.startChildWaiter {
+                _ = reaper.wait()
+            }
+        }
+    }
+
+    /// Attaches this `LocalProcess` to an already-running shell whose PTY
+    /// master descriptor was received via `SCM_RIGHTS`.
+    ///
+    /// On `.success`, `LocalProcess` takes ownership of `childfd`. On
+    /// `.failure`, the caller remains responsible for closing `childfd`.
+    /// Exit status is observed with `kqueue` `EVFILT_PROC`
+    /// (`NOTE_EXIT | NOTE_EXITSTATUS`) on macOS, so exit codes remain accurate
+    /// even after XNU reparents the shell to `launchd` (PID 1).
+    @discardableResult
+    public func attachAdopted(
+        childfd: Int32,
+        shellPid: pid_t,
+        startTime: ProcessStartTime? = nil,
+        sendWinch: Bool = false
+    ) -> Result<Void, LocalProcessError> {
+        guard childfd >= 0, shellPid > 0 else {
+            return .failure(.notRunning)
+        }
+        let admitted = session.withLock { state -> Bool in
+            guard state.phase == .idle else { return false }
+            state.phase = .starting
+            return true
+        }
+        guard admitted else { return .failure(.alreadyRunning) }
+
+        _ = DescriptorFlags.setCloseOnExec(childfd)
+        // Ensure O_NONBLOCK is set before constructing DispatchIO so closing
+        // the write channel during a later chained handoff never strips
+        // O_NONBLOCK from the shared open file description.
+        let adoptedFlags = fcntl(childfd, F_GETFL, 0)
+        if adoptedFlags >= 0 && (adoptedFlags & O_NONBLOCK) == 0 {
+            _ = fcntl(childfd, F_SETFL, adoptedFlags | O_NONBLOCK)
+        }
+        let writeFd = duplicateDescriptor(childfd)
+        guard writeFd >= 0 else {
+            let failure = errno
+            finishLaunchFailure(.writeChannelFailed(failure), notify: false)
+            return .failure(.writeChannelFailed(failure))
+        }
+        let writeChannel = DispatchIO(type: .stream, fileDescriptor: writeFd, queue: writeQueue) { _ in
+            close(writeFd)
+        }
+
+        let delegate = delegateReference.withLock { $0.value }
+        var size = delegate?.getWindowSize() ?? winsize()
+        if size.ws_col > 0 && size.ws_row > 0 {
+            _ = PseudoTerminalHelpers.setWinSize(masterPtyDescriptor: childfd, windowSize: &size)
+        }
+
+        let resolvedStartTime = startTime ?? ProcessStartTime.current(for: shellPid)
+        let launch = session.withLock { state -> (
+            generation: UInt64,
+            terminateRequested: Bool
+        ) in
+            state.generation &+= 1
+            let terminateRequested = state.terminateRequestedDuringStart
+            state.terminateRequestedDuringStart = false
+            state.phase = terminateRequested ? .terminating : .running
+            state.shellPid = shellPid
+            state.childfd = childfd
+            state.writeChannel = writeChannel
+            state.reaper = nil
+            state.processStartTime = resolvedStartTime
+            return (state.generation, terminateRequested)
+        }
+
+        let pipeline = TerminalIOPipeline(
+            fd: childfd, delegate: self, prepareDescriptor: preparePipelineDescriptor)
+        session.withLock { $0.pipeline = pipeline }
+        pipeline.start()
+
+        armAdoptedExitMonitoring(generation: launch.generation, shellPid: shellPid, startTime: resolvedStartTime)
+
+        if sendWinch {
+            let fgGroup = tcgetpgrp(childfd)
+            if fgGroup > 0 {
+                _ = kill(-fgGroup, SIGWINCH)
+            }
+            if fgGroup != shellPid {
+                let monitor = session.withLock { $0.adoptedMonitor }
+                _ = monitor?.signal(SIGWINCH)
+            }
+        }
 
         if launch.terminateRequested {
-            launch.reaper.signal(SIGTERM)
+            let monitor = session.withLock { $0.adoptedMonitor }
+            _ = monitor?.signal(SIGTERM)
         }
         return .success(())
     }
@@ -770,24 +1081,28 @@ public class LocalProcess {
     /// indefinitely; send `SIGKILL` via `shellPid` to force it, or release
     /// the instance, whose deinitializer escalates after `killEscalationDelay`.
     public func terminate() {
-        let reaper = session.withLock { state -> LocalProcessChildReaper? in
+        let target = session.withLock { state -> (reaper: LocalProcessChildReaper?, adopted: AdoptedProcessExitMonitor?) in
             switch state.phase {
             case .starting:
                 // The fork is in flight and there is no PID to signal yet.
                 // Remember the request; the launch path signals once the
                 // child is published.
                 state.terminateRequestedDuringStart = true
-                return nil
+                return (nil, nil)
             case .running:
                 state.phase = .terminating
-                return state.reaper
+                return (state.reaper, state.adoptedMonitor)
             case .terminating:
-                return state.reaper
+                return (state.reaper, state.adoptedMonitor)
             default:
-                return nil
+                return (nil, nil)
             }
         }
-        reaper?.signal(SIGTERM)
+        if let reaper = target.reaper {
+            reaper.signal(SIGTERM)
+        } else {
+            _ = target.adopted?.signal(SIGTERM)
+        }
     }
     
     /**
@@ -871,11 +1186,26 @@ extension LocalProcess: TerminalIOPipelineDelegate {
     }
 
     func pipelineDidReachEOF(_ pipeline: TerminalIOPipeline) {
-        session.withLock { state in
-            guard state.pipeline === pipeline else { return }
+        let fallbackGeneration = session.withLock { state -> UInt64? in
+            guard state.pipeline === pipeline else { return nil }
             // The worker closes the descriptor after this callback. Publish
             // invalidation while it still holds its descriptor.
             state.childfd = -1
+            if state.reaper == nil, state.phase == .running || state.phase == .terminating {
+                return state.generation
+            }
+            return nil
+        }
+        if let generation = fallbackGeneration {
+            // On macOS, PTY EOF and kqueue EVFILT_PROC NOTE_EXIT can race by a
+            // few milliseconds. Give AdoptedProcessExitMonitor a short window
+            // to deliver the authoritative exit status before falling back.
+            let lifecycleReference = lifecycleReference
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
+                lifecycleReference.withLock { $0.value }?.childDidExit(
+                    generation: generation,
+                    status: nil)
+            }
         }
     }
 }

@@ -309,6 +309,25 @@ public final class BufferLine: CustomDebugStringConvertible {
         tailBlankCell = blankTailCell ?? PackedCell()
     }
 
+    init(restoringCells cells: [PackedCell],
+         wrapCause: WrapCause,
+         bidiState: BidiPresentationState,
+         renderMode: RenderLineMode,
+         semanticMarks: [SemanticMark],
+         semanticHardContinuationGroup: UInt64?,
+         arena: CellArena)
+    {
+        wrapValue = wrapCause
+        bidiStateValue = bidiState
+        renderModeValue = renderMode
+        semanticMarksValue = semanticMarks
+        semanticHardContinuationGroupValue = semanticHardContinuationGroup
+        storage = CellStoragePage(packedCells: cells, arena: arena)
+        usedStart = 0
+        usedLength = cells.count
+        tailBlankCell = PackedCell()
+    }
+
     public init (from other: BufferLine)
     {
         wrapValue = other.wrapValue

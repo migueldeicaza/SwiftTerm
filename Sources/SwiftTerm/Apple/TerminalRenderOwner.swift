@@ -361,6 +361,10 @@ final class TerminalRenderOwner: Sendable {
         currentSession()?.terminal.contentSnapshot(region: region, buffer: buffer)
     }
 
+    func stateSnapshot() -> TerminalStateSnapshot? {
+        currentSession()?.terminal.captureStateSnapshot()
+    }
+
     func keyboardEnhancementFlags() -> KittyKeyboardFlags {
         guard let terminal = currentSession()?.terminal else {
             return []

@@ -261,4 +261,24 @@ class CharSets {
         ]
         return all
     }
+
+    /// Returns a canonical key in `CharSets.all` matching `charset`, or `nil`
+    /// when `charset` is `nil` (the default US charset).
+    static func key(for charset: [UInt8: String]?) -> UInt8? {
+        guard let charset else { return nil }
+        // Check keys in deterministic order so aliases (e.g. '0'/'2', '5'/'C')
+        // serialize stably.
+        for key in all.keys.sorted() {
+            if all[key] == charset {
+                return key
+            }
+        }
+        return UInt8(ascii: "B")
+    }
+
+    /// Resolves a serialized charset key back to its lookup table.
+    static func table(for key: UInt8?) -> [UInt8: String]? {
+        guard let key else { return defaultCharset }
+        return all[key]
+    }
 }

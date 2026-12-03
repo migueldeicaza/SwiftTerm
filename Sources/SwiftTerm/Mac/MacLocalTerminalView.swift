@@ -597,6 +597,45 @@ open class LocalProcessTerminalView: TerminalView, TerminalViewDelegate {
         process.startProcess(executable: executable, args: args, environment: environment, execName: execName, currentDirectory: currentDirectory)
     }
 
+    /// Attaches this view's ``LocalProcess`` to an already-running shell whose
+    /// PTY master descriptor was received via `SCM_RIGHTS`.
+    ///
+    /// On `.success`, the view's process takes ownership of `childfd`. On
+    /// `.failure`, the caller remains responsible for closing `childfd`.
+    @discardableResult
+    public func attachAdoptedProcess(
+        childfd: Int32,
+        shellPid: pid_t,
+        startTime: ProcessStartTime? = nil,
+        sendWinch: Bool = false
+    ) -> Result<Void, LocalProcessError> {
+        processAdapter.updateWindowSize(getWindowSize())
+        acceptsProgressReports = true
+        return process.attachAdopted(
+            childfd: childfd,
+            shellPid: shellPid,
+            startTime: startTime,
+            sendWinch: sendWinch
+        )
+    }
+
+    /// Pauses the underlying local process for a two-phase handoff without
+    /// closing the PTY master descriptor or signaling the child.
+    public func pauseForHandoff() -> LocalProcessHandoffState? {
+        process.pauseForHandoff()
+    }
+
+    /// Resumes the underlying local process after a failed or aborted handoff.
+    public func resumeAfterAbortedHandoff() {
+        process.resumeAfterAbortedHandoff()
+    }
+
+    /// Completes a two-phase handoff after the receiving process acknowledges
+    /// receipt of the PTY master descriptor.
+    public func commitHandoff(reapIfOwned: Bool = true) {
+        process.commitHandoff(reapIfOwned: reapIfOwned)
+    }
+
     /**
      Terminate the process.
      */

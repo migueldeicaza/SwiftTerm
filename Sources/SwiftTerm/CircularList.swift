@@ -261,7 +261,7 @@ internal final class CircularBufferLineList {
     private var _count: Int
     var maxLength: Int {
         didSet {
-            if maxLength != oldValue {
+            if maxLength != oldValue && maxLength != capacity {
                 // Move the first `top` lines in logical order to the start of
                 // the new slots. Release the old slots that do not move. Set
                 // the other new slots to nil. `getCyclicIndex` must use the
@@ -357,6 +357,27 @@ internal final class CircularBufferLineList {
     /// Public version of the same method
     func debugGetCyclicIndex(_ index: Int) -> Int {
         return getCyclicIndex(index)
+    }
+
+    /// Replaces the ring contents with `newLines` and capacity `newMaxLength`.
+    func replaceAll(maxLength newMaxLength: Int, lines newLines: [BufferLine]) {
+        let targetCapacity = max(newMaxLength, newLines.count, 1)
+        storage.deinitialize(count: capacity)
+        storage.deallocate()
+
+        let newStorage = UnsafeMutablePointer<BufferLine?>.allocate(capacity: targetCapacity)
+        newStorage.initialize(repeating: nil, count: targetCapacity)
+        for (index, line) in newLines.enumerated() {
+            newStorage[index] = line
+            if isLive, let owner {
+                owner.lineAttached(line)
+            }
+        }
+        storage = newStorage
+        capacity = targetCapacity
+        startIndex = 0
+        _count = newLines.count
+        maxLength = targetCapacity
     }
 
     subscript (index: Int) -> BufferLine {

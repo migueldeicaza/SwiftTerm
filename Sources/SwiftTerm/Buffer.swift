@@ -2327,4 +2327,95 @@ public final class Buffer {
     /// OSC 22 state is separate for the normal and alternate screens. Keep cold
     /// state last so it does not move the fields read by the parse/render paths.
     var mousePointerShapes: [MousePointerShape?] = []
+
+    var semanticGroupCounterValue: UInt64 { semanticGroupCounter }
+
+    /// Restores this buffer's complete internal state from a snapshot.
+    func restoreFromSnapshot(
+        cols: Int,
+        rows: Int,
+        hasScrollback: Bool,
+        scrollback: Int?,
+        linesTop: Int,
+        x: Int,
+        y: Int,
+        yBase: Int,
+        yDisp: Int,
+        xDisp: Int,
+        xBase: Int,
+        pendingWrap: Bool,
+        scrollTop: Int,
+        scrollBottom: Int,
+        marginLeft: Int,
+        marginRight: Int,
+        tabStops: [Bool],
+        savedX: Int,
+        savedY: Int,
+        savedAttr: Attribute,
+        savedCharset: [UInt8: String]?,
+        savedOriginMode: Bool,
+        savedMarginMode: Bool,
+        savedCharacterProtection: Bool,
+        savedPendingWrap: Bool,
+        semanticContent: SemanticContent,
+        semanticInput: SemanticInputState,
+        semanticClickMode: SemanticPromptClickMode,
+        semanticUsesSpecialCursorKeys: Bool,
+        semanticGroupCounter: UInt64,
+        activeSemanticGroupID: UInt64,
+        semanticPromptStartRowIndex: Int?,
+        mousePointerShapes: [MousePointerShape?],
+        arena: CellArena,
+        restoredLines: [BufferLine]
+    ) {
+        self.cellArena = arena
+        self._cols = max(1, cols)
+        self._rows = max(1, rows)
+        self.hasScrollback = hasScrollback
+        self.scrollback = scrollback
+        let targetMaxLength: Int
+        if hasScrollback, let scrollback {
+            targetMaxLength = max(self._rows + max(0, scrollback), restoredLines.count, self._rows)
+        } else {
+            targetMaxLength = max(self._rows, restoredLines.count)
+        }
+        self._lines.replaceAll(maxLength: targetMaxLength, lines: restoredLines)
+        self.linesTop = max(0, linesTop)
+        let maxYBase = max(0, restoredLines.count - self._rows)
+        self._yBase = min(max(0, yBase), maxYBase)
+        self._yDisp = min(max(0, yDisp), maxYBase)
+        self.xDisp = max(0, xDisp)
+        self.xBase = max(0, xBase)
+        self._x = min(max(0, x), self._cols - 1)
+        self._y = min(max(0, y), self._rows - 1)
+        self.pendingWrap = pendingWrap
+        self._scrollTop = min(max(0, scrollTop), self._rows - 1)
+        self._scrollBottom = min(max(self._scrollTop, scrollBottom), self._rows - 1)
+        self._marginLeft = min(max(0, marginLeft), self._cols - 1)
+        self._marginRight = min(max(self._marginLeft, marginRight), self._cols - 1)
+        self.tabStops = tabStops
+        self.savedX = min(max(0, savedX), self._cols - 1)
+        self.savedY = min(max(0, savedY), self._rows - 1)
+        self.savedAttr = savedAttr
+        self.savedCharset = savedCharset
+        self.savedOriginMode = savedOriginMode
+        self.savedMarginMode = savedMarginMode
+        self.savedCharacterProtection = savedCharacterProtection
+        self.savedPendingWrap = savedPendingWrap
+        self.semanticContent = semanticContent
+        self.semanticInput = semanticInput
+        self.semanticClickMode = semanticClickMode
+        self.semanticUsesSpecialCursorKeys = semanticUsesSpecialCursorKeys
+        self.semanticGroupCounter = semanticGroupCounter
+        self.activeSemanticGroupID = activeSemanticGroupID
+        if let rowIndex = semanticPromptStartRowIndex, rowIndex >= 0, rowIndex < restoredLines.count {
+            self.semanticPromptStartLine = restoredLines[rowIndex]
+            self.semanticPromptStartRowCache = rowIndex
+        } else {
+            self.semanticPromptStartLine = nil
+            self.semanticPromptStartRowCache = 0
+        }
+        self.mousePointerShapes = mousePointerShapes
+        self.recalculateLinesWithImagesCount()
+    }
 }

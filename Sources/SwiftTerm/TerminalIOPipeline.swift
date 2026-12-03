@@ -129,6 +129,21 @@ final class TerminalIOPipeline: Sendable {
         sink.clear()
     }
 
+    /// Stops the worker permanently without closing the underlying PTY
+    /// descriptor, after delivering every batch already read into the ring.
+    /// Returns `true` when the descriptor was still open and preserved for
+    /// caller ownership, or `false` if the stream had already closed it.
+    /// Must not be called from a pipeline worker thread.
+    func shutdownPreservingDescriptor() -> Bool {
+        let (canWait, preserved) = worker.requestShutdownPreservingDescriptor()
+        assert(canWait, "A pipeline worker cannot wait for its own completion")
+        if canWait {
+            worker.waitUntilStopped()
+        }
+        sink.clear()
+        return preserved
+    }
+
     /// Deliver whatever is already readable, then stop, within `timeout`.
     /// Returns true when both worker threads have fully stopped (i.e. every
     /// buffered batch was delivered); false when the deadline expired first.
@@ -324,6 +339,7 @@ private final class TerminalIOPipelineWorker: @unchecked Sendable {
     private var runPhase: RunPhase = .streaming
     private var remainingThreads = 0
     private var descriptorsClosed = false
+    private var preserveFdOnClose = false
     private var started = false
     private var wakePipesReady = false
     private var naps = 0
@@ -426,6 +442,27 @@ private final class TerminalIOPipelineWorker: @unchecked Sendable {
             closeDescriptorsIfNeeded()
         }
         return !isCurrentWorker
+    }
+
+    /// Requests permanent shutdown while preserving `fd` for caller handoff.
+    /// Returns whether the caller may wait and whether `fd` was still open.
+    func requestShutdownPreservingDescriptor() -> (canWait: Bool, preserved: Bool) {
+        condition.lock()
+        let preserved = !descriptorsClosed && fd >= 0
+        if preserved {
+            preserveFdOnClose = true
+        }
+        runPhase = .quitting
+        if controlWriteFd >= 0 {
+            Self.writeWakeByte(controlWriteFd)
+        }
+        condition.broadcast()
+        let shouldClose = !started
+        condition.unlock()
+        if shouldClose {
+            closeDescriptorsIfNeeded()
+        }
+        return (!isCurrentWorker, preserved)
     }
 
     /// Requests a bounded drain of bytes that are already readable from the
@@ -902,7 +939,11 @@ private final class TerminalIOPipelineWorker: @unchecked Sendable {
         condition.lock()
         if !descriptorsClosed {
             descriptorsClosed = true
-            descriptors = [fd, controlReadFd, controlWriteFd, idleReadFd, idleWriteFd].filter { $0 >= 0 }
+            if preserveFdOnClose {
+                descriptors = [controlReadFd, controlWriteFd, idleReadFd, idleWriteFd].filter { $0 >= 0 }
+            } else {
+                descriptors = [fd, controlReadFd, controlWriteFd, idleReadFd, idleWriteFd].filter { $0 >= 0 }
+            }
             fd = -1
             controlReadFd = -1
             controlWriteFd = -1

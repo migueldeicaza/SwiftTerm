@@ -2024,6 +2024,25 @@ extension TerminalView {
         renderOwner.contentSnapshot(region: region, buffer: buffer)
     }
 
+    /// Captures a complete, lossless snapshot of the view's terminal emulator
+    /// state under the terminal lock, suitable for migrating a live session
+    /// between processes.
+    public nonisolated func captureStateSnapshot() -> TerminalStateSnapshot? {
+        renderOwner.stateSnapshot()
+    }
+
+    /// Restores a complete, lossless terminal emulator state snapshot and
+    /// schedules a full redraw and scrollbar update.
+    @MainActor
+    public func restoreStateSnapshot(_ snapshot: TerminalStateSnapshot) throws {
+        try withTerminal { terminal in
+            try terminal.restoreStateSnapshotLocked(snapshot)
+        }
+        updateScroller()
+        terminalDelegate?.scrolled(source: self, position: scrollPosition)
+        frameDriver.markDirty()
+    }
+
     /// Copies terminal buffer contents without exposing the mutable terminal.
     public nonisolated func getBufferAsData(
         kind: Terminal.BufferKind = .active,

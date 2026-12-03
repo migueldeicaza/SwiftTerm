@@ -39,8 +39,16 @@ class SixelDcsHandler : DcsHandler {
 
     private let limits: Limits
     var data: [UInt8]
-    private var invalid = false
+    private(set) var invalid = false
     private var pixelWrites = 0
+
+    func restore(data: [UInt8], invalid: Bool) {
+        self.data = data
+        self.invalid = invalid
+        self.pixels = []
+        self.palette = [:]
+        self.pixelWrites = 0
+    }
     // Nested lifetime: created per DCS sequence and held in the parser's
     // `activeDcsHandler` for that sequence only.
     unowned(unsafe) var terminal: Terminal

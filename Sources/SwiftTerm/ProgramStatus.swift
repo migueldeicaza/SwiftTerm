@@ -64,6 +64,14 @@ struct TerminalProgramStatusStore {
         updateOrder.append(record.id)
     }
 
+    mutating func restore(_ restoredRecords: [TerminalProgramStatus]) {
+        records.removeAll(keepingCapacity: true)
+        updateOrder.removeAll(keepingCapacity: true)
+        for record in restoredRecords {
+            replace(record)
+        }
+    }
+
     @discardableResult
     mutating func clear(id: String) -> Bool {
         remove { id.isEmpty || $0.id == id || $0.id.hasPrefix(id + "/") }

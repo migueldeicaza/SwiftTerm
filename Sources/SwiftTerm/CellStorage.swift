@@ -1018,6 +1018,16 @@ final class CellStoragePage {
         cells.initialize(repeating: packed)
     }
 
+    init(packedCells: [PackedCell], arena: CellArena) {
+        self.arena = arena
+        cells = .allocate(capacity: packedCells.count)
+        if !packedCells.isEmpty {
+            packedCells.withUnsafeBufferPointer { source in
+                cells.baseAddress!.initialize(from: source.baseAddress!, count: packedCells.count)
+            }
+        }
+    }
+
     init(copying other: CellStoragePage) {
         arena = other.arena
         cells = .allocate(capacity: other.count)
