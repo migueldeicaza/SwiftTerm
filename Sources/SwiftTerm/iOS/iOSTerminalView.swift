@@ -1263,7 +1263,14 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
 
         guard isFirstResponder else {
-            _ = becomeFirstResponder()
+            focusTap = nil
+            if !(allowMouseReporting && withTerminal({ $0.mouseMode.sendButtonPress() })),
+               let timestamp = (gestureRecognizer as? TerminalTapGestureRecognizer)?.firstTouchTimestamp {
+                // The host can scroll the buffer as soon as the keyboard starts to show.
+                let buffer = withTerminal { ObjectIdentifier($0.displayBuffer) }
+                focusTap = (timestamp, buffer, tapHit)
+            }
+            if !becomeFirstResponder() { focusTap = nil }
             return
         }
 
@@ -1317,6 +1324,17 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         frameDriver.markDirty()
     }
     
+    /// Uses the original buffer position only for the sequence that began by focusing.
+    private func selectionTapHit(_ gestureRecognizer: UITapGestureRecognizer) -> Position {
+        defer { focusTap = nil }
+        if let focusTap,
+           (gestureRecognizer as? TerminalTapGestureRecognizer)?.firstTouchTimestamp == focusTap.timestamp,
+           withTerminal({ ObjectIdentifier($0.displayBuffer) }) == focusTap.buffer {
+            return focusTap.position
+        }
+        return calculateTapHit(gesture: gestureRecognizer).grid
+    }
+
     @objc func doubleTap (_ gestureRecognizer: UITapGestureRecognizer)
     {
         guard gestureRecognizer.view != nil else { return }
@@ -1335,7 +1353,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
 
         if tapAction(tapCount: 2, gestureRecognizer: gestureRecognizer) == .selectWord {
-            let hit = calculateTapHit(gesture: gestureRecognizer).grid
+            let hit = selectionTapHit(gestureRecognizer)
             userSelectionGesture {
                 withTerminal { terminal in
                     selection.selectWordOrExpression(at: hit, in: terminal.displayBuffer)
@@ -1357,7 +1375,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
 
         if tapAction(tapCount: 3, gestureRecognizer: gestureRecognizer) == .selectLine {
-            let hit = calculateTapHit(gesture: gestureRecognizer).grid
+            let hit = selectionTapHit(gestureRecognizer)
             userSelectionGesture {
                 withTerminal { _ in selection.select(row: hit.row) }
             }
@@ -1754,11 +1772,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         let singleTap = TerminalTapGestureRecognizer (target: self, action: #selector(singleTap(_:)))
         addGestureRecognizer(singleTap)
         
-        let doubleTap = UITapGestureRecognizer (target: self, action: #selector(doubleTap(_:)))
+        let doubleTap = TerminalTapGestureRecognizer (target: self, action: #selector(doubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         addGestureRecognizer(doubleTap)
 
-        let tripleTap = UITapGestureRecognizer (target: self, action: #selector(tripleTap(_:)))
+        let tripleTap = TerminalTapGestureRecognizer (target: self, action: #selector(tripleTap(_:)))
         tripleTap.numberOfTapsRequired = 3
         addGestureRecognizer(tripleTap)
 
@@ -4482,6 +4500,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     private var pointerScrollAccumulator = WheelDistanceAccumulator<ProgramScrollRoute>()
     private var pointerScrollDelegate: PointerScrollGestureDelegate?
     private var singleTapDelegate: SingleTapGestureDelegate?
+    /// First tap's buffer position before its focus action can resize the terminal.
+    private var focusTap: (timestamp: TimeInterval, buffer: ObjectIdentifier, position: Position)?
 }
 
 @MainActor
