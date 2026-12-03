@@ -179,9 +179,11 @@ open class TerminalRenderView: UIView, CaretHost {
 
     /// The cell under `point` (in view coordinates). Row 0 is the top row.
     public func cell (at point: CGPoint) -> (column: Int, row: Int) {
-        guard cellDimension.width > 0, cellDimension.height > 0 else { return (0, 0) }
-        let column = Int(max(0, point.x) / cellDimension.width)
-        let row = Int(max(0, point.y) / cellDimension.height)
+        guard cellDimension.width.isFinite, cellDimension.width > 0,
+              cellDimension.height.isFinite, cellDimension.height > 0 else { return (0, 0) }
+        let maxCell = Int(Int32.max) - 1
+        let column = terminalCellIndex(offset: point.x, cellSize: cellDimension.width, maxIndex: maxCell)
+        let row = terminalCellIndex(offset: point.y, cellSize: cellDimension.height, maxIndex: maxCell)
         return (column, row)
     }
 

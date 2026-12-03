@@ -3616,15 +3616,22 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     func calculateMouseHitLocked (at point: CGPoint) -> (grid: Position, pixels: Position)
     {
         terminal.terminalLock.preconditionLocked()
+        let displayBuffer = terminal.displayBuffer
+        let maxCol = max (0, terminal.cols - 1)
+        let maxRow = max (0, displayBuffer.lines.count - 1)
+        guard let currentCellDimension = cellDimension else {
+            let safeRow = min (max (0, displayBuffer.yDisp), maxRow)
+            return (Position(col: 0, row: safeRow), Position(col: 0, row: 0))
+        }
         func toInt (_ p: NSPoint) -> Position {
             let scale = backingScaleFactor()
             let width = terminalPixelCount(
                 cells: terminal.cols,
-                cellPoints: cellDimension.width,
+                cellPoints: currentCellDimension.width,
                 scale: scale)
             let height = terminalPixelCount(
                 cells: terminal.rows,
-                cellPoints: cellDimension.height,
+                cellPoints: currentCellDimension.height,
                 scale: scale)
             return Position(
                 col: terminalDevicePixelIndex(
@@ -3636,13 +3643,17 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                     scale: scale,
                     pixelCount: height))
         }
-        let displayBuffer = terminal.displayBuffer
-        let col = Int (point.x / cellDimension.width)
-        let row = Int ((frame.height-point.y) / cellDimension.height)
-        var colValue = min (max (0, col), terminal.cols-1)
-        let bufferRow = row + displayBuffer.yDisp
-        let maxRow = max (0, displayBuffer.lines.count - 1)
-        let rowValue = min (max (0, bufferRow), maxRow)
+        var colValue = terminalCellIndex(
+            offset: point.x,
+            cellSize: currentCellDimension.width,
+            minIndex: 0,
+            maxIndex: maxCol)
+        let row = terminalCellIndex(
+            offset: frame.height - point.y,
+            cellSize: currentCellDimension.height,
+            minIndex: -displayBuffer.yDisp,
+            maxIndex: maxRow - displayBuffer.yDisp)
+        let rowValue = min (max (0, row + displayBuffer.yDisp), maxRow)
         // In BiDi rows the clicked (visual) column is translated back to the
         // logical buffer column it displays.
         if rowValue < displayBuffer.lines.count,
@@ -3663,10 +3674,10 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
-    private func sharedMouseEventLocked(with event: NSEvent) {
+    private func sharedMouseEventLocked(with event: NSEvent, at point: CGPoint? = nil) {
         terminal.terminalLock.preconditionLocked()
         let displayBuffer = terminal.displayBuffer
-        let hit = calculateMouseHitLocked(at: convert(event.locationInWindow, from: nil))
+        let hit = calculateMouseHitLocked(at: point ?? convert(event.locationInWindow, from: nil))
         let buttonFlags = encodeMouseEventLocked(with: event)
         let screenRow = max (0, min (displayBuffer.rows - 1, hit.grid.row - displayBuffer.yDisp))
         terminal.sendEvent(buttonFlags: buttonFlags, x: hit.grid.col, y: screenRow, pixelX: hit.pixels.col, pixelY: hit.pixels.row)
@@ -3826,7 +3837,16 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
+    private var ignoredPrimaryPointerPress = false
+
     open override func mouseDown(with event: NSEvent) {
+        let pressPoint = convert(event.locationInWindow, from: nil)
+        guard pressPoint.x.isFinite, pressPoint.y.isFinite else {
+            cancelLocalSelectionDragIfNeeded()
+            ignoredPrimaryPointerPress = true
+            return
+        }
+        ignoredPrimaryPointerPress = false
         let wasSelectionDrag = didSelectionDrag || optionDragIsLocal
         didSelectionDrag = false
         previousPressureStage = 0
@@ -3844,7 +3864,6 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                 didDrag: false,
                 clickCount: event.clickCount,
                 pressWasSemanticEligible: false)
-            let pressPoint = convert(event.locationInWindow, from: nil)
             let pressLocation = calculateMouseHitLocked(at: pressPoint).grid
             pointerPressPoint = pressPoint
             pointerPressGrid = pressLocation
@@ -3993,12 +4012,13 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 
     private func isSelectionDrag(to point: CGPoint, hit: Position, yDisp: Int) -> Bool {
         guard let pressPoint = pointerPressPoint,
-              let pressScreenGrid = pointerPressScreenGrid else {
+              let pressScreenGrid = pointerPressScreenGrid,
+              let currentCellDimension = cellDimension else {
             return false
         }
         let screenGrid = Position(col: hit.col, row: hit.row - yDisp)
         if screenGrid != pressScreenGrid { return true }
-        let threshold = max(3, min(cellDimension.width, cellDimension.height) / 2)
+        let threshold = max(3, min(currentCellDimension.width, currentCellDimension.height) / 2)
         return hypot(point.x - pressPoint.x, point.y - pressPoint.y) >= threshold
     }
     
@@ -4008,6 +4028,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             // got as a mouse report.
             let pressWasLocal = pointerPressSnapshot.pressWasSemanticEligible || optionDragIsLocal
             let wasSelectionDrag = didSelectionDrag || optionDragIsLocal
+            ignoredPrimaryPointerPress = false
             didSelectionDrag = false
             pointerPressSnapshot.pressWasSemanticEligible = false
             pointerPressPoint = nil
@@ -4030,7 +4051,27 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         stopSelectionAutoScrollTimer()
         autoScrollDelta = 0
         lastSelectionDragPoint = nil
+        guard !ignoredPrimaryPointerPress else {
+            return
+        }
         let releasePoint = convert(event.locationInWindow, from: nil)
+        guard releasePoint.x.isFinite, releasePoint.y.isFinite else {
+            // Skip local selection/link handling for a non-finite release, but
+            // still deliver any held press and mouse-release report (at the press
+            // location when available) so apps do not remain stuck with a pressed button.
+            withTerminal { terminal in
+                if let press = heldOptionPress {
+                    heldOptionPress = nil
+                    if reportsMouseLocked(for: event), terminal.mouseMode.sendButtonPress() {
+                        sharedMouseEventLocked(with: press)
+                    }
+                }
+                if reportsMouseLocked(for: event), terminal.mouseMode.sendButtonRelease() {
+                    sharedMouseEventLocked(with: event, at: pointerPressPoint)
+                }
+            }
+            return
+        }
         let (hit, startedDrag) = withTerminal { terminal -> (Position, Bool) in
             let hit = calculateMouseHitLocked(at: releasePoint).grid
             let leftReporting = releaseHeldOptionPressForDragLocked(to: releasePoint, hit: hit)
@@ -4112,7 +4153,13 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     }
     
     open override func mouseDragged(with event: NSEvent) {
+        guard !ignoredPrimaryPointerPress else {
+            return
+        }
         let point = convert(event.locationInWindow, from: nil)
+        guard point.x.isFinite, point.y.isFinite else {
+            return
+        }
         let dragInfo = withTerminal { terminal -> (hit: Position, displayYDisp: Int, displayRows: Int, handled: Bool) in
             let displayBuffer = terminal.displayBuffer
             let mouseHit = calculateMouseHitLocked(at: point)

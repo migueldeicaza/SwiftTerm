@@ -49,6 +49,35 @@ func terminalDevicePixelIndex(pointOffset: CGFloat, scale: CGFloat, pixelCount: 
     return Int(value)
 }
 
+func terminalCellIndex(
+    offset: CGFloat,
+    cellSize: CGFloat,
+    minIndex: Int = 0,
+    maxIndex: Int
+) -> Int {
+    let upper = max(minIndex, maxIndex)
+    let fallback = min(max(0, minIndex), upper)
+    guard !offset.isNaN, cellSize.isFinite, cellSize > 0 else {
+        return fallback
+    }
+    if offset.isInfinite {
+        return offset > 0 ? upper : minIndex
+    }
+    let raw = offset / cellSize
+    guard raw.isFinite else {
+        return offset >= 0 ? upper : minIndex
+    }
+    if raw <= CGFloat(minIndex) {
+        return minIndex
+    }
+    // CGFloat(Int.max) rounds up to 2^63, which traps when converted to Int.
+    let maxSafeFloat = CGFloat(Int.max).nextDown
+    if raw >= min(CGFloat(upper), maxSafeFloat) {
+        return upper
+    }
+    return min(max(minIndex, Int(raw)), upper)
+}
+
 #if os(iOS) || os(visionOS)
 import UIKit
 typealias TTColor = UIColor
@@ -2371,14 +2400,22 @@ extension TerminalView {
         let cellWidth = "W".size(withAttributes: fontAttributes).width
         #endif
         // Snap to pixel grid to avoid sub-pixel seams between adjacent cells
-        let scale = backingScaleFactor()
+        let scale = sanitizedBackingScale()
         // Remembered so the grid can be re-snapped when the view moves to a
         // screen with a different pixel density; see
         // `remeasureCellDimensionIfBackingScaleChanged`.
         cellDimensionBackingScale = scale
         let snappedWidth = (cellWidth * scale).rounded() / scale
         let snappedHeight = ceil(cellHeight * scale) / scale
-        return CellDimension(width: max(1, snappedWidth), height: max(min(snappedHeight, 8192), 1))
+        let safeWidth = snappedWidth.isNaN ? 1 : min(max(1, snappedWidth), 8192)
+        let safeHeight = snappedHeight.isNaN ? 1 : min(max(1, snappedHeight), 8192)
+        return CellDimension(width: safeWidth, height: safeHeight)
+    }
+
+    private func sanitizedBackingScale () -> CGFloat
+    {
+        let rawScale = backingScaleFactor()
+        return rawScale.isFinite && rawScale > 0 ? rawScale : 1
     }
 
     /// Re-snaps the cell grid when the view's pixel density no longer matches
@@ -2400,7 +2437,7 @@ extension TerminalView {
     @discardableResult
     func remeasureCellDimensionIfBackingScaleChanged () -> Bool
     {
-        guard window != nil, cellDimension != nil, backingScaleFactor() != cellDimensionBackingScale else {
+        guard window != nil, cellDimension != nil, sanitizedBackingScale() != cellDimensionBackingScale else {
             return false
         }
         cellDimension = computeFontDimensions()

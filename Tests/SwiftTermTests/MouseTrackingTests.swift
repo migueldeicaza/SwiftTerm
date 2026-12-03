@@ -60,6 +60,8 @@ private final class OtherMouseFallbackView: NSView {
         upEvents += 1
     }
 }
+#elseif os(iOS) || os(visionOS)
+import UIKit
 #endif
 
 struct MouseTrackingTests {
@@ -1269,6 +1271,130 @@ struct MouseTrackingTests {
 
         let sentString = String(bytes: delegate.sentData.flatMap { $0 }, encoding: .utf8)
         #expect(sentString == "\(esc)[<32;6;4M")
+    }
+
+    @Test @MainActor func calculateMouseHitHandlesNonFiniteAndExtremePoints() {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        let (cols, lineCount) = view.withTerminal { ($0.cols, $0.displayBuffer.lines.count) }
+        let badPoints: [CGPoint] = [
+            CGPoint(x: CGFloat.nan, y: CGFloat.nan),
+            CGPoint(x: CGFloat.infinity, y: -CGFloat.infinity),
+            CGPoint(x: -CGFloat.infinity, y: CGFloat.infinity),
+            CGPoint(x: CGFloat.greatestFiniteMagnitude, y: -CGFloat.greatestFiniteMagnitude),
+        ]
+        for point in badPoints {
+            let hit = view.calculateMouseHit(at: point)
+            #expect(hit.grid.col >= 0 && hit.grid.col < cols)
+            #expect(hit.grid.row >= 0 && hit.grid.row < lineCount)
+        }
+
+        view.cellDimension = CGSize(width: CGFloat(0), height: CGFloat.nan)
+        let degenerateHit = view.calculateMouseHit(at: CGPoint(x: 40, y: 40))
+        #expect(degenerateHit.grid.col == 0 && degenerateHit.grid.row == 0)
+
+        view.cellDimension = nil
+        let nilDimensionHit = view.calculateMouseHit(at: CGPoint(x: 40, y: 40))
+        #expect(nilDimensionHit.grid.col == 0 && nilDimensionHit.grid.row == 0)
+
+        let renderView = TerminalRenderView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        let maxCell = Int(Int32.max) - 1
+        for point in badPoints {
+            let cell = renderView.cell(at: point)
+            #expect(cell.column >= 0 && cell.column <= maxCell)
+            #expect(cell.row >= 0 && cell.row <= maxCell)
+        }
+    }
+
+    @Test @MainActor func nonFiniteMouseEventsDoNotStartOrExtendSelectionAndPreserveReleaseReporting() async throws {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        let window = NSWindow(
+            contentRect: view.frame,
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = view
+        let delegate = MouseMotionCapturingDelegate()
+        view.terminalDelegate = delegate
+        view.feed(text: "hello world from swiftterm")
+
+        let nanPoint = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+        let validPoint = CGPoint(
+            x: 6.5 * view.cellDimension.width,
+            y: view.frame.height - 0.5 * view.cellDimension.height
+        )
+        let dragPoint = CGPoint(
+            x: 10.5 * view.cellDimension.width,
+            y: view.frame.height - 0.5 * view.cellDimension.height
+        )
+
+        func makeEvent(_ type: NSEvent.EventType, at point: CGPoint, clickCount: Int = 1, number: Int) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                eventNumber: number, clickCount: clickCount, pressure: type == .leftMouseUp ? 0 : 1
+            ))
+        }
+
+        // 1. A non-finite double-click must not start a selection, and subsequent
+        // finite drag/release of that dropped press must not select or report.
+        view.mouseDown(with: try makeEvent(.leftMouseDown, at: nanPoint, clickCount: 2, number: 1))
+        #expect(!view.withTerminal { _ in view.selection.active })
+        view.mouseDragged(with: try makeEvent(.leftMouseDragged, at: dragPoint, number: 2))
+        view.mouseUp(with: try makeEvent(.leftMouseUp, at: dragPoint, number: 3))
+        #expect(!view.withTerminal { _ in view.selection.active })
+
+        // 2. After a valid press, non-finite drag and release must not fabricate a
+        // selection to column 0, and mouseUp's defer still clears drag state.
+        view.mouseDown(with: try makeEvent(.leftMouseDown, at: validPoint, number: 4))
+        view.mouseDragged(with: try makeEvent(.leftMouseDragged, at: nanPoint, number: 5))
+        #expect(!view.withTerminal { _ in view.selection.active })
+        view.mouseUp(with: try makeEvent(.leftMouseUp, at: nanPoint, number: 6))
+        #expect(!view.withTerminal { _ in view.selection.active })
+        #expect(!view.didSelectionDrag)
+
+        // 3. In SGR button-tracking mode, a dropped non-finite press must not emit
+        // unmatched drag/release reports, while a valid press + non-finite release
+        // must still emit the release report so apps don't stay stuck pressed.
+        view.feed(text: "\(esc)[?1002h\(esc)[?1006h")
+        delegate.sentData.removeAll()
+
+        view.mouseDown(with: try makeEvent(.leftMouseDown, at: nanPoint, number: 7))
+        view.mouseDragged(with: try makeEvent(.leftMouseDragged, at: dragPoint, number: 8))
+        view.mouseUp(with: try makeEvent(.leftMouseUp, at: dragPoint, number: 9))
+        await waitForTerminalViewCallbacks()
+        #expect(delegate.sentData.isEmpty)
+
+        view.mouseDown(with: try makeEvent(.leftMouseDown, at: validPoint, number: 10))
+        view.mouseUp(with: try makeEvent(.leftMouseUp, at: nanPoint, number: 11))
+        await waitForTerminalViewCallbacks()
+        let sent = String(bytes: delegate.sentData.flatMap { $0 }, encoding: .utf8) ?? ""
+        #expect(sent.contains("\(esc)[<0;7;1M"))
+        #expect(sent.contains("\(esc)[<0;7;1m"))
+    }
+#elseif os(iOS) || os(visionOS)
+    @Test @MainActor func calculateTapHitAndRenderViewCellHandleNonFiniteAndExtremePoints() {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        let (cols, lineCount) = view.withTerminal { ($0.cols, $0.displayBuffer.lines.count) }
+        let badPoints: [CGPoint] = [
+            CGPoint(x: CGFloat.nan, y: CGFloat.nan),
+            CGPoint(x: CGFloat.infinity, y: -CGFloat.infinity),
+            CGPoint(x: -CGFloat.infinity, y: CGFloat.infinity),
+            CGPoint(x: CGFloat.greatestFiniteMagnitude, y: CGFloat.infinity),
+        ]
+        for point in badPoints {
+            let hit = view.calculateTapHit(point: point)
+            #expect(hit.grid.col >= 0 && hit.grid.col < cols)
+            #expect(hit.grid.row >= 0 && hit.grid.row < lineCount)
+        }
+
+        let renderView = TerminalRenderView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        let maxCell = Int(Int32.max) - 1
+        for point in badPoints {
+            let cell = renderView.cell(at: point)
+            #expect(cell.column >= 0 && cell.column <= maxCell)
+            #expect(cell.row >= 0 && cell.row <= maxCell)
+        }
     }
 #endif
 

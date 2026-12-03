@@ -1079,13 +1079,21 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                     pixelCount: height))
         }
 
-        let col = Int (point.x / cellDimension.width)
-        let row = Int (point.y / cellDimension.height)
+        let displayBuffer = terminal.displayBuffer
+        let maxRow = max(0, displayBuffer.lines.count - 1)
+        let row = terminalCellIndex(
+            offset: point.y,
+            cellSize: cellDimension.height,
+            minIndex: -1,
+            maxIndex: maxRow)
         if row < 0 {
             return (Position(col: 0, row: 0), toInt (point))
         }
-        var logicalColumn = min(max(0, col), terminal.cols - 1)
-        let displayBuffer = terminal.displayBuffer
+        var logicalColumn = terminalCellIndex(
+            offset: point.x,
+            cellSize: cellDimension.width,
+            minIndex: 0,
+            maxIndex: max(0, terminal.cols - 1))
         if row < displayBuffer.lines.count,
            let bidiLayout = TerminalBidi.layout(row: row, buffer: displayBuffer,
                                                 cols: terminal.cols, terminal: terminal,
