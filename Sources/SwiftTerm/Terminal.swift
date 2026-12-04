@@ -10983,6 +10983,40 @@ extension Terminal {
             ).rawValue
         }
 
+        var inlineImages: [TerminalStateSnapshot.InlineImageAssetSnapshot] = []
+        var inlineImageByKey: [ObjectIdentifier: UInt32] = [:]
+        var usedInlineImageIDs: Set<UInt32> = []
+        var nextSyntheticImageID: UInt32 = 1
+
+        func internInlineImage(_ record: SnapshotInlineImageRecord) -> UInt32? {
+            if let existing = inlineImageByKey[record.assetKey] {
+                return existing
+            }
+            guard inlineImages.count < TerminalStateSnapshot.Limits.maxInlineImageAssets else {
+                return nil
+            }
+            let assetID: UInt32
+            if record.id != 0 && !usedInlineImageIDs.contains(record.id) {
+                assetID = record.id
+            } else {
+                while nextSyntheticImageID == 0 || usedInlineImageIDs.contains(nextSyntheticImageID) {
+                    nextSyntheticImageID &+= 1
+                }
+                assetID = nextSyntheticImageID
+                nextSyntheticImageID &+= 1
+            }
+            usedInlineImageIDs.insert(assetID)
+            let index = UInt32(inlineImages.count)
+            inlineImages.append(TerminalStateSnapshot.InlineImageAssetSnapshot(
+                id: assetID,
+                width: record.pixelWidth,
+                height: record.pixelHeight,
+                rgba: record.rgba
+            ))
+            inlineImageByKey[record.assetKey] = index
+            return index
+        }
+
         func captureBuffer(_ buf: Buffer) -> TerminalStateSnapshot.BufferSnapshot {
             let lineCount = buf.lines.count
             var capturedLines: [TerminalStateSnapshot.LineSnapshot] = []
@@ -11006,6 +11040,25 @@ extension Terminal {
                     }
                     runs.append(TerminalStateSnapshot.CellRun(count: currentCount, rawCell: currentRaw))
                 }
+                var capturedImages: [TerminalStateSnapshot.LineImageSnapshot] = []
+                if let lineImages = line.images, !lineImages.isEmpty {
+                    capturedImages.reserveCapacity(lineImages.count)
+                    for img in lineImages {
+                        guard let exportable = img as? SnapshotInlineImageExportable,
+                              let record = exportable.snapshotInlineImageRecord(),
+                              let assetIndex = internInlineImage(record) else {
+                            continue
+                        }
+                        capturedImages.append(TerminalStateSnapshot.LineImageSnapshot(
+                            assetIndex: assetIndex,
+                            column: record.column,
+                            width: record.width,
+                            height: record.height,
+                            sourceY: record.sourceY,
+                            sourceHeight: record.sourceHeight
+                        ))
+                    }
+                }
                 capturedLines.append(TerminalStateSnapshot.LineSnapshot(
                     wrapCause: line.wrapCause,
                     bidiState: line.bidiState,
@@ -11013,7 +11066,8 @@ extension Terminal {
                     semanticMarks: line.semanticMarks,
                     semanticHardContinuationGroup: line.semanticHardContinuationGroup,
                     cellCount: cellCount,
-                    runs: runs
+                    runs: runs,
+                    images: capturedImages
                 ))
             }
 
@@ -11267,6 +11321,7 @@ extension Terminal {
             styles: styles,
             graphemes: graphemes,
             hyperlinks: hyperlinks,
+            inlineImages: inlineImages,
             normalBuffer: normalSnap,
             altBuffer: altSnap,
             curAttr: curAttr,
@@ -11374,11 +11429,28 @@ extension Terminal {
     public func restoreStateSnapshotLocked(_ snapshot: TerminalStateSnapshot) throws {
         terminalLock.preconditionLocked()
 
-        guard snapshot.cols >= MINIMUM_COLS, snapshot.rows >= MINIMUM_ROWS else {
-            throw TerminalStateSnapshotError.invalidData("dimensions below minimum")
+        let limits = TerminalStateSnapshot.Limits.self
+        guard snapshot.cols >= MINIMUM_COLS, snapshot.cols <= limits.maxDimension,
+              snapshot.rows >= MINIMUM_ROWS, snapshot.rows <= limits.maxDimension else {
+            throw TerminalStateSnapshotError.invalidData("dimensions out of valid range \(snapshot.cols)x\(snapshot.rows)")
         }
         guard snapshot.gCharsetKeys.count == 4 else {
             throw TerminalStateSnapshotError.invalidData("expected 4 gCharset slots")
+        }
+        guard snapshot.gcharset >= 0 && snapshot.gcharset < 4 else {
+            throw TerminalStateSnapshotError.invalidData("gcharset out of range \(snapshot.gcharset)")
+        }
+        guard snapshot.characterProtectionModeRaw <= 2 else {
+            throw TerminalStateSnapshotError.invalidData("invalid characterProtectionMode \(snapshot.characterProtectionModeRaw)")
+        }
+        guard snapshot.mouseProtocolRaw <= 4 else {
+            throw TerminalStateSnapshotError.invalidData("invalid mouseProtocol \(snapshot.mouseProtocolRaw)")
+        }
+        guard snapshot.conformanceRaw <= 4 else {
+            throw TerminalStateSnapshotError.invalidData("invalid conformance \(snapshot.conformanceRaw)")
+        }
+        guard snapshot.parserState.semanticScanStateRaw <= 3 else {
+            throw TerminalStateSnapshotError.invalidData("invalid semanticScanState \(snapshot.parserState.semanticScanStateRaw)")
         }
         guard let restoredParserState = ParserState(rawValue: snapshot.parserState.currentStateRaw) else {
             throw TerminalStateSnapshotError.invalidData("invalid ParserState \(snapshot.parserState.currentStateRaw)")
@@ -11387,6 +11459,24 @@ extension Terminal {
               snapshot.defaultAnsiColors.count == 256,
               snapshot.ansiColors.count == 256 else {
             throw TerminalStateSnapshotError.invalidData("invalid palette array lengths")
+        }
+
+        // Validate and construct inline raster image assets before mutating `self`.
+        var restoredRasterImages: [TerminalRasterImage] = []
+        restoredRasterImages.reserveCapacity(snapshot.inlineImages.count)
+        for asset in snapshot.inlineImages {
+            guard asset.width > 0, asset.height > 0,
+                  asset.width <= limits.maxInlineImagePixelDimension,
+                  asset.height <= limits.maxInlineImagePixelDimension else {
+                throw TerminalStateSnapshotError.invalidData("invalid inline image dimensions \(asset.width)x\(asset.height)")
+            }
+            let (pixels, pOverflow) = asset.width.multipliedReportingOverflow(by: asset.height)
+            let (expectedBytes, bOverflow) = pixels.multipliedReportingOverflow(by: 4)
+            guard !pOverflow, !bOverflow, asset.rgba.count == expectedBytes,
+                  let raster = TerminalRasterImage(id: asset.id, width: asset.width, height: asset.height, rgba: asset.rgba) else {
+                throw TerminalStateSnapshotError.invalidData("invalid inline image RGBA payload size")
+            }
+            restoredRasterImages.append(raster)
         }
 
         // 1. Build fresh CellArena and pre-intern snapshot styles and graphemes.
@@ -11412,10 +11502,50 @@ extension Terminal {
             }
         }
 
-        // Validate and expand both buffers BEFORE mutating `self` so failures leave terminal untouched.
-        func validateBuffer(_ buf: TerminalStateSnapshot.BufferSnapshot) throws {
+        // Validate both buffers and Kitty screens BEFORE mutating `self` so any
+        // malformed snapshot throws cleanly and leaves the terminal untouched.
+        func validateBuffer(
+            _ buf: TerminalStateSnapshot.BufferSnapshot,
+            requireMatchingTerminalSize: Bool,
+            allowEmptyLines: Bool
+        ) throws {
+            guard buf.cols >= MINIMUM_COLS, buf.cols <= limits.maxDimension,
+                  buf.rows >= MINIMUM_ROWS, buf.rows <= limits.maxDimension else {
+                throw TerminalStateSnapshotError.invalidData("invalid buffer dimensions \(buf.cols)x\(buf.rows)")
+            }
+            if requireMatchingTerminalSize {
+                guard buf.cols == snapshot.cols, buf.rows == snapshot.rows else {
+                    throw TerminalStateSnapshotError.invalidData(
+                        "buffer dimensions \(buf.cols)x\(buf.rows) do not match snapshot \(snapshot.cols)x\(snapshot.rows)")
+                }
+            }
+            if allowEmptyLines {
+                guard buf.lines.isEmpty || buf.lines.count >= buf.rows else {
+                    throw TerminalStateSnapshotError.invalidData(
+                        "buffer has \(buf.lines.count) lines but requires at least \(buf.rows) rows")
+                }
+            } else {
+                guard buf.lines.count >= buf.rows else {
+                    throw TerminalStateSnapshotError.invalidData(
+                        "buffer has \(buf.lines.count) lines but requires at least \(buf.rows) rows")
+                }
+            }
+            guard buf.tabStops.count >= buf.cols else {
+                throw TerminalStateSnapshotError.invalidData(
+                    "tabStops count \(buf.tabStops.count) is smaller than buffer cols \(buf.cols)")
+            }
             for line in buf.lines {
+                guard line.cellCount >= buf.cols, line.cellCount <= limits.maxDimension else {
+                    throw TerminalStateSnapshotError.invalidData(
+                        "line cellCount \(line.cellCount) invalid for buffer width \(buf.cols)")
+                }
+                var totalCells = 0
                 for run in line.runs {
+                    let (nextTotal, overflow) = totalCells.addingReportingOverflow(Int(run.count))
+                    guard !overflow, nextTotal <= line.cellCount else {
+                        throw TerminalStateSnapshotError.invalidData("line runs exceed cellCount")
+                    }
+                    totalCells = nextTotal
                     let cell = PackedCell(rawValue: run.rawCell)
                     guard cell.hasValidEncoding else {
                         throw TerminalStateSnapshotError.invalidData("invalid PackedCell encoding")
@@ -11436,10 +11566,65 @@ extension Terminal {
                         }
                     }
                 }
+                guard totalCells == line.cellCount else {
+                    throw TerminalStateSnapshotError.invalidData(
+                        "line runs total \(totalCells) != cellCount \(line.cellCount)")
+                }
+                for img in line.images {
+                    guard Int(img.assetIndex) < restoredRasterImages.count else {
+                        throw TerminalStateSnapshotError.invalidData("inline image assetIndex out of bounds")
+                    }
+                    guard img.column >= 0,
+                          img.width.isFinite, img.width > 0,
+                          img.height.isFinite, img.height > 0,
+                          img.sourceY.isFinite, img.sourceY >= 0,
+                          img.sourceHeight.isFinite, img.sourceHeight > 0 else {
+                        throw TerminalStateSnapshotError.invalidData("invalid inline image slice geometry")
+                    }
+                }
             }
         }
-        try validateBuffer(snapshot.normalBuffer)
-        try validateBuffer(snapshot.altBuffer)
+
+        func validateKittyScreen(_ screen: TerminalStateSnapshot.KittyScreenSnapshot) throws {
+            for img in screen.images {
+                guard img.width > 0, img.height > 0,
+                      img.width <= limits.maxKittyPixelDimension,
+                      img.height <= limits.maxKittyPixelDimension,
+                      img.byteSize >= 0 else {
+                    throw TerminalStateSnapshotError.invalidData("invalid Kitty image dimensions \(img.width)x\(img.height)")
+                }
+                let (pixels, pOverflow) = img.width.multipliedReportingOverflow(by: img.height)
+                let (expectedBytes, bOverflow) = pixels.multipliedReportingOverflow(by: 4)
+                guard !pOverflow, !bOverflow, img.rgba.count == expectedBytes else {
+                    throw TerminalStateSnapshotError.invalidData("Kitty image RGBA byte count mismatch")
+                }
+                if let anim = img.animation {
+                    guard !anim.frames.isEmpty,
+                          anim.currentIndex >= 0, anim.currentIndex < anim.frames.count,
+                          anim.playbackStateRaw <= 2 else {
+                        throw TerminalStateSnapshotError.invalidData("invalid Kitty animation metadata")
+                    }
+                    for frame in anim.frames {
+                        guard frame.rgba.count == expectedBytes else {
+                            throw TerminalStateSnapshotError.invalidData("Kitty animation frame RGBA byte count mismatch")
+                        }
+                    }
+                }
+            }
+        }
+
+        try validateBuffer(
+            snapshot.normalBuffer,
+            requireMatchingTerminalSize: !snapshot.isAlternateBuffer,
+            allowEmptyLines: false
+        )
+        try validateBuffer(
+            snapshot.altBuffer,
+            requireMatchingTerminalSize: true,
+            allowEmptyLines: !snapshot.isAlternateBuffer
+        )
+        try validateKittyScreen(snapshot.kittyGraphics.primary)
+        try validateKittyScreen(snapshot.kittyGraphics.alternate)
 
         // 2. Replace hyperlink TinyAtoms cleanly.
         let oldAtoms = payloads.releaseAll()
@@ -11485,7 +11670,7 @@ extension Terminal {
                         cells.append(cell)
                     }
                 }
-                rebuilt.append(BufferLine(
+                let line = BufferLine(
                     restoringCells: cells,
                     wrapCause: lineSnap.wrapCause,
                     bidiState: lineSnap.bidiState,
@@ -11493,7 +11678,20 @@ extension Terminal {
                     semanticMarks: lineSnap.semanticMarks,
                     semanticHardContinuationGroup: lineSnap.semanticHardContinuationGroup,
                     arena: newArena
-                ))
+                )
+                if !lineSnap.images.isEmpty {
+                    line.images = lineSnap.images.map { img in
+                        RasterLineImage(
+                            image: restoredRasterImages[Int(img.assetIndex)],
+                            column: img.column,
+                            width: img.width,
+                            height: img.height,
+                            sourceY: img.sourceY,
+                            sourceHeight: img.sourceHeight
+                        )
+                    }
+                }
+                rebuilt.append(line)
             }
             return rebuilt
         }
@@ -11598,6 +11796,11 @@ extension Terminal {
         self.alternateScrollMode = snapshot.alternateScrollMode
         self.synchronizedOutputActive = snapshot.synchronizedOutputActive
         self.synchronizedOutputGeneration &+= 1
+        self.synchronizedOutputWatchdogDirty = false
+        self.applySynchronizedOutputWatchdog(
+            active: self.synchronizedOutputActive,
+            generation: self.synchronizedOutputGeneration
+        )
         self.colorSchemeUpdatesEnabled = snapshot.colorSchemeUpdatesEnabled
         self.colorScheme = snapshot.colorSchemeIsLight ? .light : .dark
         self.visibilityReportsEnabled = snapshot.visibilityReportsEnabled
@@ -11801,7 +12004,7 @@ extension Terminal {
             kittyGraphicsState.pending = nil
         }
         updateHasKittyPlacements()
-        kittyAnimationTimerSerial &+= 1
+        kittyGraphicsDidActivateScreen()
 
         // 8. Restore mid-escape-sequence parser & print state.
         let p = snapshot.parserState

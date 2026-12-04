@@ -27,7 +27,24 @@ public struct TerminalRasterPlacement {
     public let sourceHeight: Double
 }
 
-private final class RasterLineImage: TerminalImage {
+struct SnapshotInlineImageRecord {
+    let assetKey: ObjectIdentifier
+    let id: UInt32
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let rgba: [UInt8]
+    let column: Int
+    let width: Double
+    let height: Double
+    let sourceY: Double
+    let sourceHeight: Double
+}
+
+protocol SnapshotInlineImageExportable: TerminalImage {
+    func snapshotInlineImageRecord() -> SnapshotInlineImageRecord?
+}
+
+final class RasterLineImage: TerminalImage, SnapshotInlineImageExportable {
     let image: TerminalRasterImage
     let width: Double
     let height: Double
@@ -40,6 +57,22 @@ private final class RasterLineImage: TerminalImage {
     init(image: TerminalRasterImage, column: Int, width: Double, height: Double, sourceY: Double, sourceHeight: Double) {
         self.image = image; col = column; self.width = width; self.height = height
         self.sourceY = sourceY; self.sourceHeight = sourceHeight
+    }
+
+    func snapshotInlineImageRecord() -> SnapshotInlineImageRecord? {
+        guard !image.rgba.isEmpty else { return nil }
+        return SnapshotInlineImageRecord(
+            assetKey: ObjectIdentifier(image),
+            id: image.id,
+            pixelWidth: image.width,
+            pixelHeight: image.height,
+            rgba: image.rgba,
+            column: col,
+            width: width,
+            height: height,
+            sourceY: sourceY,
+            sourceHeight: sourceHeight
+        )
     }
 }
 
@@ -128,6 +161,32 @@ extension Terminal {
             }
         }
         return result
+    }
+
+    /// Returns every unique live `TerminalRasterImage` currently referenced by
+    /// the normal or alternate buffer. Call while holding `terminalLock`.
+    public func allRasterImagesLocked() -> [TerminalRasterImage] {
+        terminalLock.preconditionLocked()
+        var seen: Set<ObjectIdentifier> = []
+        var result: [TerminalRasterImage] = []
+        for buf in [normalBuffer, altBuffer] {
+            for idx in 0..<buf.lines.count {
+                guard let images = buf.lines[idx].images else { continue }
+                for item in images {
+                    guard let stripe = item as? RasterLineImage, !stripe.image.rgba.isEmpty else { continue }
+                    let key = ObjectIdentifier(stripe.image)
+                    if seen.insert(key).inserted {
+                        result.append(stripe.image)
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    /// Thread-safe wrapper around ``allRasterImagesLocked()``.
+    public func allRasterImages() -> [TerminalRasterImage] {
+        terminalLock.withLock { allRasterImagesLocked() }
     }
 }
 #endif

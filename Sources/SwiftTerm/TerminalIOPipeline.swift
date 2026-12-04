@@ -135,13 +135,30 @@ final class TerminalIOPipeline: Sendable {
     /// caller ownership, or `false` if the stream had already closed it.
     /// Must not be called from a pipeline worker thread.
     func shutdownPreservingDescriptor() -> Bool {
-        let (canWait, preserved) = worker.requestShutdownPreservingDescriptor()
+        let (canWait, preserved, _) = worker.requestShutdownPreservingDescriptor()
         assert(canWait, "A pipeline worker cannot wait for its own completion")
         if canWait {
             worker.waitUntilStopped()
         }
         sink.clear()
         return preserved
+    }
+
+    /// Begins a permanent shutdown preserving the underlying PTY descriptor
+    /// without blocking. Callers that must pump a delivery queue on the
+    /// current thread use this together with `isStopped` and `clearSink()`.
+    func beginShutdownPreservingDescriptor(
+        onStopped: @escaping @Sendable () -> Void
+    ) -> (canWait: Bool, preserved: Bool, alreadyStopped: Bool) {
+        worker.requestShutdownPreservingDescriptor(onStopped: onStopped)
+    }
+
+    var isStopped: Bool {
+        worker.isStopped
+    }
+
+    func clearSink() {
+        sink.clear()
     }
 
     /// Deliver whatever is already readable, then stop, within `timeout`.
@@ -340,6 +357,7 @@ private final class TerminalIOPipelineWorker: @unchecked Sendable {
     private var remainingThreads = 0
     private var descriptorsClosed = false
     private var preserveFdOnClose = false
+    private var onStoppedCallback: (@Sendable () -> Void)?
     private var started = false
     private var wakePipesReady = false
     private var naps = 0
@@ -445,8 +463,11 @@ private final class TerminalIOPipelineWorker: @unchecked Sendable {
     }
 
     /// Requests permanent shutdown while preserving `fd` for caller handoff.
-    /// Returns whether the caller may wait and whether `fd` was still open.
-    func requestShutdownPreservingDescriptor() -> (canWait: Bool, preserved: Bool) {
+    /// Returns whether the caller may wait, whether `fd` was still open, and
+    /// whether the worker threads have already stopped.
+    func requestShutdownPreservingDescriptor(
+        onStopped: (@Sendable () -> Void)? = nil
+    ) -> (canWait: Bool, preserved: Bool, alreadyStopped: Bool) {
         condition.lock()
         let preserved = !descriptorsClosed && fd >= 0
         if preserved {
@@ -456,13 +477,23 @@ private final class TerminalIOPipelineWorker: @unchecked Sendable {
         if controlWriteFd >= 0 {
             Self.writeWakeByte(controlWriteFd)
         }
+        let alreadyStopped = !started || remainingThreads == 0
+        if !alreadyStopped, let onStopped {
+            onStoppedCallback = onStopped
+        }
         condition.broadcast()
         let shouldClose = !started
         condition.unlock()
         if shouldClose {
             closeDescriptorsIfNeeded()
         }
-        return (!isCurrentWorker, preserved)
+        return (!isCurrentWorker, preserved, alreadyStopped)
+    }
+
+    var isStopped: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return !started || remainingThreads == 0
     }
 
     /// Requests a bounded drain of bytes that are already readable from the
@@ -570,7 +601,7 @@ private final class TerminalIOPipelineWorker: @unchecked Sendable {
                 }
             }
             if done && count == 0 {
-                notifyEOF = runPhase == .streaming
+                notifyEOF = runPhase == .streaming && !preserveFdOnClose
                 condition.unlock()
                 if notifyEOF {
                     sink.reachedEOF()
@@ -921,16 +952,20 @@ private final class TerminalIOPipelineWorker: @unchecked Sendable {
 
     private func threadDidExit() {
         var shouldClose = false
+        var stoppedCallback: (@Sendable () -> Void)?
         condition.lock()
         precondition(remainingThreads > 0, "TerminalIOPipeline worker count underflow")
         remainingThreads -= 1
         if remainingThreads == 0 {
             shouldClose = true
+            stoppedCallback = onStoppedCallback
+            onStoppedCallback = nil
         }
         condition.broadcast()
         condition.unlock()
         if shouldClose {
             closeDescriptorsIfNeeded()
+            stoppedCallback?()
         }
     }
 

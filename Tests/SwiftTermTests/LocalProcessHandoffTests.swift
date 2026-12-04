@@ -275,5 +275,196 @@ final class LocalProcessHandoffTests: XCTestCase {
         wait(for: [exitedB], timeout: 5)
         XCTAssertNil(observedExitCode)
     }
+
+    /// Finding 1: Calling `pauseForHandoff()` on `DispatchQueue.main` when
+    /// `directDelivery == false` must drain already-read ring slots on the
+    /// main thread without deadlocking in `waitUntilStopped()`.
+    func testPauseForHandoffOnMainQueueWithQueuedDeliveryDoesNotDeadlock() {
+        XCTAssertTrue(Thread.isMainThread)
+        let delegate = HandoffTestDelegate()
+        let exited = expectation(description: "shell exited after main-queue pause/resume")
+        var observedExitCode: Int32?
+        delegate.setOnExit { code in
+            observedExitCode = code
+            exited.fulfill()
+        }
+
+        let process = LocalProcess(delegate: delegate, dispatchQueue: .main, directDelivery: false)
+        guard case .success = process.startProcessChecked(executable: "/bin/sh", args: ["-s"]) else {
+            return XCTFail("Failed to start shell")
+        }
+
+        // Stream bursts of output so the parse thread is actively delivering on DispatchQueue.main.
+        process.send(data: Array("i=0; while [ $i -lt 500 ]; do echo LINE_$i; i=$((i+1)); done; echo BURST_DONE\n".utf8)[...])
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+
+        // Must complete promptly on main thread with zero deadlock.
+        guard let paused = process.pauseForHandoff() else {
+            return XCTFail("Expected pauseForHandoff on main queue to succeed")
+        }
+        XCTAssertGreaterThanOrEqual(paused.childfd, 0)
+
+        process.resumeAfterAbortedHandoff()
+        XCTAssertTrue(delegate.waitForOutput(containing: "BURST_DONE"))
+
+        process.send(data: Array("exit 11\n".utf8)[...])
+        wait(for: [exited], timeout: 5)
+        XCTAssertEqual(observedExitCode, 11)
+    }
+
+    /// Findings 2 & 3: If a shell exits while paused in `.pausedForHandoff`,
+    /// `resumeAfterAbortedHandoff()` must reap it and report the real exit code.
+    func testShellExitingWhilePausedIsReapedAndNotifiesOnResume() {
+        let delegate = HandoffTestDelegate()
+        let exited = expectation(description: "shell exit during pause delivered on resume")
+        var observedExitCode: Int32?
+        delegate.setOnExit { code in
+            observedExitCode = code
+            exited.fulfill()
+        }
+
+        let process = LocalProcess(delegate: delegate)
+        guard case .success = process.startProcessChecked(
+            executable: "/bin/sh",
+            args: ["-c", "echo STARTED; sleep 0.2; exit 23"]
+        ) else {
+            return XCTFail("Failed to start shell")
+        }
+        let pid = process.shellPid
+        XCTAssertTrue(delegate.waitForOutput(containing: "STARTED"))
+
+        guard process.pauseForHandoff() != nil else {
+            return XCTFail("Expected pauseForHandoff to succeed")
+        }
+
+        // Wait long enough for the child to exit while paused.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.45))
+
+        process.resumeAfterAbortedHandoff()
+        wait(for: [exited], timeout: 5)
+        XCTAssertEqual(observedExitCode, 23)
+
+        // Confirm no zombie remains.
+        let deadline = Date().addingTimeInterval(2.0)
+        var stillExists = true
+        while Date() < deadline {
+            if kill(pid, 0) == -1 && errno == ESRCH {
+                stillExists = false
+                break
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertFalse(stillExists, "Child PID \(pid) should be reaped with no zombie")
+    }
+
+    /// Finding 4: `LocalProcess` returns to `.idle` after `commitHandoff()`
+    /// so the same instance can launch or adopt a new process.
+    func testInstanceIsReusableAfterCommitHandoff() {
+        let delegateA = HandoffTestDelegate()
+        let delegateB = HandoffTestDelegate()
+        let processA = LocalProcess(delegate: delegateA)
+
+        guard case .success = processA.startProcessChecked(executable: "/bin/sh", args: ["-s"]) else {
+            return XCTFail("First start failed")
+        }
+        processA.send(data: Array("echo FIRST\n".utf8)[...])
+        XCTAssertTrue(delegateA.waitForOutput(containing: "FIRST"))
+
+        guard let paused = processA.pauseForHandoff() else {
+            return XCTFail("pauseForHandoff failed")
+        }
+        let fdB = fcntl(paused.childfd, F_DUPFD_CLOEXEC, 0)
+        let processB = LocalProcess(delegate: delegateB)
+        guard case .success = processB.attachAdopted(
+            childfd: fdB,
+            shellPid: paused.shellPid,
+            startTime: paused.startTime
+        ) else {
+            close(fdB)
+            return XCTFail("attachAdopted failed")
+        }
+        processA.commitHandoff(reapIfOwned: true)
+        XCTAssertFalse(processA.running)
+
+        // Terminate handed-off shell via B so it cleans up.
+        let exitedB = expectation(description: "handed-off shell exited")
+        delegateB.setOnExit { _ in exitedB.fulfill() }
+        processB.send(data: Array("exit 0\n".utf8)[...])
+        wait(for: [exitedB], timeout: 5)
+
+        // Reuse processA directly — must NOT fail with .alreadyRunning.
+        let exitedReuse = expectation(description: "reused process exited with 9")
+        var reuseExitCode: Int32?
+        delegateA.setOnExit { code in
+            reuseExitCode = code
+            exitedReuse.fulfill()
+        }
+        let reuseResult = processA.startProcessChecked(
+            executable: "/bin/sh",
+            args: ["-c", "echo REUSED; exit 9"]
+        )
+        guard case .success = reuseResult else {
+            return XCTFail("Expected processA reuse to succeed after commitHandoff, got \(reuseResult)")
+        }
+        XCTAssertTrue(delegateA.waitForOutput(containing: "REUSED"))
+        wait(for: [exitedReuse], timeout: 5)
+        XCTAssertEqual(reuseExitCode, 9)
+    }
+
+#if os(macOS)
+    /// Finding 5: On macOS, PTY EOF must not terminate an adopted process after
+    /// 150 ms while the process is still alive; kqueue EVFILT_PROC must deliver
+    /// the real exit code when the process actually exits.
+    func testAdoptedProcessClosingStdioDoesNotFalselyTerminateBeforeExit() {
+        let delegateA = HandoffTestDelegate()
+        let delegateB = HandoffTestDelegate()
+        let exitedB = expectation(description: "adopted process exited with 19 after closing stdio")
+        var observedExitCode: Int32?
+        var exitTimestamp: Date?
+        delegateB.setOnExit { code in
+            observedExitCode = code
+            exitTimestamp = Date()
+            exitedB.fulfill()
+        }
+
+        var processA: LocalProcess? = LocalProcess(delegate: delegateA)
+        guard case .success = processA!.startProcessChecked(executable: "/bin/sh", args: ["-s"]) else {
+            return XCTFail("Failed to start shell")
+        }
+        processA!.send(data: Array("echo READY_EOF_TEST\n".utf8)[...])
+        XCTAssertTrue(delegateA.waitForOutput(containing: "READY_EOF_TEST"))
+
+        guard let paused = processA!.pauseForHandoff() else {
+            return XCTFail("pauseForHandoff failed")
+        }
+        let fdB = fcntl(paused.childfd, F_DUPFD_CLOEXEC, 0)
+        let processB = LocalProcess(delegate: delegateB)
+        guard case .success = processB.attachAdopted(
+            childfd: fdB,
+            shellPid: paused.shellPid,
+            startTime: paused.startTime
+        ) else {
+            close(fdB)
+            return XCTFail("attachAdopted failed")
+        }
+        processA!.commitHandoff(reapIfOwned: true)
+        processA = nil
+
+        // Close all PTY slave descriptors in the shell (triggering PTY EOF
+        // immediately), then stay alive for 0.45s (> old 150 ms fallback) before exiting 19.
+        let triggerTime = Date()
+        processB.send(data: Array("exec </dev/null >/dev/null 2>&1; sleep 0.45; exit 19\n".utf8)[...])
+
+        wait(for: [exitedB], timeout: 5)
+        XCTAssertEqual(observedExitCode, 19, "Expected real kqueue exit code 19, not premature EOF nil")
+        if let exitTimestamp {
+            XCTAssertGreaterThanOrEqual(
+                exitTimestamp.timeIntervalSince(triggerTime),
+                0.35,
+                "Process should not be reported exited before sleep completes"
+            )
+        }
+    }
+#endif
 }
 #endif

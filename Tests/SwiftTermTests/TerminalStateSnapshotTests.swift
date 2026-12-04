@@ -98,7 +98,7 @@ final class TerminalStateSnapshotTests: XCTestCase {
 
         // Capture -> encode -> decode -> restore into fresh Terminal B
         let snapA = termA.captureStateSnapshot()
-        let encoded = snapA.encode()
+        let encoded = try snapA.encode()
         let decoded = try TerminalStateSnapshot.decode(from: encoded)
         XCTAssertEqual(decoded, snapA)
 
@@ -155,7 +155,7 @@ final class TerminalStateSnapshotTests: XCTestCase {
         termRef.feed(text: chunk2)
 
         termA.feed(text: chunk1)
-        let encoded = termA.captureStateSnapshot().encode()
+        let encoded = try termA.captureStateSnapshot().encode()
         let decoded = try TerminalStateSnapshot.decode(from: encoded)
         try termB.restoreStateSnapshot(decoded)
         termB.feed(text: chunk2)
@@ -191,7 +191,7 @@ final class TerminalStateSnapshotTests: XCTestCase {
         for k in 1..<bytes.count {
             let (termA, delegateA) = makeTerminal(cols: 40, rows: 8)
             termA.feed(buffer: bytes[0..<k])
-            let blob = termA.captureStateSnapshot().encode()
+            let blob = try termA.captureStateSnapshot().encode()
             let decoded = try TerminalStateSnapshot.decode(from: blob)
 
             let (termB, delegateB) = makeTerminal(cols: 40, rows: 8)
@@ -204,7 +204,7 @@ final class TerminalStateSnapshotTests: XCTestCase {
         }
     }
 
-    func testCorruptedAndTruncatedBlobsThrowCleanErrors() {
+    func testCorruptedAndTruncatedBlobsThrowCleanErrors() throws {
         XCTAssertThrowsError(try TerminalStateSnapshot.decode(from: Data())) { error in
             XCTAssertEqual(error as? TerminalStateSnapshotError, .truncated)
         }
@@ -220,11 +220,225 @@ final class TerminalStateSnapshotTests: XCTestCase {
 
         let (term, _) = makeTerminal(cols: 20, rows: 5)
         term.feed(text: "Hello world\r\n")
-        let full = term.captureStateSnapshot().encode()
+        let full = try term.captureStateSnapshot().encode()
         // Truncate at several points and verify clean .truncated / .invalidData error (never crash).
         for cut in [8, 12, 20, full.count / 2, full.count - 1] {
             XCTAssertThrowsError(try TerminalStateSnapshot.decode(from: full.prefix(cut)))
         }
     }
+
+    /// Finding 6: Corrupt or mismatched snapshots must throw before mutating
+    /// the target terminal instead of trapping out of range on next render/tab.
+    func testMalformedSnapshotsThrowWithoutMutatingTerminal() throws {
+        let (src, _) = makeTerminal(cols: 20, rows: 6)
+        src.feed(text: "Hello\r\n")
+        let base = src.captureStateSnapshot()
+
+        let (target, _) = makeTerminal(cols: 12, rows: 4)
+        target.feed(text: "KEEP_ME")
+        let originalTargetSnap = target.captureStateSnapshot()
+
+        // 1. Fewer lines than rows
+        var fewLines = base
+        fewLines.normalBuffer.lines = Array(fewLines.normalBuffer.lines.prefix(2))
+        XCTAssertThrowsError(try target.restoreStateSnapshot(fewLines))
+        XCTAssertEqual(target.captureStateSnapshot(), originalTargetSnap)
+
+        // 2. tabStops shorter than cols
+        var shortTabs = base
+        shortTabs.normalBuffer.tabStops = Array(repeating: false, count: 5)
+        XCTAssertThrowsError(try target.restoreStateSnapshot(shortTabs))
+        XCTAssertEqual(target.captureStateSnapshot(), originalTargetSnap)
+
+        // 3. Per-line cellCount shorter than buffer cols
+        var shortLine = base
+        shortLine.normalBuffer.lines[0].cellCount = 3
+        shortLine.normalBuffer.lines[0].runs = [
+            TerminalStateSnapshot.CellRun(count: 3, rawCell: PackedCell().rawValue)
+        ]
+        XCTAssertThrowsError(try target.restoreStateSnapshot(shortLine))
+        XCTAssertEqual(target.captureStateSnapshot(), originalTargetSnap)
+
+        // 4. Buffer dimensions mismatch top-level snapshot
+        var wrongDims = base
+        wrongDims.normalBuffer.cols = 30
+        XCTAssertThrowsError(try target.restoreStateSnapshot(wrongDims))
+        XCTAssertEqual(target.captureStateSnapshot(), originalTargetSnap)
+
+        // 5. Kitty image RGBA byte count mismatch
+        var badKitty = base
+        badKitty.kittyGraphics.primary.images = [
+            TerminalStateSnapshot.KittyImageSnapshot(
+                id: 1,
+                rgba: [0, 1, 2], // should be 2*2*4 = 16
+                width: 2,
+                height: 2,
+                byteSize: 16,
+                lastAccessTick: 1,
+                imageNumber: nil,
+                contentGeneration: 1,
+                transient: false,
+                animation: nil
+            )
+        ]
+        XCTAssertThrowsError(try target.restoreStateSnapshot(badKitty))
+        XCTAssertEqual(target.captureStateSnapshot(), originalTargetSnap)
+
+        // 6. Kitty animation frame size mismatch & out-of-range currentIndex
+        var badKittyAnim = base
+        badKittyAnim.kittyGraphics.primary.images = [
+            TerminalStateSnapshot.KittyImageSnapshot(
+                id: 1,
+                rgba: [UInt8](repeating: 0, count: 16),
+                width: 2,
+                height: 2,
+                byteSize: 16,
+                lastAccessTick: 1,
+                imageNumber: nil,
+                contentGeneration: 1,
+                transient: false,
+                animation: TerminalStateSnapshot.KittyAnimationSnapshot(
+                    frames: [TerminalStateSnapshot.KittyAnimationFrameSnapshot(rgba: [1, 2], gapMilliseconds: 40)],
+                    currentIndex: 0,
+                    playbackStateRaw: 2,
+                    maxLoops: 0,
+                    currentLoop: 0,
+                    frameShownAtNanoseconds: nil
+                )
+            )
+        ]
+        XCTAssertThrowsError(try target.restoreStateSnapshot(badKittyAnim))
+        XCTAssertEqual(target.captureStateSnapshot(), originalTargetSnap)
+    }
+
+    /// Finding 8: Inline Sixel/iTerm2 raster images stored on `BufferLine.images`
+    /// must round-trip losslessly across capture, encode, decode, and restore.
+    func testInlineRasterImagesRoundTripLosslessly() throws {
+        let (termA, _) = makeTerminal(cols: 40, rows: 10)
+        let rgba: [UInt8] = (0..<(4 * 6 * 4)).map { UInt8(($0 * 7) & 0xff) }
+        let raster = try XCTUnwrap(TerminalRasterImage(id: 77, width: 4, height: 6, rgba: rgba))
+        termA.terminalLock.withLock {
+            termA.insertRasterImage(raster, cellWidth: 2, cellHeight: 3)
+        }
+
+        let beforePlacements = termA.terminalLock.withLock { termA.rasterImagePlacements() }
+        XCTAssertEqual(beforePlacements.count, 2)
+
+        let encoded = try termA.captureStateSnapshot().encode()
+        let decoded = try TerminalStateSnapshot.decode(from: encoded)
+
+        let (termB, _) = makeTerminal(cols: 40, rows: 10)
+        try termB.restoreStateSnapshot(decoded)
+
+        let afterPlacements = termB.terminalLock.withLock { termB.rasterImagePlacements() }
+        XCTAssertEqual(afterPlacements.count, beforePlacements.count)
+        XCTAssertEqual(afterPlacements[0].image.id, 77)
+        XCTAssertEqual(afterPlacements[0].image.width, 4)
+        XCTAssertEqual(afterPlacements[0].image.height, 6)
+        XCTAssertEqual(afterPlacements[0].image.rgba, rgba)
+        XCTAssertTrue(afterPlacements[0].image === afterPlacements[1].image, "Stripes must share deduplicated asset")
+        XCTAssertEqual(termB.allRasterImages().count, 1)
+    }
+
+    /// Finding 9: Restoring mid-synchronized-output (?2026h) re-arms the
+    /// watchdog timer, and restoring a running Kitty animation re-arms its timer.
+    func testRestoreRearmsSynchronizedOutputWatchdogAndKittyAnimation() throws {
+        // 1. Synchronized output watchdog re-arming
+        let (termA, _) = makeTerminal(cols: 40, rows: 10)
+        termA.feed(text: "\u{1b}[?2026hFROZEN")
+        XCTAssertTrue(termA.synchronizedOutputActive)
+
+        let blob = try termA.captureStateSnapshot().encode()
+        let decoded = try TerminalStateSnapshot.decode(from: blob)
+
+        let (termB, _) = makeTerminal(cols: 40, rows: 10)
+        termB.synchronizedOutputTimeoutSeconds = 0.05
+        try termB.restoreStateSnapshot(decoded)
+        XCTAssertTrue(termB.synchronizedOutputActive)
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while termB.synchronizedOutputActive && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertFalse(termB.synchronizedOutputActive, "Watchdog must unfreeze restored ?2026h state")
+
+        // 2. Running Kitty animation timer re-arming
+        let (animA, _) = makeTerminal(cols: 40, rows: 10)
+        let frame1 = Data([255, 0, 0, 255]).base64EncodedString()
+        let frame2 = Data([0, 255, 0, 255]).base64EncodedString()
+        // Transmit 1x1 image (id=7), add second frame with 20ms gap, start running (s=3).
+        animA.feed(text: "\u{1b}_Ga=T,f=32,s=1,v=1,i=7,c=1,r=1;\(frame1)\u{1b}\\")
+        animA.feed(text: "\u{1b}_Ga=f,f=32,s=1,v=1,i=7,z=20;\(frame2)\u{1b}\\")
+        animA.feed(text: "\u{1b}_Ga=a,i=7,s=3,z=20,v=1;\u{1b}\\")
+
+        let animBlob = try animA.captureStateSnapshot().encode()
+        let animDecoded = try TerminalStateSnapshot.decode(from: animBlob)
+
+        let (animB, _) = makeTerminal(cols: 40, rows: 10)
+        try animB.restoreStateSnapshot(animDecoded)
+        let initialGeneration = animB.kittyGraphicsState.primary.imagesById[7]?.contentGeneration
+
+        let animDeadline = Date().addingTimeInterval(2.0)
+        var advanced = false
+        while Date() < animDeadline {
+            if let gen = animB.kittyGraphicsState.primary.imagesById[7]?.contentGeneration,
+               gen != initialGeneration {
+                advanced = true
+                break
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertTrue(advanced, "Restored running Kitty animation timer must advance frames")
+    }
+
+    /// Finding 10: Encoder and decoder must enforce identical limits and reject
+    /// out-of-Int32 values instead of silently clamping or emitting undecodable data.
+    func testEncodeEnforcesDecoderLimitsAndRejectsInt32Overflow() throws {
+        let (term, _) = makeTerminal(cols: 20, rows: 5)
+        let base = term.captureStateSnapshot()
+
+        // 1. Out-of-Int32 range must throw instead of silently clamping.
+        var overflow = base
+        overflow.scrollbackLimit = Int(Int32.max) + 1
+        XCTAssertThrowsError(try overflow.encode())
+
+        // 2. Exceeding keyboard stack limit must throw on encode.
+        var deepStack = base
+        deepStack.keyboardModeNormal.stack = Array(
+            repeating: KittyKeyboardFlags(rawValue: 1),
+            count: TerminalStateSnapshot.Limits.maxKeyboardStackDepth + 1
+        )
+        XCTAssertThrowsError(try deepStack.encode())
+
+        // 3. Exceeding semantic marks limit per line must throw on encode.
+        var manyMarks = base
+        manyMarks.normalBuffer.lines[0].semanticMarks = Array(
+            repeating: SemanticMark(kind: .initial, column: 0, group: 1),
+            count: TerminalStateSnapshot.Limits.maxSemanticMarksPerLine + 1
+        )
+        XCTAssertThrowsError(try manyMarks.encode())
+    }
+
+#if os(macOS)
+    /// Finding 7: Restoring a differently-sized snapshot into a laid-out
+    /// `TerminalView` reconciles the terminal grid to match the view bounds.
+    @MainActor
+    func testAppleTerminalViewRestoreReconcilesGridSizeToBounds() throws {
+        let (src, _) = makeTerminal(cols: 120, rows: 40)
+        src.feed(text: "WIDE_SNAPSHOT_CONTENT\r\n")
+        let encoded = try src.captureStateSnapshot().encode()
+        let decoded = try TerminalStateSnapshot.decode(from: encoded)
+
+        let view = TerminalView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        view.layoutSubtreeIfNeeded()
+        let expectedDims = view.terminalDimensions
+        XCTAssertNotEqual(expectedDims.cols, 120)
+
+        try view.restoreStateSnapshot(decoded)
+        let actualDims = view.terminalDimensions
+        XCTAssertEqual(actualDims.cols, expectedDims.cols)
+        XCTAssertEqual(actualDims.rows, expectedDims.rows)
+    }
+#endif
 }
 #endif

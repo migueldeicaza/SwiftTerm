@@ -2031,16 +2031,88 @@ extension TerminalView {
         renderOwner.stateSnapshot()
     }
 
-    /// Restores a complete, lossless terminal emulator state snapshot and
-    /// schedules a full redraw and scrollbar update.
+    /// Restores a complete, lossless terminal emulator state snapshot,
+    /// converts restored inline raster images for native rendering, reconciles
+    /// the grid size to the view's current bounds if laid out, and schedules a
+    /// full redraw and scrollbar update.
     @MainActor
     public func restoreStateSnapshot(_ snapshot: TerminalStateSnapshot) throws {
         try withTerminal { terminal in
             try terminal.restoreStateSnapshotLocked(snapshot)
+            Self.convertRestoredRasterImagesToAppleImages(in: terminal)
+        }
+        if bounds.width > 0 && bounds.height > 0 {
+            _ = processSizeChange(newSize: bounds.size)
         }
         updateScroller()
         terminalDelegate?.scrolled(source: self, position: scrollPosition)
         frameDriver.markDirty()
+    }
+
+    private nonisolated static func convertRestoredRasterImagesToAppleImages(in terminal: Terminal) {
+        var cgImageCache: [ObjectIdentifier: CGImage] = [:]
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+
+        func cgImage(for raster: TerminalRasterImage) -> CGImage? {
+            let key = ObjectIdentifier(raster)
+            if let cached = cgImageCache[key] {
+                return cached
+            }
+            guard raster.width > 0, raster.height > 0,
+                  raster.rgba.count == raster.width * raster.height * 4 else {
+                return nil
+            }
+            let data = NSData(bytes: raster.rgba, length: raster.rgba.count)
+            guard let provider = CGDataProvider(data: data),
+                  let image = CGImage(
+                    width: raster.width,
+                    height: raster.height,
+                    bitsPerComponent: 8,
+                    bitsPerPixel: 32,
+                    bytesPerRow: raster.width * 4,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo,
+                    provider: provider,
+                    decode: nil,
+                    shouldInterpolate: true,
+                    intent: .defaultIntent
+                  ) else {
+                return nil
+            }
+            cgImageCache[key] = image
+            return image
+        }
+
+        for buf in [terminal.normalBuffer, terminal.altBuffer] {
+            for idx in 0..<buf.lines.count {
+                let line = buf.lines[idx]
+                guard let existing = line.images, !existing.isEmpty else { continue }
+                var converted: [TerminalImage] = []
+                converted.reserveCapacity(existing.count)
+                for item in existing {
+                    guard let stripe = item as? RasterLineImage,
+                          let fullCG = cgImage(for: stripe.image) else {
+                        converted.append(item)
+                        continue
+                    }
+                    let cropY = max(0, min(fullCG.height - 1, Int(stripe.sourceY.rounded(.down))))
+                    let cropH = max(1, min(fullCG.height - cropY, Int(stripe.sourceHeight.rounded(.up))))
+                    let cropRect = CGRect(x: 0, y: cropY, width: fullCG.width, height: cropH)
+                    let sliceCG = fullCG.cropping(to: cropRect) ?? fullCG
+                    let dstW = max(1, Int(stripe.width.rounded(.up)))
+                    let dstH = max(1, Int(stripe.height.rounded(.up)))
+                    #if os(iOS) || os(visionOS)
+                    let ttImage = UIImage(cgImage: sliceCG)
+                    #else
+                    let ttImage = NSImage(cgImage: sliceCG, size: CGSize(width: stripe.width, height: stripe.height))
+                    #endif
+                    converted.append(AppleImage(image: ttImage, width: dstW, height: dstH, onCol: stripe.col))
+                }
+                line.images = converted
+            }
+            buf.recalculateLinesWithImagesCount()
+        }
     }
 
     /// Copies terminal buffer contents without exposing the mutable terminal.
@@ -5381,7 +5453,7 @@ extension TerminalView {
         sendHorizontalKey(left: false)
     }
     
-    class AppleImage: TerminalImage {
+    class AppleImage: TerminalImage, SnapshotInlineImageExportable {
         var image: TTImage
         var pixelWidth: Int
         var pixelHeight: Int
@@ -5392,6 +5464,57 @@ extension TerminalView {
             self.pixelWidth = width
             self.pixelHeight = height
             self.col = onCol
+        }
+
+        func snapshotInlineImageRecord() -> SnapshotInlineImageRecord? {
+            #if os(iOS) || os(visionOS)
+            let maybeCG = image.cgImage
+            #else
+            var proposedRect = CGRect(origin: .zero, size: image.size)
+            let maybeCG = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil)
+            #endif
+            guard let cg = maybeCG, cg.width > 0, cg.height > 0,
+                  cg.width <= TerminalStateSnapshot.Limits.maxInlineImagePixelDimension,
+                  cg.height <= TerminalStateSnapshot.Limits.maxInlineImagePixelDimension else {
+                return nil
+            }
+            let (bytesPerRow, rOverflow) = cg.width.multipliedReportingOverflow(by: 4)
+            let (totalBytes, tOverflow) = bytesPerRow.multipliedReportingOverflow(by: cg.height)
+            guard !rOverflow, !tOverflow, totalBytes <= 64 * 1024 * 1024 else {
+                return nil
+            }
+            var rgba = [UInt8](repeating: 0, count: totalBytes)
+            let rendered = rgba.withUnsafeMutableBytes { raw -> Bool in
+                guard let base = raw.baseAddress,
+                      let ctx = CGContext(
+                        data: base,
+                        width: cg.width,
+                        height: cg.height,
+                        bitsPerComponent: 8,
+                        bytesPerRow: bytesPerRow,
+                        space: CGColorSpaceCreateDeviceRGB(),
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                      ) else {
+                    return false
+                }
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+                return true
+            }
+            guard rendered else { return nil }
+            let logicalWidth = image.size.width > 0 ? Double(image.size.width) : Double(max(1, pixelWidth))
+            let logicalHeight = image.size.height > 0 ? Double(image.size.height) : Double(max(1, pixelHeight))
+            return SnapshotInlineImageRecord(
+                assetKey: ObjectIdentifier(image),
+                id: 0,
+                pixelWidth: cg.width,
+                pixelHeight: cg.height,
+                rgba: rgba,
+                column: col,
+                width: logicalWidth,
+                height: logicalHeight,
+                sourceY: 0,
+                sourceHeight: Double(cg.height)
+            )
         }
     }
     // Computes the number of columns and rows used by the image

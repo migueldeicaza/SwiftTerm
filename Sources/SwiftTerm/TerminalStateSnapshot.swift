@@ -9,7 +9,7 @@
 #if !SWIFTTERM_EMBEDDED
 import Foundation
 
-/// Errors thrown while decoding or restoring a ``TerminalStateSnapshot``.
+/// Errors thrown while encoding, decoding, or restoring a ``TerminalStateSnapshot``.
 public enum TerminalStateSnapshotError: Error, Equatable, Sendable {
     case invalidMagic
     case unsupportedVersion(UInt32)
@@ -20,14 +20,45 @@ public enum TerminalStateSnapshotError: Error, Equatable, Sendable {
 /// Complete, lossless snapshot of a ``Terminal`` instance's emulator state.
 ///
 /// Captures both normal and alternate screen buffers (including scrollback,
-/// packed cells, styles, graphemes, OSC 8 hyperlinks, wrap causes, BiDi state,
-/// render line modes, OSC 133 semantic marks, and OSC 22 pointer shapes),
-/// cursors and saved cursors, margins, tab stops, charsets, all DEC/xterm/Kitty
-/// mode flags, palette and default color overrides, Kitty graphics images,
-/// placements, animations, and pending chunked transmissions, OSC 7/6/7501
-/// metadata, and mid-escape-sequence VT/UTF-8 parser state.
+/// packed cells, styles, graphemes, OSC 8 hyperlinks, Sixel/iTerm2 inline
+/// images, wrap causes, BiDi state, render line modes, OSC 133 semantic marks,
+/// and OSC 22 pointer shapes), cursors and saved cursors, margins, tab stops,
+/// charsets, all DEC/xterm/Kitty mode flags, palette and default color
+/// overrides, Kitty graphics images, placements, animations, and pending
+/// chunked transmissions, OSC 7/6/7501 metadata, and mid-escape-sequence
+/// VT/UTF-8 parser state.
 public struct TerminalStateSnapshot: Sendable, Equatable {
     public static let currentFormatVersion: UInt32 = 1
+
+    /// Unified bounds enforced identically by both ``encode()`` and ``decode(from:)``.
+    public enum Limits {
+        public static let maxDimension = 16_384
+        public static let maxTabStops = 16_384
+        public static let maxLines = 2_000_000
+        public static let maxSemanticMarksPerLine = 256
+        public static let maxKeyboardStackDepth = 256
+        public static let maxMousePointerShapes = 256
+        public static let maxStyles = Int(UInt16.max) + 1
+        public static let maxGraphemes = 2_000_000
+        public static let maxGraphemeScalars = 256
+        public static let maxHyperlinks = Int(UInt16.max) + 1
+        public static let maxInlineImageAssets = 16_384
+        public static let maxLineImages = 256
+        public static let maxInlineImagePixelDimension = 16_384
+        public static let maxSavedPrivateModes = 4_096
+        public static let maxReportedDecModes = 4_096
+        public static let maxTitleStackDepth = 1_024
+        public static let maxProgramStatusRecords = 1_024
+        public static let maxKittyImages = 16_384
+        public static let maxKittyAnimationFrames = 4_096
+        public static let maxKittyPlacements = 65_536
+        public static let maxKittyPixelDimension = 16_384
+        public static let maxUtf8PutbackBytes = 64
+        public static let maxSemanticScanParamsBytes = 1_024
+        public static let maxCollectBytes = 1_024
+        public static let maxBytesField = 256 * 1024 * 1024
+        public static let maxStringBytes = 16 * 1024 * 1024
+    }
 
     // MARK: - Grid & Buffer Selection
 
@@ -38,11 +69,12 @@ public struct TerminalStateSnapshot: Sendable, Equatable {
     public var isAlternateBuffer: Bool
     var userScrolling: Bool
 
-    // MARK: - Deduplicated Cell Tables
+    // MARK: - Deduplicated Cell & Inline Image Tables
 
     var styles: [Attribute]
     var graphemes: [[UInt32]]
     var hyperlinks: [String]
+    var inlineImages: [InlineImageAssetSnapshot]
 
     // MARK: - Buffers
 
@@ -150,6 +182,22 @@ public struct TerminalStateSnapshot: Sendable, Equatable {
         var rawCell: UInt64
     }
 
+    struct InlineImageAssetSnapshot: Sendable, Equatable {
+        var id: UInt32
+        var width: Int
+        var height: Int
+        var rgba: [UInt8]
+    }
+
+    struct LineImageSnapshot: Sendable, Equatable {
+        var assetIndex: UInt32
+        var column: Int
+        var width: Double
+        var height: Double
+        var sourceY: Double
+        var sourceHeight: Double
+    }
+
     struct LineSnapshot: Sendable, Equatable {
         var wrapCause: BufferLine.WrapCause
         var bidiState: BidiPresentationState
@@ -158,6 +206,7 @@ public struct TerminalStateSnapshot: Sendable, Equatable {
         var semanticHardContinuationGroup: UInt64?
         var cellCount: Int
         var runs: [CellRun]
+        var images: [LineImageSnapshot] = []
     }
 
     struct BufferSnapshot: Sendable, Equatable {
@@ -357,39 +406,52 @@ public struct TerminalStateSnapshot: Sendable, Equatable {
 
 extension TerminalStateSnapshot {
     private static let magic: [UInt8] = Array("SWTSNAP1".utf8)
-    private static let maxArrayCount = 2_000_000
-    private static let maxBlobBytes = 256 * 1024 * 1024
 
     /// Encodes this snapshot to a compact, versioned little-endian binary blob.
-    public func encode() -> Data {
+    ///
+    /// Enforces the exact same ``Limits`` and integer ranges checked by
+    /// ``decode(from:)`` so an encoded blob is guaranteed not to fail decoding
+    /// due to encoder/decoder limit mismatches or silent clamping.
+    public func encode() throws -> Data {
+        guard cols >= 1 && cols <= Limits.maxDimension && rows >= 1 && rows <= Limits.maxDimension else {
+            throw TerminalStateSnapshotError.invalidData("invalid dimensions \(cols)x\(rows)")
+        }
         var w = SnapshotBinaryWriter()
         w.writeRawBytes(Self.magic)
         w.writeUInt32(Self.currentFormatVersion)
 
         // 1. Grid & buffer selection
-        w.writeInt32(cols)
-        w.writeInt32(rows)
-        w.writeInt32(tabStopWidth)
-        w.writeInt32(scrollbackLimit)
+        try w.writeInt32(cols)
+        try w.writeInt32(rows)
+        try w.writeInt32(tabStopWidth)
+        try w.writeInt32(scrollbackLimit)
         w.writeBool(isAlternateBuffer)
         w.writeBool(userScrolling)
 
         // 2. Deduplicated tables
-        w.writeUInt32(UInt32(styles.count))
+        try w.writeBoundedCount(styles.count, max: Limits.maxStyles, name: "styles")
         for style in styles { w.writeAttribute(style) }
 
-        w.writeUInt32(UInt32(graphemes.count))
+        try w.writeBoundedCount(graphemes.count, max: Limits.maxGraphemes, name: "graphemes")
         for scalars in graphemes {
-            w.writeUInt32(UInt32(scalars.count))
+            try w.writeBoundedCount(scalars.count, max: Limits.maxGraphemeScalars, name: "grapheme scalars")
             for s in scalars { w.writeUInt32(s) }
         }
 
-        w.writeUInt32(UInt32(hyperlinks.count))
-        for link in hyperlinks { w.writeString(link) }
+        try w.writeBoundedCount(hyperlinks.count, max: Limits.maxHyperlinks, name: "hyperlinks")
+        for link in hyperlinks { try w.writeString(link) }
+
+        try w.writeBoundedCount(inlineImages.count, max: Limits.maxInlineImageAssets, name: "inlineImages")
+        for asset in inlineImages {
+            w.writeUInt32(asset.id)
+            try w.writeInt32(asset.width)
+            try w.writeInt32(asset.height)
+            try w.writeBytes(asset.rgba)
+        }
 
         // 3. Buffers
-        w.writeBuffer(normalBuffer)
-        w.writeBuffer(altBuffer)
+        try w.writeBuffer(normalBuffer)
+        try w.writeBuffer(altBuffer)
 
         // 4. Modes & attributes
         w.writeAttribute(curAttr)
@@ -399,17 +461,17 @@ extension TerminalStateSnapshot {
         w.writeBool(applicationKeypad)
         w.writeBool(applicationCursor)
         w.writeBool(reverseColors)
-        w.writeKeyboardMode(keyboardModeNormal)
-        w.writeKeyboardMode(keyboardModeAlt)
+        try w.writeKeyboardMode(keyboardModeNormal)
+        try w.writeKeyboardMode(keyboardModeAlt)
         w.writeBool(sendFocus)
         w.writeBool(reportedFocusState)
         w.writeBidiState(currentBidiState)
         w.writeBool(bidiArrowKeySwap)
 
         let sortedSavedModes = savedPrivateModes.sorted { $0.key < $1.key }
-        w.writeUInt32(UInt32(sortedSavedModes.count))
+        try w.writeBoundedCount(sortedSavedModes.count, max: Limits.maxSavedPrivateModes, name: "savedPrivateModes")
         for (k, v) in sortedSavedModes {
-            w.writeInt32(k)
+            try w.writeInt32(k)
             w.writeBool(v)
         }
 
@@ -428,7 +490,7 @@ extension TerminalStateSnapshot {
         w.writeBool(colorSchemeUpdatesEnabled)
         w.writeBool(colorSchemeIsLight)
         w.writeBool(visibilityReportsEnabled)
-        w.writeInt32(reportedVisibility.rawValue)
+        try w.writeInt32(reportedVisibility.rawValue)
         w.writeBool(inBandSizeReportsEnabled)
         w.writeBool(kittyPasteEventsEnabled)
         w.writeBool(reverseWraparound)
@@ -447,45 +509,48 @@ extension TerminalStateSnapshot {
         w.writeUInt8(conformanceRaw)
         w.writeBool(send8bit)
 
-        w.writeUInt32(UInt32(reportedOnlyDecModes.count))
-        for mode in reportedOnlyDecModes { w.writeInt32(mode) }
-        w.writeInt32(reportedOnlyAttributeChangeExtent)
+        try w.writeBoundedCount(reportedOnlyDecModes.count, max: Limits.maxReportedDecModes, name: "reportedOnlyDecModes")
+        for mode in reportedOnlyDecModes { try w.writeInt32(mode) }
+        try w.writeInt32(reportedOnlyAttributeChangeExtent)
         w.writeBool(coldMoreFix)
         w.writeOptionalColor(coldForegroundOverrideHost)
         w.writeOptionalColor(coldForegroundOverrideOsc)
         w.writeOptionalColor(coldBackgroundOverrideHost)
         w.writeOptionalColor(coldBackgroundOverrideOsc)
 
+        guard gCharsetKeys.count == 4 else {
+            throw TerminalStateSnapshotError.invalidData("expected 4 gCharsets, got \(gCharsetKeys.count)")
+        }
         w.writeUInt32(UInt32(gCharsetKeys.count))
         for key in gCharsetKeys { w.writeOptionalUInt8(key) }
         w.writeOptionalUInt8(activeCharsetKey)
-        w.writeInt32(gcharset)
+        try w.writeInt32(gcharset)
         w.writeUInt8(gLevel)
 
         // 5. Colors & palette
-        w.writeColorArray(installedColors)
-        w.writeColorArray(defaultAnsiColors)
-        w.writeColorArray(ansiColors)
+        try w.writeColorArray(installedColors, maxCount: 256)
+        try w.writeColorArray(defaultAnsiColors, maxCount: 256)
+        try w.writeColorArray(ansiColors, maxCount: 256)
         w.writeColor(foregroundColor)
         w.writeColor(backgroundColor)
         w.writeOptionalColor(cursorColor)
 
         // 6. Metadata, hyperlinks & OSC 7501
-        w.writeString(terminalTitle)
-        w.writeString(iconTitle)
-        w.writeStringArray(terminalTitleStack)
-        w.writeStringArray(terminalIconStack)
-        w.writeOptionalString(hostCurrentDirectory)
-        w.writeOptionalString(hostCurrentDocument)
-        w.writeOptionalString(activeHyperlink)
-        w.writeUInt32(UInt32(programStatusRecords.count))
-        for rec in programStatusRecords { w.writeProgramStatus(rec) }
+        try w.writeString(terminalTitle)
+        try w.writeString(iconTitle)
+        try w.writeStringArray(terminalTitleStack, maxCount: Limits.maxTitleStackDepth)
+        try w.writeStringArray(terminalIconStack, maxCount: Limits.maxTitleStackDepth)
+        try w.writeOptionalString(hostCurrentDirectory)
+        try w.writeOptionalString(hostCurrentDocument)
+        try w.writeOptionalString(activeHyperlink)
+        try w.writeBoundedCount(programStatusRecords.count, max: Limits.maxProgramStatusRecords, name: "programStatusRecords")
+        for rec in programStatusRecords { try w.writeProgramStatus(rec) }
 
         // 7. Kitty graphics
-        w.writeKittyGraphics(kittyGraphics)
+        try w.writeKittyGraphics(kittyGraphics)
 
         // 8. Parser & print state
-        w.writeParser(parserState)
+        try w.writeParser(parserState)
 
         return w.data
     }
@@ -505,7 +570,7 @@ extension TerminalStateSnapshot {
         // 1. Grid & buffer selection
         let cols = try r.readInt32()
         let rows = try r.readInt32()
-        guard cols >= 1 && cols <= 4096 && rows >= 1 && rows <= 4096 else {
+        guard cols >= 1 && cols <= Limits.maxDimension && rows >= 1 && rows <= Limits.maxDimension else {
             throw TerminalStateSnapshotError.invalidData("invalid dimensions \(cols)x\(rows)")
         }
         let tabStopWidth = try r.readInt32()
@@ -514,26 +579,37 @@ extension TerminalStateSnapshot {
         let userScrolling = try r.readBool()
 
         // 2. Deduplicated tables
-        let styleCount = try r.readBoundedCount(max: Int(UInt16.max) + 1)
+        let styleCount = try r.readBoundedCount(max: Limits.maxStyles)
         var styles: [Attribute] = []
         styles.reserveCapacity(styleCount)
         for _ in 0..<styleCount { styles.append(try r.readAttribute()) }
 
-        let graphemeCount = try r.readBoundedCount(max: Self.maxArrayCount)
+        let graphemeCount = try r.readBoundedCount(max: Limits.maxGraphemes)
         var graphemes: [[UInt32]] = []
         graphemes.reserveCapacity(graphemeCount)
         for _ in 0..<graphemeCount {
-            let scalarCount = try r.readBoundedCount(max: 256)
+            let scalarCount = try r.readBoundedCount(max: Limits.maxGraphemeScalars)
             var scalars: [UInt32] = []
             scalars.reserveCapacity(scalarCount)
             for _ in 0..<scalarCount { scalars.append(try r.readUInt32()) }
             graphemes.append(scalars)
         }
 
-        let hyperlinkCount = try r.readBoundedCount(max: Int(UInt16.max) + 1)
+        let hyperlinkCount = try r.readBoundedCount(max: Limits.maxHyperlinks)
         var hyperlinks: [String] = []
         hyperlinks.reserveCapacity(hyperlinkCount)
         for _ in 0..<hyperlinkCount { hyperlinks.append(try r.readString()) }
+
+        let inlineImageCount = try r.readBoundedCount(max: Limits.maxInlineImageAssets)
+        var inlineImages: [InlineImageAssetSnapshot] = []
+        inlineImages.reserveCapacity(inlineImageCount)
+        for _ in 0..<inlineImageCount {
+            let id = try r.readUInt32()
+            let width = try r.readInt32()
+            let height = try r.readInt32()
+            let rgba = try r.readBytes()
+            inlineImages.append(InlineImageAssetSnapshot(id: id, width: width, height: height, rgba: rgba))
+        }
 
         // 3. Buffers
         let normalBuffer = try r.readBuffer()
@@ -554,7 +630,7 @@ extension TerminalStateSnapshot {
         let currentBidiState = try r.readBidiState()
         let bidiArrowKeySwap = try r.readBool()
 
-        let savedModeCount = try r.readBoundedCount(max: 4096)
+        let savedModeCount = try r.readBoundedCount(max: Limits.maxSavedPrivateModes)
         var savedPrivateModes: [Int: Bool] = [:]
         savedPrivateModes.reserveCapacity(savedModeCount)
         for _ in 0..<savedModeCount {
@@ -600,7 +676,7 @@ extension TerminalStateSnapshot {
         let conformanceRaw = try r.readUInt8()
         let send8bit = try r.readBool()
 
-        let reportedDecCount = try r.readBoundedCount(max: 1024)
+        let reportedDecCount = try r.readBoundedCount(max: Limits.maxReportedDecModes)
         var reportedOnlyDecModes: [Int] = []
         reportedOnlyDecModes.reserveCapacity(reportedDecCount)
         for _ in 0..<reportedDecCount { reportedOnlyDecModes.append(try r.readInt32()) }
@@ -632,13 +708,13 @@ extension TerminalStateSnapshot {
         // 6. Metadata, hyperlinks & OSC 7501
         let terminalTitle = try r.readString()
         let iconTitle = try r.readString()
-        let terminalTitleStack = try r.readStringArray(maxCount: 1024)
-        let terminalIconStack = try r.readStringArray(maxCount: 1024)
+        let terminalTitleStack = try r.readStringArray(maxCount: Limits.maxTitleStackDepth)
+        let terminalIconStack = try r.readStringArray(maxCount: Limits.maxTitleStackDepth)
         let hostCurrentDirectory = try r.readOptionalString()
         let hostCurrentDocument = try r.readOptionalString()
         let activeHyperlink = try r.readOptionalString()
 
-        let statusCount = try r.readBoundedCount(max: 1024)
+        let statusCount = try r.readBoundedCount(max: Limits.maxProgramStatusRecords)
         var programStatusRecords: [TerminalProgramStatus] = []
         programStatusRecords.reserveCapacity(statusCount)
         for _ in 0..<statusCount { programStatusRecords.append(try r.readProgramStatus()) }
@@ -659,6 +735,7 @@ extension TerminalStateSnapshot {
             styles: styles,
             graphemes: graphemes,
             hyperlinks: hyperlinks,
+            inlineImages: inlineImages,
             normalBuffer: normalBuffer,
             altBuffer: altBuffer,
             curAttr: curAttr,
@@ -819,9 +896,26 @@ private struct SnapshotBinaryWriter {
         withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
     }
 
-    mutating func writeInt32(_ value: Int) {
-        var le = Int32(clamping: value).littleEndian
+    mutating func writeInt32(_ value: Int) throws {
+        guard let narrowed = Int32(exactly: value) else {
+            throw TerminalStateSnapshotError.invalidData("integer \(value) out of Int32 range")
+        }
+        var le = narrowed.littleEndian
         withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    mutating func writeDouble(_ value: Double) throws {
+        guard value.isFinite else {
+            throw TerminalStateSnapshotError.invalidData("non-finite floating-point value \(value)")
+        }
+        writeUInt64(value.bitPattern)
+    }
+
+    mutating func writeBoundedCount(_ count: Int, max limit: Int, name: String) throws {
+        guard count >= 0 && count <= limit else {
+            throw TerminalStateSnapshotError.invalidData("\(name) count \(count) exceeds limit \(limit)")
+        }
+        writeUInt32(UInt32(count))
     }
 
     mutating func writeUInt64(_ value: UInt64) {
@@ -829,10 +923,10 @@ private struct SnapshotBinaryWriter {
         withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
     }
 
-    mutating func writeOptionalInt32(_ value: Int?) {
+    mutating func writeOptionalInt32(_ value: Int?) throws {
         if let value {
             writeBool(true)
-            writeInt32(value)
+            try writeInt32(value)
         } else {
             writeBool(false)
         }
@@ -856,30 +950,30 @@ private struct SnapshotBinaryWriter {
         }
     }
 
-    mutating func writeBytes(_ bytes: [UInt8]) {
-        writeUInt32(UInt32(bytes.count))
+    mutating func writeBytes(_ bytes: [UInt8], max limit: Int = TerminalStateSnapshot.Limits.maxBytesField) throws {
+        try writeBoundedCount(bytes.count, max: limit, name: "bytes")
         if !bytes.isEmpty {
             data.append(contentsOf: bytes)
         }
     }
 
-    mutating func writeString(_ string: String) {
+    mutating func writeString(_ string: String, max limit: Int = TerminalStateSnapshot.Limits.maxStringBytes) throws {
         let utf8 = Array(string.utf8)
-        writeBytes(utf8)
+        try writeBytes(utf8, max: limit)
     }
 
-    mutating func writeOptionalString(_ string: String?) {
+    mutating func writeOptionalString(_ string: String?) throws {
         if let string {
             writeBool(true)
-            writeString(string)
+            try writeString(string)
         } else {
             writeBool(false)
         }
     }
 
-    mutating func writeStringArray(_ strings: [String]) {
-        writeUInt32(UInt32(strings.count))
-        for s in strings { writeString(s) }
+    mutating func writeStringArray(_ strings: [String], maxCount: Int) throws {
+        try writeBoundedCount(strings.count, max: maxCount, name: "stringArray")
+        for s in strings { try writeString(s) }
     }
 
     mutating func writeColor(_ color: Color) {
@@ -897,8 +991,8 @@ private struct SnapshotBinaryWriter {
         }
     }
 
-    mutating func writeColorArray(_ colors: [Color]) {
-        writeUInt32(UInt32(colors.count))
+    mutating func writeColorArray(_ colors: [Color], maxCount: Int) throws {
+        try writeBoundedCount(colors.count, max: maxCount, name: "colorArray")
         for c in colors { writeColor(c) }
     }
 
@@ -941,10 +1035,10 @@ private struct SnapshotBinaryWriter {
         writeUInt8(bits)
     }
 
-    mutating func writeKeyboardMode(_ mode: TerminalStateSnapshot.KeyboardModeSnapshot) {
-        writeInt32(mode.flags.rawValue)
-        writeUInt32(UInt32(mode.stack.count))
-        for item in mode.stack { writeInt32(item.rawValue) }
+    mutating func writeKeyboardMode(_ mode: TerminalStateSnapshot.KeyboardModeSnapshot) throws {
+        try writeInt32(mode.flags.rawValue)
+        try writeBoundedCount(mode.stack.count, max: TerminalStateSnapshot.Limits.maxKeyboardStackDepth, name: "keyboardMode.stack")
+        for item in mode.stack { try writeInt32(item.rawValue) }
     }
 
     mutating func writeSemanticPromptKind(_ kind: SemanticPromptKind) {
@@ -1003,29 +1097,33 @@ private struct SnapshotBinaryWriter {
         }
     }
 
-    mutating func writeBuffer(_ buf: TerminalStateSnapshot.BufferSnapshot) {
-        writeInt32(buf.cols)
-        writeInt32(buf.rows)
+    mutating func writeBuffer(_ buf: TerminalStateSnapshot.BufferSnapshot) throws {
+        let limits = TerminalStateSnapshot.Limits.self
+        guard buf.cols >= 1 && buf.cols <= limits.maxDimension && buf.rows >= 1 && buf.rows <= limits.maxDimension else {
+            throw TerminalStateSnapshotError.invalidData("invalid buffer dimensions \(buf.cols)x\(buf.rows)")
+        }
+        try writeInt32(buf.cols)
+        try writeInt32(buf.rows)
         writeBool(buf.hasScrollback)
-        writeOptionalInt32(buf.scrollback)
-        writeInt32(buf.linesTop)
-        writeInt32(buf.x)
-        writeInt32(buf.y)
-        writeInt32(buf.yBase)
-        writeInt32(buf.yDisp)
-        writeInt32(buf.xDisp)
-        writeInt32(buf.xBase)
+        try writeOptionalInt32(buf.scrollback)
+        try writeInt32(buf.linesTop)
+        try writeInt32(buf.x)
+        try writeInt32(buf.y)
+        try writeInt32(buf.yBase)
+        try writeInt32(buf.yDisp)
+        try writeInt32(buf.xDisp)
+        try writeInt32(buf.xBase)
         writeBool(buf.pendingWrap)
-        writeInt32(buf.scrollTop)
-        writeInt32(buf.scrollBottom)
-        writeInt32(buf.marginLeft)
-        writeInt32(buf.marginRight)
+        try writeInt32(buf.scrollTop)
+        try writeInt32(buf.scrollBottom)
+        try writeInt32(buf.marginLeft)
+        try writeInt32(buf.marginRight)
 
-        writeUInt32(UInt32(buf.tabStops.count))
+        try writeBoundedCount(buf.tabStops.count, max: limits.maxTabStops, name: "tabStops")
         for stop in buf.tabStops { writeBool(stop) }
 
-        writeInt32(buf.savedX)
-        writeInt32(buf.savedY)
+        try writeInt32(buf.savedX)
+        try writeInt32(buf.savedY)
         writeAttribute(buf.savedAttr)
         writeOptionalUInt8(buf.savedCharsetKey)
         writeBool(buf.savedOriginMode)
@@ -1039,65 +1137,83 @@ private struct SnapshotBinaryWriter {
         writeBool(buf.semanticUsesSpecialCursorKeys)
         writeUInt64(buf.semanticGroupCounter)
         writeUInt64(buf.activeSemanticGroupID)
-        writeOptionalInt32(buf.semanticPromptStartRowIndex)
+        try writeOptionalInt32(buf.semanticPromptStartRowIndex)
 
-        writeUInt32(UInt32(buf.mousePointerShapes.count))
+        try writeBoundedCount(buf.mousePointerShapes.count, max: limits.maxMousePointerShapes, name: "mousePointerShapes")
         for shape in buf.mousePointerShapes {
-            writeOptionalString(shape?.rawValue)
+            try writeOptionalString(shape?.rawValue)
         }
 
-        writeUInt32(UInt32(buf.lines.count))
+        try writeBoundedCount(buf.lines.count, max: limits.maxLines, name: "lines")
         for line in buf.lines {
             writeUInt8(line.wrapCause.rawValue)
             writeBidiState(line.bidiState)
             writeRenderLineMode(line.renderMode)
-            writeUInt32(UInt32(line.semanticMarks.count))
+            try writeBoundedCount(line.semanticMarks.count, max: limits.maxSemanticMarksPerLine, name: "semanticMarks")
             for mark in line.semanticMarks {
                 writeSemanticPromptKind(mark.kind)
-                writeInt32(mark.column)
+                try writeInt32(mark.column)
                 writeUInt64(mark.group)
             }
             writeOptionalUInt64(line.semanticHardContinuationGroup)
-            writeInt32(line.cellCount)
-            writeUInt32(UInt32(line.runs.count))
+            guard line.cellCount >= 0 && line.cellCount <= limits.maxDimension else {
+                throw TerminalStateSnapshotError.invalidData("invalid cellCount \(line.cellCount)")
+            }
+            try writeInt32(line.cellCount)
+            try writeBoundedCount(line.runs.count, max: limits.maxDimension, name: "runs")
+            var totalCells = 0
             for run in line.runs {
                 writeUInt32(run.count)
                 writeUInt64(run.rawCell)
+                totalCells += Int(run.count)
+            }
+            guard totalCells == line.cellCount else {
+                throw TerminalStateSnapshotError.invalidData("cell runs total \(totalCells) != cellCount \(line.cellCount)")
+            }
+            try writeBoundedCount(line.images.count, max: limits.maxLineImages, name: "line.images")
+            for img in line.images {
+                writeUInt32(img.assetIndex)
+                try writeInt32(img.column)
+                try writeDouble(img.width)
+                try writeDouble(img.height)
+                try writeDouble(img.sourceY)
+                try writeDouble(img.sourceHeight)
             }
         }
     }
 
-    mutating func writeProgramStatus(_ rec: TerminalProgramStatus) {
-        writeString(rec.id)
-        writeString(rec.state.rawValue)
-        writeOptionalString(rec.kind?.rawValue)
-        writeOptionalInt32(rec.progress)
-        writeOptionalString(rec.app)
-        writeOptionalString(rec.effectiveApp)
-        writeOptionalString(rec.title)
-        writeOptionalString(rec.message)
+    mutating func writeProgramStatus(_ rec: TerminalProgramStatus) throws {
+        try writeString(rec.id)
+        try writeString(rec.state.rawValue)
+        try writeOptionalString(rec.kind?.rawValue)
+        try writeOptionalInt32(rec.progress)
+        try writeOptionalString(rec.app)
+        try writeOptionalString(rec.effectiveApp)
+        try writeOptionalString(rec.title)
+        try writeOptionalString(rec.message)
     }
 
-    mutating func writeKittyScreen(_ screen: TerminalStateSnapshot.KittyScreenSnapshot) {
-        writeUInt32(UInt32(screen.images.count))
+    mutating func writeKittyScreen(_ screen: TerminalStateSnapshot.KittyScreenSnapshot) throws {
+        let limits = TerminalStateSnapshot.Limits.self
+        try writeBoundedCount(screen.images.count, max: limits.maxKittyImages, name: "kitty.images")
         for img in screen.images {
             writeUInt32(img.id)
-            writeBytes(img.rgba)
-            writeInt32(img.width)
-            writeInt32(img.height)
-            writeInt32(img.byteSize)
+            try writeBytes(img.rgba)
+            try writeInt32(img.width)
+            try writeInt32(img.height)
+            try writeInt32(img.byteSize)
             writeUInt64(img.lastAccessTick)
             writeOptionalUInt32(img.imageNumber)
             writeUInt64(img.contentGeneration)
             writeBool(img.transient)
             if let anim = img.animation {
                 writeBool(true)
-                writeUInt32(UInt32(anim.frames.count))
+                try writeBoundedCount(anim.frames.count, max: limits.maxKittyAnimationFrames, name: "kitty.animation.frames")
                 for f in anim.frames {
-                    writeBytes(f.rgba)
+                    try writeBytes(f.rgba)
                     writeUInt32(f.gapMilliseconds)
                 }
-                writeInt32(anim.currentIndex)
+                try writeInt32(anim.currentIndex)
                 writeUInt8(anim.playbackStateRaw)
                 writeUInt32(anim.maxLoops)
                 writeUInt32(anim.currentLoop)
@@ -1107,7 +1223,7 @@ private struct SnapshotBinaryWriter {
             }
         }
 
-        writeUInt32(UInt32(screen.imageNumbers.count))
+        try writeBoundedCount(screen.imageNumbers.count, max: limits.maxKittyImages, name: "kitty.imageNumbers")
         for (num, id) in screen.imageNumbers {
             writeUInt32(num)
             writeUInt32(id)
@@ -1115,7 +1231,7 @@ private struct SnapshotBinaryWriter {
         writeUInt32(screen.nextImplicitImageId)
         writeUInt32(screen.nextPlacementId)
 
-        writeUInt32(UInt32(screen.placements.count))
+        try writeBoundedCount(screen.placements.count, max: limits.maxKittyPlacements, name: "kitty.placements")
         for p in screen.placements {
             writeUInt64(p.token)
             writeUInt32(p.imageId)
@@ -1124,95 +1240,96 @@ private struct SnapshotBinaryWriter {
             writeOptionalUInt32(p.parentImageId)
             writeOptionalUInt32(p.parentPlacementId)
             writeBool(p.parentPlacementIsAnonymous)
-            writeInt32(p.parentOffsetH)
-            writeInt32(p.parentOffsetV)
-            writeInt32(p.pixelOffsetX)
-            writeInt32(p.pixelOffsetY)
-            writeInt32(p.col)
-            writeInt32(p.row)
-            writeInt32(p.cols)
-            writeInt32(p.rows)
-            writeInt32(p.zIndex)
+            try writeInt32(p.parentOffsetH)
+            try writeInt32(p.parentOffsetV)
+            try writeInt32(p.pixelOffsetX)
+            try writeInt32(p.pixelOffsetY)
+            try writeInt32(p.col)
+            try writeInt32(p.row)
+            try writeInt32(p.cols)
+            try writeInt32(p.rows)
+            try writeInt32(p.zIndex)
             writeBool(p.isVirtual)
             writeBool(p.isAlternateBuffer)
-            writeInt32(p.sourceX)
-            writeInt32(p.sourceY)
-            writeInt32(p.sourceWidth)
-            writeInt32(p.sourceHeight)
+            try writeInt32(p.sourceX)
+            try writeInt32(p.sourceY)
+            try writeInt32(p.sourceWidth)
+            try writeInt32(p.sourceHeight)
             writeUInt64(p.insertionOrder)
         }
 
-        writeInt32(screen.totalImageBytes)
+        try writeInt32(screen.totalImageBytes)
         writeUInt64(screen.nextImageAccessTick)
         writeUInt64(screen.generation)
         writeUInt64(screen.nextToken)
         writeUInt64(screen.nextInsertionOrder)
     }
 
-    mutating func writeKittyGraphics(_ kg: TerminalStateSnapshot.KittyGraphicsSnapshot) {
+    mutating func writeKittyGraphics(_ kg: TerminalStateSnapshot.KittyGraphicsSnapshot) throws {
         writeBool(kg.activeIsAlternate)
         writeUInt64(kg.nextGeneration)
-        writeKittyScreen(kg.primary)
-        writeKittyScreen(kg.alternate)
+        try writeKittyScreen(kg.primary)
+        try writeKittyScreen(kg.alternate)
         if let pending = kg.pending {
             writeBool(true)
             let c = pending.control
             writeUInt32(c.actionScalar)
-            writeInt32(c.suppressResponses)
-            writeInt32(c.format)
+            try writeInt32(c.suppressResponses)
+            try writeInt32(c.format)
             writeUInt32(c.transmissionScalar)
-            writeInt32(c.width)
-            writeInt32(c.height)
-            writeInt32(c.cropX)
-            writeInt32(c.cropY)
-            writeInt32(c.cropWidth)
-            writeInt32(c.cropHeight)
-            writeInt32(c.dataSize)
-            writeInt32(c.dataOffset)
+            try writeInt32(c.width)
+            try writeInt32(c.height)
+            try writeInt32(c.cropX)
+            try writeInt32(c.cropY)
+            try writeInt32(c.cropWidth)
+            try writeInt32(c.cropHeight)
+            try writeInt32(c.dataSize)
+            try writeInt32(c.dataOffset)
             writeOptionalUInt32(c.imageId)
             writeOptionalUInt32(c.imageNumber)
             writeOptionalUInt32(c.placementId)
             writeOptionalUInt32(c.parentImageId)
             writeOptionalUInt32(c.parentPlacementId)
-            writeInt32(c.offsetH)
-            writeInt32(c.offsetV)
-            writeInt32(c.pixelOffsetX)
-            writeInt32(c.pixelOffsetY)
-            writeInt32(c.unicodePlaceholder)
-            writeInt32(c.zIndex)
-            writeInt32(c.more)
+            try writeInt32(c.offsetH)
+            try writeInt32(c.offsetV)
+            try writeInt32(c.pixelOffsetX)
+            try writeInt32(c.pixelOffsetY)
+            try writeInt32(c.unicodePlaceholder)
+            try writeInt32(c.zIndex)
+            try writeInt32(c.more)
             writeOptionalUInt32(c.compressionScalar)
-            writeInt32(c.columns)
-            writeInt32(c.rows)
-            writeInt32(c.cursorPolicy)
+            try writeInt32(c.columns)
+            try writeInt32(c.rows)
+            try writeInt32(c.cursorPolicy)
             writeOptionalUInt32(c.deleteModeScalar)
             writeUInt32(c.usage)
             writeBool(c.invalidControl)
-            writeBytes(pending.base64Payload)
+            try writeBytes(pending.base64Payload)
             writeBool(pending.overflowed)
         } else {
             writeBool(false)
         }
     }
 
-    mutating func writeParser(_ p: TerminalStateSnapshot.ParserSnapshot) {
-        writeBytes(p.utf8PutbackBuffer)
+    mutating func writeParser(_ p: TerminalStateSnapshot.ParserSnapshot) throws {
+        let limits = TerminalStateSnapshot.Limits.self
+        try writeBytes(p.utf8PutbackBuffer, max: limits.maxUtf8PutbackBytes)
         writeBool(p.cursorStartsNewGrapheme)
         writeUInt8(p.semanticScanStateRaw)
         writeBool(p.semanticScanInPaste)
-        writeBytes(p.semanticScanParams)
+        try writeBytes(p.semanticScanParams, max: limits.maxSemanticScanParamsBytes)
         writeUInt8(p.currentStateRaw)
-        writeBytes(p.oscBuffer)
+        try writeBytes(p.oscBuffer)
         writeBool(p.oscLimitExceeded)
         writeBool(p.oscIgnoredPrefixBytes)
         writeBool(p.oscStartedWithC1)
-        writeBytes(p.apcBuffer)
+        try writeBytes(p.apcBuffer)
         writeBool(p.apcLimitExceeded)
-        writeUInt32(UInt32(p.csiParams.count))
-        for v in p.csiParams { writeInt32(v) }
+        try writeBoundedCount(p.csiParams.count, max: EscapeSequenceParser.maximumParameterCount, name: "csiParams")
+        for v in p.csiParams { try writeInt32(v) }
         writeUInt64(p.csiColonMask)
         writeBool(p.parameterLimitExceeded)
-        writeBytes(p.collectBuffer)
+        try writeBytes(p.collectBuffer, max: limits.maxCollectBytes)
 
         switch p.activeDcs {
         case .none:
@@ -1221,7 +1338,7 @@ private struct SnapshotBinaryWriter {
             writeUInt8(1)
             if let bytes {
                 writeBool(true)
-                writeBytes(bytes)
+                try writeBytes(bytes)
             } else {
                 writeBool(false)
             }
@@ -1229,13 +1346,13 @@ private struct SnapshotBinaryWriter {
             writeUInt8(2)
             if let bytes {
                 writeBool(true)
-                writeBytes(bytes)
+                try writeBytes(bytes)
             } else {
                 writeBool(false)
             }
         case .sixel(let bytes, let invalid):
             writeUInt8(3)
-            writeBytes(bytes)
+            try writeBytes(bytes)
             writeBool(invalid)
         }
     }
@@ -1303,6 +1420,14 @@ private struct SnapshotBinaryReader {
         Int(Int32(bitPattern: try readUInt32()))
     }
 
+    mutating func readDouble() throws -> Double {
+        let val = Double(bitPattern: try readUInt64())
+        guard val.isFinite else {
+            throw TerminalStateSnapshotError.invalidData("non-finite floating-point value")
+        }
+        return val
+    }
+
     mutating func readUInt64() throws -> UInt64 {
         guard offset <= data.count - 8 else { throw TerminalStateSnapshotError.truncated }
         let value: UInt64 = data.withUnsafeBytes { raw in
@@ -1336,12 +1461,12 @@ private struct SnapshotBinaryReader {
         return raw
     }
 
-    mutating func readBytes(max: Int = 256 * 1024 * 1024) throws -> [UInt8] {
+    mutating func readBytes(max: Int = TerminalStateSnapshot.Limits.maxBytesField) throws -> [UInt8] {
         let count = try readBoundedCount(max: max)
         return try readRawBytes(count: count)
     }
 
-    mutating func readString(max: Int = 16 * 1024 * 1024) throws -> String {
+    mutating func readString(max: Int = TerminalStateSnapshot.Limits.maxStringBytes) throws -> String {
         let bytes = try readBytes(max: max)
         guard let str = String(bytes: bytes, encoding: .utf8) else {
             throw TerminalStateSnapshotError.invalidData("invalid UTF-8 string")
@@ -1420,7 +1545,7 @@ private struct SnapshotBinaryReader {
 
     mutating func readKeyboardMode() throws -> TerminalStateSnapshot.KeyboardModeSnapshot {
         let flags = KittyKeyboardFlags(rawValue: try readInt32())
-        let count = try readBoundedCount(max: 64)
+        let count = try readBoundedCount(max: TerminalStateSnapshot.Limits.maxKeyboardStackDepth)
         var stack: [KittyKeyboardFlags] = []
         stack.reserveCapacity(count)
         for _ in 0..<count { stack.append(KittyKeyboardFlags(rawValue: try readInt32())) }
@@ -1481,9 +1606,10 @@ private struct SnapshotBinaryReader {
     }
 
     mutating func readBuffer() throws -> TerminalStateSnapshot.BufferSnapshot {
+        let limits = TerminalStateSnapshot.Limits.self
         let cols = try readInt32()
         let rows = try readInt32()
-        guard cols >= 1 && cols <= 4096 && rows >= 1 && rows <= 4096 else {
+        guard cols >= 1 && cols <= limits.maxDimension && rows >= 1 && rows <= limits.maxDimension else {
             throw TerminalStateSnapshotError.invalidData("invalid buffer dimensions \(cols)x\(rows)")
         }
         let hasScrollback = try readBool()
@@ -1501,7 +1627,7 @@ private struct SnapshotBinaryReader {
         let marginLeft = try readInt32()
         let marginRight = try readInt32()
 
-        let tabStopCount = try readBoundedCount(max: 4096)
+        let tabStopCount = try readBoundedCount(max: limits.maxTabStops)
         var tabStops: [Bool] = []
         tabStops.reserveCapacity(tabStopCount)
         for _ in 0..<tabStopCount { tabStops.append(try readBool()) }
@@ -1523,7 +1649,7 @@ private struct SnapshotBinaryReader {
         let activeSemanticGroupID = try readUInt64()
         let semanticPromptStartRowIndex = try readOptionalInt32()
 
-        let pointerCount = try readBoundedCount(max: 64)
+        let pointerCount = try readBoundedCount(max: limits.maxMousePointerShapes)
         var mousePointerShapes: [MousePointerShape?] = []
         mousePointerShapes.reserveCapacity(pointerCount)
         for _ in 0..<pointerCount {
@@ -1537,7 +1663,7 @@ private struct SnapshotBinaryReader {
             }
         }
 
-        let lineCount = try readBoundedCount(max: 2_000_000)
+        let lineCount = try readBoundedCount(max: limits.maxLines)
         var lines: [TerminalStateSnapshot.LineSnapshot] = []
         lines.reserveCapacity(lineCount)
         for _ in 0..<lineCount {
@@ -1547,7 +1673,7 @@ private struct SnapshotBinaryReader {
             }
             let bidiState = try readBidiState()
             let renderMode = try readRenderLineMode()
-            let markCount = try readBoundedCount(max: 32)
+            let markCount = try readBoundedCount(max: limits.maxSemanticMarksPerLine)
             var marks: [SemanticMark] = []
             marks.reserveCapacity(markCount)
             for _ in 0..<markCount {
@@ -1558,10 +1684,10 @@ private struct SnapshotBinaryReader {
             }
             let hardGroup = try readOptionalUInt64()
             let cellCount = try readInt32()
-            guard cellCount >= 0 && cellCount <= 4096 else {
+            guard cellCount >= 0 && cellCount <= limits.maxDimension else {
                 throw TerminalStateSnapshotError.invalidData("invalid cellCount \(cellCount)")
             }
-            let runCount = try readBoundedCount(max: 4096)
+            let runCount = try readBoundedCount(max: limits.maxDimension)
             var runs: [TerminalStateSnapshot.CellRun] = []
             runs.reserveCapacity(runCount)
             var totalCells = 0
@@ -1577,6 +1703,19 @@ private struct SnapshotBinaryReader {
             guard totalCells == cellCount else {
                 throw TerminalStateSnapshotError.invalidData("cell runs total \(totalCells) != cellCount \(cellCount)")
             }
+            let imageCount = try readBoundedCount(max: limits.maxLineImages)
+            var lineImages: [TerminalStateSnapshot.LineImageSnapshot] = []
+            lineImages.reserveCapacity(imageCount)
+            for _ in 0..<imageCount {
+                lineImages.append(TerminalStateSnapshot.LineImageSnapshot(
+                    assetIndex: try readUInt32(),
+                    column: try readInt32(),
+                    width: try readDouble(),
+                    height: try readDouble(),
+                    sourceY: try readDouble(),
+                    sourceHeight: try readDouble()
+                ))
+            }
             lines.append(TerminalStateSnapshot.LineSnapshot(
                 wrapCause: wrapCause,
                 bidiState: bidiState,
@@ -1584,7 +1723,8 @@ private struct SnapshotBinaryReader {
                 semanticMarks: marks,
                 semanticHardContinuationGroup: hardGroup,
                 cellCount: cellCount,
-                runs: runs
+                runs: runs,
+                images: lineImages
             ))
         }
 
@@ -1659,7 +1799,8 @@ private struct SnapshotBinaryReader {
     }
 
     mutating func readKittyScreen() throws -> TerminalStateSnapshot.KittyScreenSnapshot {
-        let imgCount = try readBoundedCount(max: 16_384)
+        let limits = TerminalStateSnapshot.Limits.self
+        let imgCount = try readBoundedCount(max: limits.maxKittyImages)
         var images: [TerminalStateSnapshot.KittyImageSnapshot] = []
         images.reserveCapacity(imgCount)
         for _ in 0..<imgCount {
@@ -1674,7 +1815,7 @@ private struct SnapshotBinaryReader {
             let transient = try readBool()
             var animation: TerminalStateSnapshot.KittyAnimationSnapshot? = nil
             if try readBool() {
-                let frameCount = try readBoundedCount(max: 4096)
+                let frameCount = try readBoundedCount(max: limits.maxKittyAnimationFrames)
                 var frames: [TerminalStateSnapshot.KittyAnimationFrameSnapshot] = []
                 frames.reserveCapacity(frameCount)
                 for _ in 0..<frameCount {
@@ -1710,7 +1851,7 @@ private struct SnapshotBinaryReader {
             ))
         }
 
-        let numCount = try readBoundedCount(max: 16_384)
+        let numCount = try readBoundedCount(max: limits.maxKittyImages)
         var imageNumbers: [(UInt32, UInt32)] = []
         imageNumbers.reserveCapacity(numCount)
         for _ in 0..<numCount {
@@ -1719,7 +1860,7 @@ private struct SnapshotBinaryReader {
         let nextImplicitImageId = try readUInt32()
         let nextPlacementId = try readUInt32()
 
-        let placementCount = try readBoundedCount(max: 65_536)
+        let placementCount = try readBoundedCount(max: limits.maxKittyPlacements)
         var placements: [TerminalStateSnapshot.KittyPlacementSnapshot] = []
         placements.reserveCapacity(placementCount)
         for _ in 0..<placementCount {
@@ -1822,11 +1963,12 @@ private struct SnapshotBinaryReader {
     }
 
     mutating func readParser() throws -> TerminalStateSnapshot.ParserSnapshot {
-        let utf8PutbackBuffer = try readBytes(max: 64)
+        let limits = TerminalStateSnapshot.Limits.self
+        let utf8PutbackBuffer = try readBytes(max: limits.maxUtf8PutbackBytes)
         let cursorStartsNewGrapheme = try readBool()
         let semanticScanStateRaw = try readUInt8()
         let semanticScanInPaste = try readBool()
-        let semanticScanParams = try readBytes(max: 1024)
+        let semanticScanParams = try readBytes(max: limits.maxSemanticScanParamsBytes)
         let currentStateRaw = try readUInt8()
         let oscBuffer = try readBytes()
         let oscLimitExceeded = try readBool()
@@ -1840,7 +1982,7 @@ private struct SnapshotBinaryReader {
         for _ in 0..<paramCount { csiParams.append(try readInt32()) }
         let csiColonMask = try readUInt64()
         let parameterLimitExceeded = try readBool()
-        let collectBuffer = try readBytes(max: 1024)
+        let collectBuffer = try readBytes(max: limits.maxCollectBytes)
 
         let dcsTag = try readUInt8()
         let activeDcs: TerminalStateSnapshot.ActiveDcsSnapshot
