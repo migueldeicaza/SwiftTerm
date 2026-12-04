@@ -10016,7 +10016,7 @@ open class Terminal {
         let matches = Self.ghosttyImplicitLinkMatches(in: lineMap.text, using: regex)
         for match in matches {
             guard match.range.length > 0,
-                  let textRange = Range(match.range, in: lineMap.text)
+                  var textRange = Range(match.range, in: lineMap.text)
             else {
                 continue
             }
@@ -10025,6 +10025,17 @@ open class Terminal {
             }
             if textRange.upperBound <= firstTargetIndex || suppressGhosttyLikeMatch(textRange, in: lineMap.text) {
                 continue
+            }
+
+            // A period after a file extension commonly ends the surrounding sentence.
+            // Preserve extensionless names with a final dot, as in Ghostty's ./spaces-end. case.
+            let matched = lineMap.text[textRange]
+            if matched.last == ".", let last = matched.lastIndex(where: { $0 != "." }) {
+                let stem = matched[...last]
+                if let slash = stem.lastIndex(of: "/"),
+                   stem[stem.index(after: slash)...].dropFirst().contains(".") {
+                    textRange = textRange.lowerBound..<matched.index(after: last)
+                }
             }
 
 #if DEBUG
