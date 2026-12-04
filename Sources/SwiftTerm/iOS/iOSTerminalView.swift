@@ -2909,6 +2909,39 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
 
     func commitTextInput(_ text: String, applyModifiers: Bool) {
+        if applyModifiers && (controlModifier || (terminalAccessory?.controlModifier ?? false)) {
+            let key = isKoreanTextInput ? (HangulInput.qwertyKey(for: text) ?? text) : text
+            let bytes = applyControlToEventCharacters(key)
+            if !bytes.isEmpty && !withTerminal({ $0.keyboardEnhancementFlags }).isEmpty {
+                sendKittyTextInput(key, applyModifiers: true)
+                return
+            }
+            terminalAccessory?.controlModifier = false
+            controlModifier = false
+            if !bytes.isEmpty {
+                let meta = metaModifier
+                metaModifier = false
+                unmarkText()
+                resetInputBuffer()
+                send(meta ? [0x1b] + bytes : bytes)
+                return
+            }
+        }
+        if text == "\n" {
+            unmarkText()
+            resetInputBuffer(deferDelegateNotification: true)
+            if withTerminal({ $0.keyboardEnhancementFlags }).isEmpty && applyModifiers && metaModifier {
+                send([0x1b])
+                send(txt: text)
+                metaModifier = false
+            } else if withTerminal({ $0.keyboardEnhancementFlags }).isEmpty {
+                send(data: returnByteSequence[...])
+            } else {
+                sendKittyTextInput(text, applyModifiers: applyModifiers)
+            }
+            frameDriver.markDirty()
+            return
+        }
         // Read before the drop: deleting the only typed character, a space, leaves the
         // placeholder in the buffer, and the drop's reset clears the flag.
         let hadPendingAutoPeriodDelete = pendingAutoPeriodDeleteWasSpace
@@ -2953,21 +2986,12 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
         if !withTerminal({ $0.keyboardEnhancementFlags }).isEmpty {
             sendKittyTextInput(textToInsert, applyModifiers: applyModifiers)
-        } else if applyModifiers && (terminalAccessory?.controlModifier ?? controlModifier) {
-            self.send(applyControlToEventCharacters(textToInsert))
-            terminalAccessory?.controlModifier = false
-            controlModifier = false
         } else if applyModifiers && metaModifier {
             self.send([0x1b])
             self.send(txt: text)
             metaModifier = false
         } else {
-            if textToInsert == "\n" {
-                resetInputBuffer()
-                self.send(data: returnByteSequence [0...])
-            } else {
-                self.send(txt: textToInsert)
-            }
+            self.send(txt: textToInsert)
         }
 
         frameDriver.markDirty()
@@ -3230,9 +3254,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         guard let chars = key.charactersIgnoringModifiers.unicodeScalars.first else {
             return nil
         }
-        let baseScalar = String(chars).lowercased().unicodeScalars.first ?? chars
-        let shiftedScalar = key.modifierFlags.contains(.shift) ? key.characters.unicodeScalars.first : nil
         let baseLayout = kittyBaseLayoutKey(for: key.keyCode)
+        let shortcut = key.modifierFlags.contains(.control) || (optionAsMetaKey && key.modifierFlags.contains(.alternate))
+        let primary = shortcut && !chars.isASCII ? (baseLayout ?? chars) : chars
+        let baseScalar = String(primary).lowercased().unicodeScalars.first ?? primary
+        let shiftedScalar = key.modifierFlags.contains(.shift) ? key.characters.unicodeScalars.first : nil
         let baseLayoutKey = baseLayout == baseScalar ? nil : baseLayout
         let modifiers = kittyModifiers(from: key, includeOption: optionAsMetaKey)
         return KittyKeyEvent(key: .unicode(baseScalar.value),
@@ -3285,13 +3311,22 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     @discardableResult
     private func sendKittyEvent(_ event: KittyKeyEvent) -> Bool {
         guard let bytes = kittyEncoder().encode(event) else { return false }
+        if event.eventType != .release {
+            switch event.key {
+            case .functional(let key) where key != .backspace && key != .enter && !isKittyModifierKey(key):
+                resetInputBuffer()
+            case .unicode where !event.modifiers.intersection([.ctrl, .alt]).isEmpty:
+                resetInputBuffer()
+            default: break
+            }
+        }
         send(bytes)
         return true
     }
 
     private func sendKittyTextInput(_ text: String, applyModifiers: Bool) {
         let flags = withTerminal { $0.keyboardEnhancementFlags }
-        let controlActive = applyModifiers && (terminalAccessory?.controlModifier ?? controlModifier)
+        let controlActive = applyModifiers && (controlModifier || (terminalAccessory?.controlModifier ?? false))
         let metaActive = applyModifiers && metaModifier
         if controlActive {
             terminalAccessory?.controlModifier = false
@@ -3300,11 +3335,14 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         if metaActive {
             metaModifier = false
         }
+        if controlActive {
+            unmarkText()
+            resetInputBuffer()
+        }
         let pendingEvent = pendingKittyKeyEvent
         pendingKittyKeyEvent = nil
 
         if text == "\n" {
-            resetInputBuffer()
             if flags.contains(.reportAllKeys) {
                 var modifiers: KittyKeyboardModifiers = []
                 if controlActive { modifiers.insert(.ctrl) }
@@ -3541,7 +3579,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         let rangeToDelete = _markedTextRange ?? _selectedTextRange
         var rangeStartPosition = rangeToDelete.startPosition
         var rangeStartIndex = rangeStartPosition.offset
-        if rangeToDelete.isEmpty {
+        if rangeToDelete.isEmpty && _markedTextRange == nil {
             resetKoreanResyllabificationTransaction()
             // If there is no selected text, delete the character before the cursor
 
@@ -3582,7 +3620,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             // pressing the backspace, it will delete chunks of text at a time.
             let oldText = textInputStorage[rangeToDelete.fullRange(in: textInputStorage)]
             trackKoreanResyllabificationDeletion(oldText, range: rangeToDelete)
-            sendCountedBackspaceKeys(oldText.count)
+            if _markedTextRange == nil { sendCountedBackspaceKeys(oldText.count) }
 
             textInputStorage.removeSubrange(rangeToDelete.fullRange(in: textInputStorage))
         }
@@ -3601,6 +3639,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     
     func sendData (data: SendData?)
     {
+        if data != nil { resetInputBuffer() }
         switch data {
         case .bytes(let b):
             self.send (b)
@@ -3701,6 +3740,22 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             }
         }
 
+        if _markedTextRange != nil && isKoreanTextInput {
+            let handled = presses.contains { press in
+                guard let key = press.key, key.modifierFlags.contains(.control), !key.modifierFlags.contains(.command),
+                      !(kittyFunctionalKey(for: key.keyCode).map(isKittyModifierKey) ?? false) else { return false }
+                if !kittyFlags.isEmpty {
+                    guard var candidate = kittyKeyEvent(from: key, eventType: .press) else { return false }
+                    candidate.composing = false
+                    return !(kittyEncoder().encode(candidate)?.isEmpty ?? true)
+                }
+                if !applyControlToEventCharacters(key.charactersIgnoringModifiers).isEmpty { return true }
+                guard let base = kittyBaseLayoutKey(for: key.keyCode) else { return false }
+                let fallback = key.modifierFlags.contains(.shift) && base == "-" ? "_" : String(base)
+                return !applyControlToEventCharacters(fallback).isEmpty
+            }
+            if handled { unmarkText() }
+        }
         if _markedTextRange != nil {
             pendingKittyKeyEvent = nil
             for press in presses {
@@ -3749,6 +3804,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                     modifiers: modifiers,
                     applicationCursor: terminalState.1)
                 if isUnmodifiedPageKey {
+                    resetInputBuffer()
                     if functionKey == .pageUp {
                         pageUp()
                     } else {
@@ -3795,6 +3851,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                         key: functionKey,
                         modifiers: modifiers,
                         applicationCursor: terminalState.1) {
+                        resetInputBuffer()
                         if functionKey == .pageUp {
                             pageUp()
                         } else {
@@ -3965,13 +4022,18 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 break
                 
             default:
+                var controlBytes = applyControlToEventCharacters(key.charactersIgnoringModifiers)
+                if key.modifierFlags.contains(.control), controlBytes.isEmpty, let base = kittyBaseLayoutKey(for: key.keyCode) {
+                    let shifted = key.modifierFlags.contains(.shift)
+                    let fallback = shifted && base == "6" ? "^" : shifted && base == "-" ? "_" : String(base)
+                    controlBytes = applyControlToEventCharacters(fallback)
+                }
                 if key.modifierFlags.contains ([.alternate, .command]) && key.charactersIgnoringModifiers == "o" {
                     optionAsMetaKey.toggle()
                 } else if (key.modifierFlags.contains (.alternate) && optionAsMetaKey) || metaModifier {
                     // Meta prefixes the Control-transformed character for a
                     // combined chord, just as in the enhanced keyboard encoder.
                     if key.modifierFlags.contains(.control) {
-                        let controlBytes = applyControlToEventCharacters(key.charactersIgnoringModifiers)
                         if controlBytes.isEmpty {
                             // Keep the legacy Meta input for keys with no Control mapping.
                             data = .text("\u{1b}\(key.charactersIgnoringModifiers)")
@@ -3983,7 +4045,6 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                     }
                     metaModifier = false
                 } else if key.modifierFlags.contains (.control) {
-                    let controlBytes = applyControlToEventCharacters(key.charactersIgnoringModifiers)
                     if !controlBytes.isEmpty {
                         data = .bytes(controlBytes)
                     }
