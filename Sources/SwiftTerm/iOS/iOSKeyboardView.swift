@@ -26,6 +26,8 @@ class KeyboardView: UIView {
         #if os(iOS)
         UIDevice.current.playInputClick()
         #endif
+        terminalView?.unmarkText()
+        terminalView?.resetInputBuffer()
         terminalView?.send (data)
     }
 
