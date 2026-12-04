@@ -466,5 +466,148 @@ final class LocalProcessHandoffTests: XCTestCase {
         }
     }
 #endif
+
+    /// Calling `pauseForHandoff()` from inside `dataReceived` (on either queued
+    /// or direct delivery) must return `nil` immediately without re-entering
+    /// `dataReceived` or deadlocking.
+    func testPauseForHandoffFromInsideDataReceivedReturnsNilWithoutReentering() {
+        for direct in [false, true] {
+            let delegate = HandoffTestDelegate()
+            let exited = expectation(description: "shell exited cleanly (direct=\(direct))")
+            var observedExitCode: Int32?
+            delegate.setOnExit { code in
+                observedExitCode = code
+                exited.fulfill()
+            }
+
+            let process = LocalProcess(
+                delegate: delegate,
+                dispatchQueue: direct ? nil : .main,
+                directDelivery: direct
+            )
+            let stateLock = NSLock()
+            var attempted = false
+            var pausedResult: LocalProcessHandoffState?
+            var reentered = false
+            var insideCallback = false
+
+            delegate.setOnOutput {
+                stateLock.lock()
+                if insideCallback {
+                    reentered = true
+                }
+                insideCallback = true
+                let shouldAttempt = !attempted
+                if shouldAttempt {
+                    attempted = true
+                }
+                stateLock.unlock()
+
+                if shouldAttempt {
+                    let result = process.pauseForHandoff()
+                    stateLock.lock()
+                    pausedResult = result
+                    stateLock.unlock()
+                }
+
+                stateLock.lock()
+                insideCallback = false
+                stateLock.unlock()
+            }
+
+            guard case .success = process.startProcessChecked(
+                executable: "/bin/sh",
+                args: ["-c", "echo TRIGGER_REENTRY; echo SECOND_LINE; exit 13"]
+            ) else {
+                return XCTFail("Failed to start shell (direct=\(direct))")
+            }
+
+            wait(for: [exited], timeout: 5)
+            stateLock.lock()
+            let didAttempt = attempted
+            let gotPaused = pausedResult
+            let didReenter = reentered
+            stateLock.unlock()
+
+            XCTAssertTrue(didAttempt)
+            XCTAssertNil(gotPaused, "pauseForHandoff inside dataReceived must return nil (direct=\(direct))")
+            XCTAssertFalse(didReenter, "pauseForHandoff must not re-enter dataReceived (direct=\(direct))")
+            XCTAssertEqual(observedExitCode, 13)
+        }
+    }
+
+    /// Repeated pause/resume cycles followed by shell exit must keep a single
+    /// active reaper and deliver the exact exit code (guards Finding 3).
+    func testRepeatedPauseAndResumeCyclesPreserveExitCode() {
+        let delegate = HandoffTestDelegate()
+        let exited = expectation(description: "shell exited after repeated pause/resume cycles")
+        var observedExitCode: Int32?
+        delegate.setOnExit { code in
+            observedExitCode = code
+            exited.fulfill()
+        }
+
+        let process = LocalProcess(delegate: delegate)
+        guard case .success = process.startProcessChecked(executable: "/bin/sh", args: ["-s"]) else {
+            return XCTFail("Failed to start shell")
+        }
+        process.send(data: Array("echo CYCLE_START\n".utf8)[...])
+        XCTAssertTrue(delegate.waitForOutput(containing: "CYCLE_START"))
+
+        for cycle in 1...4 {
+            guard process.pauseForHandoff() != nil else {
+                return XCTFail("pauseForHandoff failed on cycle \(cycle)")
+            }
+            process.resumeAfterAbortedHandoff()
+            process.send(data: Array("echo CYCLE_\(cycle)\n".utf8)[...])
+            XCTAssertTrue(delegate.waitForOutput(containing: "CYCLE_\(cycle)"))
+        }
+
+        process.send(data: Array("exit 29\n".utf8)[...])
+        wait(for: [exited], timeout: 5)
+        XCTAssertEqual(observedExitCode, 29)
+    }
+
+    /// Racing `pauseForHandoff()` against immediate PTY EOF and child exit must
+    /// always reap the child and deliver `processTerminated` with the real exit code.
+    func testPauseRacingImmediateEOFAndExitNeverLosesExitOrLeavesZombie() {
+        for iteration in 0..<8 {
+            let delegate = HandoffTestDelegate()
+            let exited = expectation(description: "exit delivered on iteration \(iteration)")
+            var observedExitCode: Int32?
+            delegate.setOnExit { code in
+                observedExitCode = code
+                exited.fulfill()
+            }
+
+            let process = LocalProcess(delegate: delegate)
+            guard case .success = process.startProcessChecked(
+                executable: "/bin/sh",
+                args: ["-c", "exec </dev/null >/dev/null 2>&1; exit 31"]
+            ) else {
+                return XCTFail("Failed to start shell")
+            }
+            let pid = process.shellPid
+
+            // Race pauseForHandoff against the immediate EOF/exit.
+            if process.pauseForHandoff() != nil {
+                process.resumeAfterAbortedHandoff()
+            }
+
+            wait(for: [exited], timeout: 5)
+            XCTAssertEqual(observedExitCode, 31)
+
+            let deadline = Date().addingTimeInterval(2.0)
+            var stillExists = true
+            while Date() < deadline {
+                if kill(pid, 0) == -1 && errno == ESRCH {
+                    stillExists = false
+                    break
+                }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            XCTAssertFalse(stillExists, "Child PID \(pid) must be reaped with no zombie")
+        }
+    }
 }
 #endif

@@ -129,22 +129,22 @@ private final class QueuedDeliveryCoordinator: @unchecked Sendable {
         }
     }
 
-    /// Must be called on `dispatchQueue`. Pumps all already-queued and
-    /// in-flight ring batches on the current thread until `pipeline` stops,
-    /// avoiding the ABBA deadlock between `waitUntilStopped()` and
-    /// `dispatchQueue.sync`.
+    var isInDeliveryCallback: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return inProgressID != nil
+    }
+
+    /// Must be called on `dispatchQueue` (and NOT from inside `dataReceived`).
+    /// Pumps all already-queued and in-flight ring batches on the current
+    /// thread until `pipeline` stops, avoiding the ABBA deadlock between
+    /// `waitUntilStopped()` and `dispatchQueue.sync`.
     func shutdownPreservingDescriptorOnDeliveryQueue(
         pipeline: TerminalIOPipeline,
         deliver: (ArraySlice<UInt8>) -> Void
     ) -> Bool {
         condition.lock()
         pipelineStopped = false
-        // If `pauseForHandoff()` was invoked re-entrantly from inside a
-        // `dataReceived` callback, unblock the parse thread for the outer batch.
-        if let active = inProgressID, completedID < active {
-            completedID = active
-            condition.broadcast()
-        }
         condition.unlock()
 
         let (canWait, preserved, alreadyStopped) = pipeline.beginShutdownPreservingDescriptor { [weak self] in
@@ -1037,8 +1037,15 @@ public class LocalProcess {
     /// the peer acknowledges receipt) or ``resumeAfterAbortedHandoff()`` on
     /// failure.
     ///
-    /// Must not be called from a pipeline worker thread.
+    /// Must not be called from `dataReceived(slice:)` or from a pipeline worker
+    /// thread; doing so returns `nil` immediately without disturbing the
+    /// running process.
     public func pauseForHandoff() -> LocalProcessHandoffState? {
+        if let coordinator = deliveryCoordinator,
+           DispatchQueue.getSpecific(key: deliveryQueueKey) != nil,
+           coordinator.isInDeliveryCallback {
+            return nil
+        }
         let paused = session.withLock { state -> (
             generation: UInt64,
             pipeline: TerminalIOPipeline?,
@@ -1050,6 +1057,9 @@ public class LocalProcess {
             childMonitor: AnyObject?
         )? in
             guard state.phase == .running, state.childfd >= 0, state.shellPid > 0 else {
+                return nil
+            }
+            if state.pipeline?.isCurrentWorker == true {
                 return nil
             }
             state.phase = .pausedForHandoff

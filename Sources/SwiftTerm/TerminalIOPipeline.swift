@@ -157,6 +157,10 @@ final class TerminalIOPipeline: Sendable {
         worker.isStopped
     }
 
+    var isCurrentWorker: Bool {
+        worker.isCurrentWorker
+    }
+
     func clearSink() {
         sink.clear()
     }
@@ -554,7 +558,7 @@ private final class TerminalIOPipelineWorker: @unchecked Sendable {
         return naps
     }
 
-    private var isCurrentWorker: Bool {
+    var isCurrentWorker: Bool {
         Thread.current.threadDictionary[Self.workerMarkerKey] as? String == workerMarker
     }
 

@@ -42,7 +42,7 @@ public struct TerminalStateSnapshot: Sendable, Equatable {
         public static let maxGraphemes = 2_000_000
         public static let maxGraphemeScalars = 256
         public static let maxHyperlinks = Int(UInt16.max) + 1
-        public static let maxInlineImageAssets = 16_384
+        public static let maxInlineImageAssets = 262_144
         public static let maxLineImages = 256
         public static let maxInlineImagePixelDimension = 16_384
         public static let maxSavedPrivateModes = 4_096

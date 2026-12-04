@@ -10988,12 +10988,9 @@ extension Terminal {
         var usedInlineImageIDs: Set<UInt32> = []
         var nextSyntheticImageID: UInt32 = 1
 
-        func internInlineImage(_ record: SnapshotInlineImageRecord) -> UInt32? {
+        func internInlineImage(_ record: SnapshotInlineImageRecord) -> UInt32 {
             if let existing = inlineImageByKey[record.assetKey] {
                 return existing
-            }
-            guard inlineImages.count < TerminalStateSnapshot.Limits.maxInlineImageAssets else {
-                return nil
             }
             let assetID: UInt32
             if record.id != 0 && !usedInlineImageIDs.contains(record.id) {
@@ -11045,10 +11042,10 @@ extension Terminal {
                     capturedImages.reserveCapacity(lineImages.count)
                     for img in lineImages {
                         guard let exportable = img as? SnapshotInlineImageExportable,
-                              let record = exportable.snapshotInlineImageRecord(),
-                              let assetIndex = internInlineImage(record) else {
+                              let record = exportable.snapshotInlineImageRecord() else {
                             continue
                         }
+                        let assetIndex = internInlineImage(record)
                         capturedImages.append(TerminalStateSnapshot.LineImageSnapshot(
                             assetIndex: assetIndex,
                             column: record.column,
