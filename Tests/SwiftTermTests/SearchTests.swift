@@ -710,6 +710,13 @@ final class SearchTests {
             #expect(service.findAll(term: "foo", options: options).isEmpty)
             #expect(service.visibleMatches(term: "foo", options: options, firstRow: 0, rowCount: 1) == [[]])
             #expect(service.findAll(term: "foo|bar", options: options).map(\.term) == ["bar"])
+
+            // Without whole-word filtering, the mid-Character regex match must
+            // still be found consistently on Darwin and Linux.
+            let regexOnly = SearchOptions(regex: true, wholeWord: false)
+            #expect(service.findNext(term: "foo", options: regexOnly)?.term == "foo")
+            #expect(service.findPrevious(term: "foo", options: regexOnly)?.term == "foo")
+            #expect(service.findAll(term: "foo", options: regexOnly).map(\.term) == ["foo"])
         }
 
         do {

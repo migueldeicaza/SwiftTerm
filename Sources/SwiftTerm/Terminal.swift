@@ -10016,7 +10016,7 @@ open class Terminal {
         let matches = Self.ghosttyImplicitLinkMatches(in: lineMap.text, using: regex)
         for match in matches {
             guard match.range.length > 0,
-                  let textRange = Range(match.range, in: lineMap.text)
+                  let textRange = lineMap.text.scalarRange(for: match.range)
             else {
                 continue
             }

@@ -308,7 +308,7 @@ final class SearchEngine {
                     }
                     // A match without a valid range in the line, or that
                     // overlaps the match before it, has no place in the line.
-                    guard let match, match.range.length > 0, let found = Range(match.range, in: line),
+                    guard let match, match.range.length > 0, let found = line.scalarRange(for: match.range),
                           found.lowerBound >= lower,
                           !options.wholeWord || self.isWholeWord(found, in: line) else {
                         return
@@ -603,7 +603,7 @@ final class SearchEngine {
                 ? [.withoutAnchoringBounds, .withTransparentBounds]
                 : [.withoutAnchoringBounds, .withTransparentBounds, .reportProgress]
             let accepted = { (match: NSTextCheckingResult) -> Range<String.Index>? in
-                guard match.range.length > 0, let range = Range(match.range, in: line),
+                guard match.range.length > 0, let range = line.scalarRange(for: match.range),
                       !options.wholeWord || self.isWholeWord(range, in: line) else {
                     return nil
                 }
