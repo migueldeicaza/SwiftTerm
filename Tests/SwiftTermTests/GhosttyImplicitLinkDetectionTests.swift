@@ -294,8 +294,18 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
         let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 40, rows: 4))
         terminal.feed(text: prefix + "https://example.com")
 
-        let link = terminal.link(at: .buffer(Position(col: 5, row: 0)), mode: .explicitAndImplicit)
-        #expect(link == "https://example.com")
+        let firstCell = terminal.link(at: .buffer(Position(col: 0, row: 0)), mode: .explicitAndImplicit)
+        #expect(firstCell == "https://example.com")
+
+        let interior = terminal.link(at: .buffer(Position(col: 5, row: 0)), mode: .explicitAndImplicit)
+        #expect(interior == "https://example.com")
+
+        let midLine = Terminal(delegate: self, options: TerminalOptions(cols: 40, rows: 4))
+        midLine.feed(text: "foo " + prefix + "https://example.com")
+
+        #expect(midLine.link(at: .buffer(Position(col: 3, row: 0)), mode: .explicitAndImplicit) == nil)
+        #expect(midLine.link(at: .buffer(Position(col: 4, row: 0)), mode: .explicitAndImplicit) == "https://example.com")
+        #expect(midLine.link(at: .buffer(Position(col: 9, row: 0)), mode: .explicitAndImplicit) == "https://example.com")
     }
 
     /// A `Prepend` character also joins a following `$` into one `Character`;

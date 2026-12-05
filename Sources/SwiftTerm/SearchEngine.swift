@@ -199,7 +199,10 @@ final class SearchEngine {
             var tables = [ColumnTable?](repeating: nil, count: offsets.count)
             var startRowOffset = 0
             let finished = forEachMatch(of: term, in: line, options: options, deadline: deadline) { found, offset in
-                let end = offset + (options.regex ? line.distance(from: found.lowerBound, to: found.upperBound)
+                let matchUpper = options.regex
+                    ? (found.upperBound.samePosition(in: line) ?? line.index(after: found.upperBound))
+                    : found.upperBound
+                let end = offset + (options.regex ? line.distance(from: found.lowerBound, to: matchUpper)
                                                   : termLength)
                 while startRowOffset < offsets.count - 1 && offset >= offsets[startRowOffset + 1] {
                     startRowOffset += 1

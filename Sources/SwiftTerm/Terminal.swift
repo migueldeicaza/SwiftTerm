@@ -10012,6 +10012,12 @@ open class Terminal {
                                                        limitedBy: lineMap.text.endIndex) else {
             return nil
         }
+        // A match can start inside the target Character (for example after a
+        // Unicode Prepend scalar like U+0600), where lowerBound > lastTargetIndex
+        // while still inside lastTarget's Character.
+        let lastTargetEnd = lastTargetIndex < lineMap.text.endIndex
+            ? lineMap.text.index(after: lastTargetIndex)
+            : lineMap.text.endIndex
 
         let matches = Self.ghosttyImplicitLinkMatches(in: lineMap.text, using: regex)
         for match in matches {
@@ -10020,7 +10026,7 @@ open class Terminal {
             else {
                 continue
             }
-            if textRange.lowerBound > lastTargetIndex {
+            if textRange.lowerBound >= lastTargetEnd {
                 break
             }
             if textRange.upperBound <= firstTargetIndex || suppressGhosttyLikeMatch(textRange, in: lineMap.text) {
@@ -10478,12 +10484,12 @@ open class Terminal {
 
     private func suppressGhosttyLikeMatch(_ range: Range<String.Index>, in text: String) -> Bool
     {
-        guard range.lowerBound > text.startIndex else {
-            return false
-        }
         // A match can start inside a Character: U+0600 joins the letter after
         // it. Then no Character ends before the match, so step by scalar.
         let scalars = text.unicodeScalars
+        guard range.lowerBound > scalars.startIndex else {
+            return false
+        }
         return scalars[scalars.index(before: range.lowerBound)] == "$"
     }
 
