@@ -297,4 +297,11 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
         let link = terminal.link(at: .buffer(Position(col: 5, row: 0)), mode: .explicitAndImplicit)
         #expect(link == "https://example.com")
     }
+
+    /// A `Prepend` character also joins a following `$` into one `Character`;
+    /// stepping by scalar must still suppress a `$`-prefixed path match.
+    @Test(arguments: ["\u{600}", "\u{6dd}", "\u{d4e}", "\u{110bd}"])
+    func testDollarSuppressionStillAppliesAfterPrependCharacter(_ prefix: String) {
+        assertNoImplicitMatch(input: prefix + "$10/bar.txt")
+    }
 }

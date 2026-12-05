@@ -692,4 +692,33 @@ final class SearchTests {
         _ = service.findNext(term: "")
         #expect(service.lastResult == nil)
     }
+
+    /// These characters join the character after them into one `Character`, so
+    /// a regex match can start inside the first `Character` of a line. Whole-word
+    /// checks must step by scalar rather than trapping on `String.index(before:)`.
+    @Test(arguments: ["\u{600}", "\u{6dd}", "\u{d4e}", "\u{110bd}"])
+    func testWholeWordRegexMatchStartingInsideACharacter(_ prefix: String) {
+        let options = SearchOptions(regex: true, wholeWord: true)
+
+        do {
+            let terminal = makeTerminal(cols: 40, rows: 4)
+            let service = SearchService(terminal: terminal)
+            terminal.feed(text: prefix + "foo bar")
+
+            #expect(service.findNext(term: "foo", options: options) == nil)
+            #expect(service.findPrevious(term: "foo", options: options) == nil)
+            #expect(service.findAll(term: "foo", options: options).isEmpty)
+            #expect(service.visibleMatches(term: "foo", options: options, firstRow: 0, rowCount: 1) == [[]])
+            #expect(service.findAll(term: "foo|bar", options: options).map(\.term) == ["bar"])
+        }
+
+        do {
+            let terminal = makeTerminal(cols: 40, rows: 4)
+            let service = SearchService(terminal: terminal)
+            terminal.feed(text: prefix + " foo")
+
+            #expect(service.findNext(term: "foo", options: options)?.term == "foo")
+            #expect(service.findAll(term: "foo", options: options).map(\.term) == ["foo"])
+        }
+    }
 }

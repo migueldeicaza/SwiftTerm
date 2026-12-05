@@ -23,7 +23,7 @@ struct SearchSelection {
 final class SearchEngine {
     private let terminal: Terminal
     private let lineCache: SearchLineCache
-    private let nonWordCharacters: Set<Character> = Set(" ~!@#$%^&*()+`-=[]{}|\\;:\"',./<>?")
+    private let nonWordScalars: Set<Unicode.Scalar> = Set(" ~!@#$%^&*()+`-=[]{}|\\;:\"',./<>?".unicodeScalars)
     private var compiledRegex: (pattern: String, caseSensitive: Bool, regex: NSRegularExpression?)?
 #if DEBUG
     /// Search entry and wrapped-parent row visits. Access under the terminal lock.
@@ -306,7 +306,7 @@ final class SearchEngine {
                         stop.pointee = true
                         return
                     }
-                    // A match that is not on character boundaries, or that
+                    // A match without a valid range in the line, or that
                     // overlaps the match before it, has no place in the line.
                     guard let match, match.range.length > 0, let found = Range(match.range, in: line),
                           found.lowerBound >= lower,
@@ -498,12 +498,19 @@ final class SearchEngine {
         return result
     }
 
-    /// Whether the match at `range` stands alone: the characters beside it,
+    /// Whether the match at `range` stands alone: the scalars beside it,
     /// if any, are non-word characters.
     private func isWholeWord (_ range: Range<String.Index>, in line: String) -> Bool {
-        let before = range.lowerBound > line.startIndex ? line[line.index(before: range.lowerBound)] : " "
-        let after = range.upperBound < line.endIndex ? line[range.upperBound] : " "
-        return nonWordCharacters.contains(before) && nonWordCharacters.contains(after)
+        // A regex match can start inside a Character: U+0600 joins the letter
+        // after it. Then no Character ends before the match, so step by scalar.
+        let scalars = line.unicodeScalars
+        let before: Unicode.Scalar = range.lowerBound > scalars.startIndex
+            ? scalars[scalars.index(before: range.lowerBound)]
+            : " "
+        let after: Unicode.Scalar = range.upperBound < scalars.endIndex
+            ? scalars[range.upperBound]
+            : " "
+        return nonWordScalars.contains(before) && nonWordScalars.contains(after)
     }
 
     /// The compiled pattern, kept for the next row and the next search.
