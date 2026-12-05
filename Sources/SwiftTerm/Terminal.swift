@@ -10481,7 +10481,10 @@ open class Terminal {
         guard range.lowerBound > text.startIndex else {
             return false
         }
-        return text[text.index(before: range.lowerBound)] == "$"
+        // A match can start inside a Character: U+0600 joins the letter after
+        // it. Then no Character ends before the match, so step by scalar.
+        let scalars = text.unicodeScalars
+        return scalars[scalars.index(before: range.lowerBound)] == "$"
     }
 
 #endif

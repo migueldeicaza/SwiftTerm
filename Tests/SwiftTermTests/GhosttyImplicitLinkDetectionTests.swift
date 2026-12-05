@@ -286,4 +286,15 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
         let row2 = terminal.link(at: .buffer(Position(col: 2, row: 2)), mode: .explicitAndImplicit)
         #expect(row2 == input)
     }
+
+    /// These characters join the letter after them into one `Character`, so
+    /// the URL starts inside the first `Character` of the line.
+    @Test(arguments: ["\u{600}", "\u{6dd}", "\u{d4e}", "\u{110bd}"])
+    func testLookupOfAURLThatStartsInsideACharacter(_ prefix: String) {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 40, rows: 4))
+        terminal.feed(text: prefix + "https://example.com")
+
+        let link = terminal.link(at: .buffer(Position(col: 5, row: 0)), mode: .explicitAndImplicit)
+        #expect(link == "https://example.com")
+    }
 }
