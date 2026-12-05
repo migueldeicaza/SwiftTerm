@@ -218,7 +218,24 @@ struct DetectedLinkUnderlineTests {
         #expect(view.linkForClick(at: Position(col: 14, row: 0), hasCommandModifier: false) == nil)
     }
 
-    /// A cell is underlined exactly when a click on it opens a detected URL.
+    /// Checks that a cell is underlined exactly when a click on it opens a
+    /// detected URL. Returns the number of underlined cells.
+    private func expectUnderlinedCellsOpen(_ view: TerminalView, cols: Int, _ comment: String = "") -> Int {
+        let snapshot = TerminalSnapshot()
+        refresh(snapshot, from: view)
+        var underlined = 0
+        for (index, ranges) in snapshot.detectedLinkRows.enumerated() {
+            for col in 0..<cols {
+                let position = Position(col: col, row: snapshot.firstRow + index)
+                let isUnderlined = ranges.contains { $0.contains(col) }
+                let opens = view.linkForClick(at: position, hasCommandModifier: false) != nil
+                #expect(isUnderlined == opens, "row \(index) col \(col) \(comment)")
+                underlined += isUnderlined ? 1 : 0
+            }
+        }
+        return underlined
+    }
+
     @Test func underlinedCellsAreTheCellsThatAClickOpens() throws {
         let view = makeView(cols: 24)
         view.feed(text: [
@@ -226,20 +243,49 @@ struct DetectedLinkUnderlineTests {
             "日本 mailto:me@example.com src/main.swift:12",
             "\u{1b}]133;A\u{07}$ \u{1b}]133;B\u{07}open ssh://host/p\u{1b}]133;C\u{07}",
         ].joined(separator: "\r\n"))
-        let snapshot = TerminalSnapshot()
         view.withTerminal { $0.buffer.yDisp = 0 }
-        refresh(snapshot, from: view)
+        #expect(expectUnderlinedCellsOpen(view, cols: 24) > 0)
+    }
+
+    /// The same check on random output that has scalars that join the next
+    /// character, combining marks, wide characters and wrapped lines.
+    @Test func underlinedCellsAreTheCellsThatAClickOpensInRandomOutput() throws {
+        let pieces = ["https://a.io/x", "mailto:me@b.io", "ssh://host/p", " ", "$", ",", "abc", "./x.txt",
+                      "\u{0600}", "\u{110BD}", "e\u{301}", "日本", "\r\n"]
+        var state: UInt64 = 1
         var underlined = 0
-        for (index, ranges) in snapshot.detectedLinkRows.enumerated() {
-            for col in 0..<24 {
-                let position = Position(col: col, row: snapshot.firstRow + index)
-                let isUnderlined = ranges.contains { $0.contains(col) }
-                let opens = view.linkForClick(at: position, hasCommandModifier: false) != nil
-                #expect(isUnderlined == opens, "row \(index) col \(col)")
-                underlined += isUnderlined ? 1 : 0
-            }
+        for round in 0..<200 {
+            let text = (0..<12).map { _ -> String in
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                return pieces[Int(state >> 33) % pieces.count]
+            }.joined()
+            let view = makeView(cols: 24)
+            view.feed(text: text)
+            underlined += expectUnderlinedCellsOpen(view, cols: 24, "round \(round)")
         }
         #expect(underlined > 0)
+    }
+
+    /// The long line starts above the screen. The line after it is searched.
+    @Test func aLineOverTheCellLimitIsNotUnderlinedAndTheNextLineIs() throws {
+        let cols = 64
+        let view = makeView(cols: cols)
+        view.feed(text: "https://example.com/" + String(repeating: "a", count: Terminal.implicitURLMaximumCells)
+            + "\r\nhttps://a.io/x")
+        let snapshot = TerminalSnapshot()
+        refresh(snapshot, from: view)
+
+        #expect(snapshot.detectedLinkRows == [[], [], [], [0..<14]])
+        #expect(view.linkForClick(at: Position(col: 2, row: snapshot.firstRow + 2), hasCommandModifier: false) == nil)
+        #expect(view.linkForClick(at: Position(col: 2, row: snapshot.firstRow + 3), hasCommandModifier: false)?.link
+            == "https://a.io/x")
+        #expect(expectUnderlinedCellsOpen(view, cols: cols) == 14)
+    }
+
+    @Test func urlAfterAPrependingScalarIsUnderlined() throws {
+        let view = makeView(cols: 40)
+        view.feed(text: "\u{0600}https://a.io/x")
+        #expect(expectUnderlinedCellsOpen(view, cols: 40) > 0)
     }
 
     @Test func linkColorsApplyToDetectedLinks() throws {

@@ -10425,23 +10425,46 @@ open class Terminal {
     /// lookup joins them: see `buildGhosttyImplicitLineMap`.
     func implicitLinkLineRows(containing row: Int, in buffer: Buffer) -> ClosedRange<Int>
     {
-        // A buffer without reflow keeps the cells after a narrower width.
-        // A row that has text there is cut on the screen, so its text does
-        // not continue on the next row.
-        let continues = { (row: Int) -> Bool in
-            guard buffer.lines[row + 1].isScreenEdgeWrapped else { return false }
-            let line = buffer.lines[row]
-            return line.count <= self.cols || line.getTrimmedLength() <= self.cols
-        }
         var startRow = row
-        while startRow > 0 && continues(startRow - 1) {
+        while startRow > 0 && implicitLinkLineContinues(after: startRow - 1, in: buffer) {
             startRow -= 1
         }
         var endRow = row
-        while endRow + 1 < buffer.lines.count && continues(endRow) {
+        while endRow + 1 < buffer.lines.count && implicitLinkLineContinues(after: endRow, in: buffer) {
             endRow += 1
         }
         return startRow...endRow
+    }
+
+    /// Whether the logical line of `row` continues on the next row. `row`
+    /// is not the last row of the buffer.
+    func implicitLinkLineContinues(after row: Int, in buffer: Buffer) -> Bool
+    {
+        guard buffer.lines[row + 1].isScreenEdgeWrapped else { return false }
+        // A buffer without reflow keeps the cells after a narrower width.
+        // A row that has text there is cut on the screen, so its text does
+        // not continue on the next row.
+        let line = buffer.lines[row]
+        return line.count <= cols || line.getTrimmedLength() <= cols
+    }
+
+    /// The rows of the logical line that contains `row`, as
+    /// `implicitLinkLineRows` gives them, or nil when the line has more than
+    /// `implicitURLMaximumCells` cells. The scan stops when the rows found
+    /// pass the limit, so its cost does not grow with the length of the
+    /// line. The result is the same for each row of a line.
+    func implicitURLLineRows(containing row: Int, in buffer: Buffer) -> ClosedRange<Int>?
+    {
+        var startRow = row
+        var endRow = row
+        let fits = { (endRow - startRow + 1) * self.cols <= Self.implicitURLMaximumCells }
+        while fits() && startRow > 0 && implicitLinkLineContinues(after: startRow - 1, in: buffer) {
+            startRow -= 1
+        }
+        while fits() && endRow + 1 < buffer.lines.count && implicitLinkLineContinues(after: endRow, in: buffer) {
+            endRow += 1
+        }
+        return fits() ? startRow...endRow : nil
     }
 
     /// The text of `rows`, the cell of each character, and the OSC 133 role
@@ -10502,16 +10525,19 @@ open class Terminal {
         return text
     }
 
-    /// The longest logical line, in rows, that `implicitURLRowRanges`
-    /// searches. The search runs again each time a row of the line changes,
-    /// with the terminal lock held, so a very long line that still receives
-    /// output (a file without line breaks) must not be searched on each frame.
-    static let implicitURLMaximumRows = 100
+    /// The longest logical line, in cells, that `implicitURLRowRanges`
+    /// searches: its rows multiplied by the columns of the terminal. The
+    /// search runs again each time a row of the line changes, with the
+    /// terminal lock held, so a very long line that still receives output
+    /// (a file without line breaks) must not be searched on each frame. The
+    /// limit is in cells because the time of a search depends on the number
+    /// of cells, at each width of the terminal.
+    static let implicitURLMaximumCells = 4096
 
     private static let ghosttyImplicitSchemeRegex = try? NSRegularExpression(pattern: ghosttyImplicitURLSchemes)
 
     /// The columns of the URLs in the logical line `rows`, for each of its
-    /// rows. `rows` is a value from `implicitLinkLineRows`.
+    /// rows. `rows` is a value from `implicitURLLineRows`.
     ///
     /// These are the implicit links of `linkMatch` that start with a scheme:
     /// a cell is in a range when a lookup at that cell gives such a link.
@@ -10520,8 +10546,7 @@ open class Terminal {
     /// OSC 133 role.
     func implicitURLRowRanges(inLogicalLine rows: ClosedRange<Int>, in buffer: Buffer) -> [LinkMatch.RowRange]
     {
-        guard rows.count <= Self.implicitURLMaximumRows,
-              let regex = Self.ghosttyImplicitLinkRegex,
+        guard let regex = Self.ghosttyImplicitLinkRegex,
               let schemeRegex = Self.ghosttyImplicitSchemeRegex else {
             return []
         }
@@ -10548,7 +10573,7 @@ open class Terminal {
             var offset = 0
             for match in Self.ghosttyImplicitLinkMatches(in: text, using: regex) {
                 guard schemeRegex.firstMatch(in: text, options: .anchored, range: match.range) != nil,
-                      let textRange = Range(match.range, in: text),
+                      let textRange = text.scalarRange(for: match.range),
                       !suppressGhosttyLikeMatch(textRange, in: text) else {
                     continue
                 }
@@ -10579,7 +10604,7 @@ open class Terminal {
         }
         let range = NSRange(location: 0, length: (match.text as NSString).length)
         return schemeRegex.firstMatch(in: match.text, options: .anchored, range: range) != nil
-            && implicitLinkLineRows(containing: match.row, in: buffer).count <= Self.implicitURLMaximumRows
+            && implicitURLLineRows(containing: match.row, in: buffer) != nil
     }
 
     private func suppressGhosttyLikeMatch(_ range: Range<String.Index>, in text: String) -> Bool

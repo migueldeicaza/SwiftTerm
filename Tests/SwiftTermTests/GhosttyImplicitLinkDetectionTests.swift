@@ -317,8 +317,10 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
 
     private func urlRowRanges(_ terminal: Terminal, row: Int) -> [Terminal.LinkMatch.RowRange] {
         let buffer = terminal.displayBuffer
-        return terminal.implicitURLRowRanges(
-            inLogicalLine: terminal.implicitLinkLineRows(containing: row, in: buffer), in: buffer)
+        guard let rows = terminal.implicitURLLineRows(containing: row, in: buffer) else {
+            return []
+        }
+        return terminal.implicitURLRowRanges(inLogicalLine: rows, in: buffer)
     }
 
     @Test func testURLRowRangesCoverEachRowOfAWrappedURL() {
@@ -349,22 +351,59 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
         #expect(terminal.link(at: .buffer(Position(col: 18, row: 0)), mode: .explicitAndImplicit)?.hasPrefix("./x.txt") == true)
     }
 
-    @Test func testURLRowRangesSkipAVeryLongLogicalLine() {
-        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 10, rows: 8, scrollback: 500))
-        let limit = Terminal.implicitURLMaximumRows
-        terminal.feed(text: "https://example.com/" + String(repeating: "a", count: 10 * limit - 20) + "\r\n")
-        terminal.feed(text: "https://example.com/" + String(repeating: "b", count: 10 * limit - 19))
+    /// A scalar of the Unicode class Prepend joins the next scalar into one
+    /// character, so the URL starts inside a character of the text.
+    @Test(arguments: ["\u{0600}", "\u{0605}", "\u{06DD}", "\u{070F}", "\u{08E2}", "\u{0D4E}", "\u{110BD}", "\u{111C2}"])
+    func testURLRowRangesOfAURLAfterAPrependingScalar(_ scalar: String) {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 40, rows: 4))
+        terminal.feed(text: scalar + "https://a.io/x\r\n" + scalar + "$https://a.io/x")
+        // The scalar has its cell, so it is in the text that is searched.
+        #expect(String(terminal.displayBuffer.lines[0][0].getCharacter()) == scalar)
+
+        #expect(urlRowRanges(terminal, row: 0).count == 1)
+        // A `$` before the URL stops the match, also after such a scalar.
+        #expect(urlRowRanges(terminal, row: 1).isEmpty)
+    }
+
+    /// The limit is in cells: at each width, a line of the limit is searched
+    /// and a line of one more row is not.
+    @Test(arguments: [10, 64, 200])
+    func testURLRowRangesSkipALogicalLineOverTheCellLimit(cols: Int) {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: cols, rows: 8, scrollback: 1000))
+        let rows = Terminal.implicitURLMaximumCells / cols
+        terminal.feed(text: "https://example.com/" + String(repeating: "a", count: rows * cols - 20) + "\r\n")
+        terminal.feed(text: "https://example.com/" + String(repeating: "b", count: rows * cols - 19))
         let buffer = terminal.displayBuffer
 
-        #expect(terminal.implicitLinkLineRows(containing: 0, in: buffer) == 0...(limit - 1))
-        #expect(urlRowRanges(terminal, row: 0).count == limit)
-        let short = terminal.linkMatch(at: .buffer(Position(col: 0, row: 0)), mode: .explicitAndImplicit)
-        #expect(short.map { terminal.isImplicitURL($0, in: buffer) } == true)
+        // The result is the same from the first, a middle and the last row.
+        for row in [0, rows / 2, rows - 1] {
+            #expect(terminal.implicitURLLineRows(containing: row, in: buffer) == 0...(rows - 1))
+            #expect(urlRowRanges(terminal, row: row).count == rows)
+            let match = terminal.linkMatch(at: .buffer(Position(col: 0, row: row)), mode: .explicitAndImplicit)
+            #expect(match.map { terminal.isImplicitURL($0, in: buffer) } == true)
+        }
 
-        #expect(terminal.implicitLinkLineRows(containing: limit, in: buffer) == limit...(2 * limit))
-        #expect(urlRowRanges(terminal, row: limit).isEmpty)
-        let long = terminal.linkMatch(at: .buffer(Position(col: 0, row: limit)), mode: .explicitAndImplicit)
-        #expect(long != nil)
-        #expect(long.map { terminal.isImplicitURL($0, in: buffer) } == false)
+        let long = rows...(2 * rows)
+        for row in [long.lowerBound, long.lowerBound + rows / 2, long.upperBound] {
+            #expect(terminal.implicitLinkLineRows(containing: row, in: buffer) == long)
+            #expect(terminal.implicitURLLineRows(containing: row, in: buffer) == nil)
+            // The text is still a link for a lookup, but not an underlined URL.
+            let match = terminal.linkMatch(at: .buffer(Position(col: 0, row: row)), mode: .explicitAndImplicit)
+            #expect(match != nil)
+            #expect(match.map { terminal.isImplicitURL($0, in: buffer) } == false)
+        }
+    }
+
+    @Test func testURLLineRowsOfAVeryLongLogicalLine() {
+        let rows = 15_000
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 10, rows: 8, scrollback: rows))
+        terminal.feed(text: String(repeating: "a", count: 10 * rows) + "\r\nhttps://a.io")
+        let buffer = terminal.displayBuffer
+
+        for row in [0, rows / 2, rows - 1] {
+            #expect(terminal.implicitURLLineRows(containing: row, in: buffer) == nil)
+        }
+        #expect(terminal.implicitURLLineRows(containing: rows, in: buffer) == rows...(rows + 1))
+        #expect(urlRowRanges(terminal, row: rows).count == 2)
     }
 }

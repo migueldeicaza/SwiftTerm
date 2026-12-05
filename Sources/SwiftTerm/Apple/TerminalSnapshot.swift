@@ -416,10 +416,12 @@ final class TerminalSnapshot {
         var newRows = [[Range<Int>]](repeating: [], count: visibleCount)
         var row = firstRow
         while row < firstRow + visibleCount {
-            let lineRows = terminal.implicitLinkLineRows(containing: row, in: buffer)
-            // A line this long has no underlined URLs: do not keep its rows.
-            guard lineRows.count <= Terminal.implicitURLMaximumRows else {
-                row = lineRows.upperBound + 1
+            guard let lineRows = terminal.implicitURLLineRows(containing: row, in: buffer) else {
+                // A line this long has no underlined URLs. Pass over its
+                // visible rows with one test for each, not one scan for each.
+                repeat {
+                    row += 1
+                } while row < firstRow + visibleCount && terminal.implicitLinkLineContinues(after: row - 1, in: buffer)
                 continue
             }
             let identity = ObjectIdentifier(buffer.lines[lineRows.lowerBound].renderIdentity)

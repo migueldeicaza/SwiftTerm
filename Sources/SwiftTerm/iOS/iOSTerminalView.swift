@@ -282,7 +282,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     ///
     /// Only URLs that start with a scheme, such as `https://`, are
     /// underlined. Detected file paths are not. A URL in a line that wraps
-    /// onto more than 100 rows is also not underlined.
+    /// onto many rows, more than 4096 cells in total, is also not underlined.
     public var underlineDetectedLinks: Bool = false {
         didSet {
             guard underlineDetectedLinks != oldValue else { return }
