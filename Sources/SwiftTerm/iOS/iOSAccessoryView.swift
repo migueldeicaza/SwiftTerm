@@ -62,6 +62,7 @@ public class TerminalAccessory: UIInputView, UIInputViewAudioFeedback {
         #if os(iOS)
         UIDevice.current.playInputClick()
         #endif
+        terminalView?.resetInputBuffer()
         terminalView?.send (data)
     }
 

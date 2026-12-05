@@ -288,17 +288,23 @@ extension TerminalView: UITextInput {
         endTextInputEdit()
     }
 
-    func resetInputBuffer (_ loc: String = #function)
+    func resetInputBuffer (_ loc: String = #function, deferDelegateNotification: Bool = false)
     {
         uitiLog("resetInputBuffer() from \(loc) \(textInputStateDescription())")
-        beginTextInputEdit()
+        if !deferDelegateNotification { beginTextInputEdit() }
         pendingAutoPeriodDeleteWasSpace = false
         resetKoreanResyllabificationTransaction()
         textInputStorage = ""
         textInputStorageIsPlaceholder = false
         _selectedTextRange = TextRange (from: TextPosition(offset: 0), to: TextPosition(offset: 0))
         _markedTextRange = nil
-        endTextInputEdit()
+        if deferDelegateNotification {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.textInputStorage.isEmpty, self._markedTextRange == nil else { return }
+                self.beginTextInputEdit()
+                self.endTextInputEdit()
+            }
+        } else { endTextInputEdit() }
     }
 
     /// The keyboard repeats delete only while the text before the cursor is not empty. That
@@ -351,7 +357,10 @@ extension TerminalView: UITextInput {
             if let previouslyMarkedText = text(in: previouslyMarkedRange) {
                 if previouslyMarkedText.count > 0 {
                     uitiLog("unmarkText commit:\(previouslyMarkedText.debugDescription) range:\(previouslyMarkedRange)")
-                    insertText(previouslyMarkedText)
+                    // Commit verbatim: preedit may contain a newline or a Meta-modified key.
+                    _markedTextRange = nil
+                    _selectedTextRange = TextRange(from: previouslyMarkedRange.endPosition, to: previouslyMarkedRange.endPosition)
+                    send(txt: previouslyMarkedText)
                     return
                 }
             }
