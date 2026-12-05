@@ -27,6 +27,18 @@
 #if os(macOS) && !SWIFTTERM_EMBEDDED
 import AppKit
 
+/// The answer of ``TerminalView/resolveLocalLink(_:shellDirectory:)`` for a
+/// path from the terminal output.
+public enum TerminalLocalLinkResolution: Sendable, Equatable {
+    /// Open this file URL, after SwiftTerm's file checks. A URL that is not a
+    /// file URL blocks the link.
+    case file(URL)
+    /// Do not open the link.
+    case blocked
+    /// Use SwiftTerm's default policy for the link.
+    case useDefault
+}
+
 /// Keeps terminal output out of Launch Services until the target is checked.
 @MainActor
 enum TerminalLinkOpening {
@@ -190,19 +202,42 @@ extension TerminalView {
         return true
     }
 
-    /// The target checked by the default opener and the cursor.
+    /// The target that the view's default policy checks for a link. The
+    /// default opener, the pointer and the preview use it.
+    ///
+    /// A local path goes to `resolveLocalLink(_:shellDirectory:)` first,
+    /// unless OSC 7 names a remote host.
+    /// Call outside `withTerminal`: this takes the nonrecursive terminal lock.
     func linkTarget(_ link: String, isExplicit: Bool) -> UntrustedTerminalLink {
         linkTarget(link, isExplicit: isExplicit, hostCurrentDirectory: withTerminal { $0.hostCurrentDirectory })
     }
 
     private func linkTarget(_ link: String, isExplicit: Bool, hostCurrentDirectory: String?) -> UntrustedTerminalLink {
         var pathBase = Self.linkPathBase(hostCurrentDirectory: hostCurrentDirectory)
+        let shellDirectory: URL?
+        if case .directory(let directory) = pathBase {
+            shellDirectory = URL(fileURLWithPath: directory, isDirectory: true)
+        } else {
+            shellDirectory = nil
+        }
         // Only the host can tell that the session is local. A remote host in
         // OSC 7 still blocks local paths.
         if !resolvesLinksAgainstShellDirectory, pathBase != .remote {
             pathBase = .processDirectory
         }
-        return Self.defaultLinkTarget(link, isExplicit: isExplicit, pathBase: pathBase)
+        // Only local paths go to the host. URLs, unsafe text and remote
+        // paths use the default policy.
+        guard pathBase != .remote, UntrustedTerminalLink(link).canResolveAsLocalPath else {
+            return Self.defaultLinkTarget(link, isExplicit: isExplicit, pathBase: pathBase)
+        }
+        switch resolveLocalLink(link, shellDirectory: shellDirectory) {
+        case .useDefault:
+            return Self.defaultLinkTarget(link, isExplicit: isExplicit, pathBase: pathBase)
+        case .file(let url) where url.isFileURL:
+            return UntrustedTerminalLink(url.absoluteString)
+        case .file, .blocked:
+            return UntrustedTerminalLink(link, isBlockedByHost: true)
+        }
     }
 
     /// A checked URL, and how to open it, for the deprecated delegate method.
@@ -261,8 +296,8 @@ extension TerminalLinkRequest {
     ///
     /// Uses the same policy as ``openDefault(_:)``: for a request from a
     /// ``TerminalView``, this honors the view's OSC 7 directory, remote-host
-    /// rule, `resolvesLinksAgainstShellDirectory`, and `enableOsc8Hyperlinks`
-    /// (returning `false` if the view is gone). For a request created with the
+    /// rule, `resolvesLinksAgainstShellDirectory`, `resolveLocalLink(_:shellDirectory:)`, and
+    /// `enableOsc8Hyperlinks` (returning `false` if the view is gone). For a request created with the
     /// public initializer, OSC 8 targets must have a scheme and detected relative
     /// paths resolve against the current process directory.
     ///
@@ -278,9 +313,12 @@ extension TerminalLinkRequest {
     /// Checks a link with SwiftTerm's policy, then opens it with its default handler.
     ///
     /// Unsafe local files are blocked, and custom URL schemes need confirmation.
-    /// For an OSC 8 link, the target must have a scheme. A detected relative
-    /// path resolves against the shell's directory from OSC 7, when the shell
-    /// reports one and the view's `resolvesLinksAgainstShellDirectory` is true.
+    /// For an OSC 8 link, the target must have a scheme unless the view's
+    /// `resolveLocalLink(_:shellDirectory:)` resolves it to a file URL. A
+    /// detected relative path resolves against the shell's directory from
+    /// OSC 7, when the shell reports one and the view's
+    /// `resolvesLinksAgainstShellDirectory` is true. An answer other than
+    /// `.useDefault` from `resolveLocalLink` takes precedence over this lookup.
     /// Alerts show as a sheet on the window of the view.
     ///
     /// You can call this method after `requestOpenLink(source:request:)` returns,
