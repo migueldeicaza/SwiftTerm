@@ -1777,7 +1777,22 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
-    var linkHighlightRange: [Terminal.LinkMatch.RowRange]?
+    var linkHighlightRange: [Terminal.LinkMatch.RowRange]? {
+        // A highlight taken away takes its link's own ranges with it.
+        didSet { if linkHighlightRange == nil { linkHighlightMatchRange = nil } }
+    }
+
+    /// The host's reach for a link the view found under the pointer: the
+    /// rows (buffer rows) and the columns on each that the hover underline
+    /// covers, given the link's text, its row and its columns there; `nil`
+    /// keeps the view's own. For a link the host knows runs on past what the
+    /// view found, as a path a program wrapped onto its next lines.
+    public var linkHighlightReach: ((_ text: String, _ row: Int, _ columns: Range<Int>) -> [(row: Int, columns: Range<Int>)]?)?
+
+    /// The ranges of the link the highlight was made for, as the view found
+    /// them: what a click checks, since ``linkHighlightReach`` may have
+    /// widened the highlight past them.
+    var linkHighlightMatchRange: [Terminal.LinkMatch.RowRange]?
 
     /**
      * If set to true, this will call the TerminalViewDelegate's rangeChanged method
@@ -4363,7 +4378,11 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         let match = withTerminal { terminal in
             terminal.linkMatch(at: .buffer(position), mode: .explicitAndImplicit)
         }
-        let newRange = match?.rowRanges
+        var newRange = match?.rowRanges
+        if let match, let reach = linkHighlightReach?(match.text, match.row, match.range) {
+            newRange = reach.map { Terminal.LinkMatch.RowRange(row: $0.row, range: $0.columns) }
+        }
+        linkHighlightMatchRange = match?.rowRanges
         if newRange != linkHighlightRange {
             let oldRange = linkHighlightRange
             linkHighlightRange = newRange
