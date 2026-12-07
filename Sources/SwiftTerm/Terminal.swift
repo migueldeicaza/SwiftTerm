@@ -133,13 +133,22 @@ public protocol TerminalDelegate: AnyObject {
     func cellSizeInPixels (source: Terminal) -> (width: Int, height: Int)?
     
     /**
-     * This method is invoked when the `mouseMode` property has changed, and gives the UI
-     * a chance to update any tracking capabilities that are required in the toolkit or no longer
-     * required to provide the events.
+     * This method is invoked when the `mouseMode` or `mouseShiftCapture` property has changed,
+     * and gives the UI a chance to update any tracking capabilities that are required in the
+     * toolkit or no longer required to provide the events, and the pointer it shows.
      *
      * The default implementation ignores the mouse change
      */
     func mouseModeChanged (source: Terminal)
+
+    /// Whether the host can show `shape`. The default is false.
+    /// Called on the terminal's processing thread with `terminalLock` held.
+    /// It must not touch UI state.
+    func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool
+
+    /// The active screen's native pointer shape changed. The default does nothing.
+    /// Copy `mousePointerShape` here and apply UI changes on the host's UI thread.
+    func mousePointerShapeChanged(source: Terminal)
     
     /**
      * This method is invoked when a request to change the cursor style has been issued
@@ -148,11 +157,12 @@ public protocol TerminalDelegate: AnyObject {
     func cursorStyleChanged (source: Terminal, newStyle: CursorStyle)
     
     /**
-     * This method is invoked when the client application has issued a command to report
-     * its current working directory (this is done with the OSC 7 command).   The value can be
-     * read by accessing the `hostCurrentDirectory` property.
+     * Invoked when the client application reports its working directory with OSC 7.
+     * A full terminal reset (RIS) that clears the directory also invokes this method.
+     * Read the current value from `source.hostCurrentDirectory`, which is nil after
+     * the reset.
      *
-     * The default implementaiton does nothing.
+     * The default implementation does nothing.
      */
     func hostCurrentDirectoryUpdated (source: Terminal)
     
@@ -594,7 +604,10 @@ open class Terminal {
     }
 
     // The current buffers
-    private let cellArena: CellArena
+    private var cellArena: CellArena
+    // When the live buffers still pin the table, avoid rescanning them on
+    // every input batch. Explicit history removal can lift the delay early.
+    private(set) var styleReclamationRetryBytes = 0
     var normalBuffer, altBuffer: Buffer
     /**
      * Returns the active buffer (either the normal buffer or the alternative buffer)
@@ -901,10 +914,15 @@ open class Terminal {
     private func setCurrentAttribute(_ attribute: Attribute) {
         guard attribute != curAttr else { return }
 
-        let styleID = cellArena.intern(attribute: attribute)
+        var arenaChanged = false
+        var styleID = cellArena.intern(attribute: attribute)
+        if styleID == nil && styleReclamationRetryBytes == 0 {
+            arenaChanged = reclaimStyles(for: attribute)
+            styleID = cellArena.intern(attribute: attribute)
+        }
         let effectiveAttribute = styleID == nil ? CharData.defaultAttr : attribute
         let effectiveStyleID = styleID ?? 0
-        let backgroundChanged = effectiveAttribute.bg != curAttr.bg
+        let backgroundChanged = effectiveAttribute.bg != curAttr.bg || arenaChanged
         curAttr = effectiveAttribute
         curStyleID = effectiveStyleID
 
@@ -926,6 +944,39 @@ open class Terminal {
         currentEraseAttribute = eraseAttribute
         currentEraseBlankCell = eraseBlank
         currentEraseSpaceCell = eraseSpace
+    }
+
+    /// Styles that left the screen and scrollback must not consume their
+    /// 16-bit identifiers for the rest of the terminal's lifetime. Re-home
+    /// retained cells in a fresh arena, leaving old snapshot arenas immutable.
+    private func reclaimStyles(for attribute: Attribute) -> Bool {
+        var referenced: Set<UInt16> = [0]
+        normalBuffer.collectStyleIdentifiers(into: &referenced)
+        altBuffer.collectStyleIdentifiers(into: &referenced)
+        // Leave enough space between remaps to amortize copying both buffers.
+        // The default style occupies a permanent slot. The second condition
+        // applies only to very small capacities: it reserves the requested
+        // style and its erase background.
+        let capacity = cellArena.attributeLimit
+        let liveStyles = referenced.count - 1
+        guard liveStyles <= capacity * 3 / 4, liveStyles + 2 <= capacity else {
+            let normalCells = saturatingProduct(normalBuffer.lines.count, normalBuffer.cols)
+            let alternateCells = saturatingProduct(altBuffer.lines.count, altBuffer.cols)
+            styleReclamationRetryBytes = min(1_048_576, max(65_536, normalCells, alternateCells))
+            return false
+        }
+
+        let arena = CellArena(styleCapacity: cellArena.attributeLimit,
+                              graphemeCapacity: cellArena.graphemeLimit)
+        _ = arena.intern(attribute: attribute)
+        _ = arena.intern(attribute: Attribute(fg: CharData.defaultAttr.fg,
+                                             bg: attribute.bg,
+                                             style: CharData.defaultAttr.style))
+        normalBuffer.adoptArena(arena)
+        altBuffer.adoptArena(arena)
+        cellArena = arena
+        refresh(startRow: 0, endRow: rows - 1)
+        return true
     }
     // The requested conformance from DECSCL command
     enum TerminalConformance: Sendable {
@@ -1113,9 +1164,15 @@ open class Terminal {
     
     public private(set) var mouseMode: MouseMode = .off {
         didSet {
-            tdel?.mouseModeChanged (source: self)
+            if !mouseModeChangesDeferred {
+                tdel?.mouseModeChanged (source: self)
+            }
         }
     }
+
+    /// Set while ``setup(isReset:)`` clears the mouse mode and the Shift
+    /// capture, so the delegate hears about both once, after the reset.
+    private var mouseModeChangesDeferred = false
 
     /// The latest pressure data from the pointer device. Callers must hold
     /// ``terminalLock`` when they read or change this state.
@@ -1145,7 +1202,14 @@ open class Terminal {
 
     /// Whether the running application has requested shift capture via XTSHIFTESCAPE (`CSI > 1 s`).
     /// When `true`, shift+click is forwarded to the app instead of triggering local text selection.
-    public private(set) var mouseShiftCapture: Bool = false
+    /// A change notifies ``TerminalDelegate/mouseModeChanged(source:)``.
+    public private(set) var mouseShiftCapture: Bool = false {
+        didSet {
+            if mouseShiftCapture != oldValue && !mouseModeChangesDeferred {
+                tdel?.mouseModeChanged (source: self)
+            }
+        }
+    }
 
     // The next four variables determine whether setting/querying should be done using utf8 or latin1
     // and whether the values should be set or queried using hex digits, rather than actual byte streams
@@ -1337,6 +1401,7 @@ open class Terminal {
         if buffer === normalBuffer {
             return
         }
+        let previousPointerShape = mousePointerShape
         semanticNoteAlternateScreenSwitch()
 
         // A full-screen program can sit over thousands of normal-buffer scrollback lines. While
@@ -1356,15 +1421,21 @@ open class Terminal {
         if clearAlt {
             clearKittyImages(in: altBuffer, isAlternateBuffer: true)
             altBuffer.clear ()
+            altBuffer.mousePointerShapes.removeAll()
         }
         _buffer = normalBuffer
         kittyGraphicsState.activeIsAlternate = false
         kittyGraphicsDidActivateScreen()
+        if mousePointerShape != previousPointerShape { tdel?.mousePointerShapeChanged(source: self) }
     }
     
-    private func activateAltBuffer(fillAttr: Attribute?) {
+    private func activateAltBuffer(fillAttr: Attribute?, clearAltPointerShapes: Bool = false) {
         if buffer === altBuffer {
             return
+        }
+        let previousPointerShape = mousePointerShape
+        if clearAltPointerShapes {
+            altBuffer.mousePointerShapes.removeAll()
         }
         semanticNoteAlternateScreenSwitch()
         altBuffer.x = normalBuffer.x
@@ -1380,6 +1451,7 @@ open class Terminal {
         kittyGraphicsState.activeIsAlternate = true
         clearKittyImages(in: altBuffer, isAlternateBuffer: true)
         kittyGraphicsDidActivateScreen()
+        if mousePointerShape != previousPointerShape { tdel?.mousePointerShapeChanged(source: self) }
     }
 
     private func resizeNormalBufferToCurrentGridIfNeeded() {
@@ -1410,6 +1482,7 @@ open class Terminal {
     }
     public func setup (isReset: Bool = false)
     {
+        styleReclamationRetryBytes = 0
         // Sadly a duplicate of much of what lives in init() due to Swift not allowing me to
         // call this
         _cols = max (options.cols, MINIMUM_COLS)
@@ -1417,6 +1490,7 @@ open class Terminal {
         
         if isReset {
             clearProgramStatus()
+            resetMousePointerShapes()
             resetNormalBuffer()
             activateNormalBuffer(clearAlt: false)
             // A full reset also clears the alternate screen, even when it is not
@@ -1453,6 +1527,7 @@ open class Terminal {
         _ = applyDECPrivateMode(SpecialDECPrivateMode.kittyPasteEvents.rawValue, value: false)
         reportedOnly.decModes.removeAll()
         reportedOnly.attributeChangeExtent = 0
+        cold.moreFix = false
         if isReset {
             savedPrivateModes.removeAll()
 #if !SWIFTTERM_EMBEDDED
@@ -1470,8 +1545,11 @@ open class Terminal {
         gLevel = 0
         setCurrentAttribute(CharData.defaultAttr)
         
+        mouseModeChangesDeferred = true
         mouseMode = .off
         mouseShiftCapture = false
+        mouseModeChangesDeferred = false
+        tdel?.mouseModeChanged (source: self)
 
         buffer.scrollTop = 0
         buffer.scrollBottom = rows-1
@@ -2293,6 +2371,7 @@ open class Terminal {
             if x + 1 <= right && x + 1 < cols {
                 let line = buffer.lines[lineIndex]
                 if insertMode {
+                    buffer.resetScreenEdgeWrap(after: lineIndex)
                     line.insertPackedCells(
                         pos: x + 1, n: 1, rightMargin: right,
                         fill: cell.packed.demotedToNarrowBlank())
@@ -2530,6 +2609,11 @@ open class Terminal {
                 continue
             }
 
+            // UnicodeUtil.columnWidth(of:regionalIndicatorWidth:) repeats the
+            // width rules below for a whole grapheme, so the macOS marked-text
+            // overlay can lay out text before it is inserted. Keep the two in
+            // step; GraphemeColumnWidthTests compares them.
+            //
             // When regionalIndicatorWidth is .narrow, override individual RI width to 1.
             // The combining logic below will widen the pair to 2 when they form a flag.
             let narrowRI = options.regionalIndicatorWidth == .narrow
@@ -2734,6 +2818,8 @@ open class Terminal {
         return cell
     }
 
+    // These helpers do not reclaim styles. Only `setCurrentAttribute` does
+    // that. When the table is full, these cells use the default style.
     @inline(__always)
     private func makePackedCell(attribute: Attribute, scalar: UnicodeScalar,
                                 width: Int8) -> PackedCell
@@ -2874,7 +2960,7 @@ open class Terminal {
         let canScroll = !marginMode || (buffer.x >= buffer.marginLeft && buffer.x <= buffer.marginRight)
         if by == buffer.scrollBottom {
             if canScroll {
-                scroll(buffer: buffer, isWrapped: false)
+                scroll(buffer: buffer, wrapCause: .none)
                 movedToNextLine = true
             }
         } else if by == _rows - 1 {
@@ -3022,6 +3108,16 @@ open class Terminal {
     func cmdTab ()
     {
         cursorStartsNewGrapheme = true
+        let buffer = self.buffer
+        // As xterm, TAB keeps a pending wrap, so the next character goes to
+        // the next line. With DECSET 41 (more(1) fix) and DECAWM, TAB wraps
+        // first and then moves to the tab stop.
+        if buffer.pendingWrap {
+            guard cold.moreFix && wraparound else {
+                return
+            }
+            tabWrapForMoreFix()
+        }
         buffer.x = buffer.nextTabStop (marginMode: marginMode)
     }
 
@@ -3899,6 +3995,22 @@ open class Terminal {
     // not move their offsets. Only cold fields come after it.
     private let reportedOnly = ReportedOnlyState()
 
+    /// Cold state for xterm features that are not only reported.
+    final class ColdState {
+        /// DECSET 41, xterm's fix for more(1): a TAB in the pending-wrap
+        /// position wraps to the next line before it moves to the tab stop.
+        var moreFix = false
+        /// The color that the host set, and the color that OSC 10 set over it.
+        /// OSC 110 restores the host color.
+        var foregroundOverride: (host: Color, osc: Color)? = nil
+        /// As `foregroundOverride`, for OSC 11 and OSC 111.
+        var backgroundOverride: (host: Color, osc: Color)? = nil
+    }
+
+    // As `reportedOnly`, this is after the hot fields. Internal, so that
+    // TerminalRarePaths.swift can use it.
+    let cold = ColdState()
+
     @inline(never)
     private func resolveActiveHyperlink() -> TinyAtom? {
         guard let activeHyperlink else {
@@ -4101,6 +4213,23 @@ open class Terminal {
         tdel?.notify(source: self, title: title, body: body)
     }
 
+    // iTerm2's notification form, which many tools write:
+    //    ESC ] 9 ; [body] \a
+    // ConEmu numbers its own OSC 9 commands (9;1 sleep, 9;9 working directory,
+    // ...). Those are not notifications, so a body made of a number, alone or
+    // before a semicolon, is dropped.
+    func oscNotificationITerm2(_ data: ArraySlice<UInt8>) {
+        guard let body = terminalStringUTF8(data), !body.isEmpty else {
+            return
+        }
+        let number = body.prefix { $0.isASCII && $0.isNumber }
+        if !number.isEmpty, number.endIndex == body.endIndex || body[number.endIndex] == ";" {
+            log("SwiftTerm: Unknown OSC 9 command: \(number)")
+            return
+        }
+        tdel?.notify(source: self, title: "", body: body)
+    }
+
     @discardableResult
     func oscProgressReport(_ data: ArraySlice<UInt8>) -> Bool {
         guard let report = parseProgressReport(data) else {
@@ -4198,8 +4327,8 @@ open class Terminal {
         /// Parses the dimension specification ("auto", "N%", "Npx" or "N") and returns the enum value for it
         /// puts some artificial limits, to prevent bloat or attacks
         func parseDimension(_ kv: [String:String], key: String) -> ImageSizeRequest {
-            let artificialDimensionSizeLimit = 1024*4
-            let artificialColumnLimit = 200
+            let artificialDimensionSizeLimit = options.inlineImages.maximumDisplayDimension
+            let artificialColumnLimit = options.inlineImages.maximumExplicitColumns
             
             guard let v = kv [key] else {
                 return .auto
@@ -4210,10 +4339,10 @@ open class Terminal {
                 return .auto
             }
             if v.hasSuffix("px") {
-                if let n = Int (v.dropLast(2)), n > 0, n < artificialDimensionSizeLimit { return .pixels (n) }
+                if let n = Int (v.dropLast(2)), n > 0, n <= artificialDimensionSizeLimit { return .pixels (n) }
                 return .auto
             }
-            if let n = Int (v), n > 0, n < artificialColumnLimit { return .cells(n) }
+            if let n = Int (v), n > 0, n <= artificialColumnLimit { return .cells(n) }
             return .auto
         }
         
@@ -4363,9 +4492,11 @@ open class Terminal {
             }
             switch target {
             case 0:
+                cold.foregroundOverride = Terminal.dynamicColorOverride(cold.foregroundOverride, current: foregroundColor, new: color)
                 foregroundColor = color
                 tdel?.setForegroundColor(source: self, color: color)
             case 1:
+                cold.backgroundOverride = Terminal.dynamicColorOverride(cold.backgroundOverride, current: backgroundColor, new: color)
                 backgroundColor = color
                 tdel?.setBackgroundColor(source: self, color: color)
             case 2:
@@ -4439,6 +4570,7 @@ open class Terminal {
         }
         let buffer = self.buffer
         buffer.pendingWrap = false
+        buffer.resetScreenEdgeWrapAfterCursorRow()
         
         buffer.lines[buffer.y + buffer.yBase].insertPackedCells(
             pos: buffer.x, n: pars.count > 0 ? max(pars[0], 1) : 1,
@@ -4862,6 +4994,7 @@ open class Terminal {
             // Clear scrollback (everything not in viewport)
             let scrollBackSize = buffer.lines.count - rows
             if scrollBackSize > 0 {
+                styleReclamationRetryBytes = 0
                 buffer.lines.trimStart (count: scrollBackSize)
                 buffer.linesTop = 0
                 buffer.yBase = max (buffer.yBase - scrollBackSize, 0)
@@ -4902,6 +5035,13 @@ open class Terminal {
                                 fill: currentEraseBlankCell)
         if clearWrap {
             line.isWrapped = false
+        }
+        // As Ghostty's `cursorResetWrap` for EL: text that ends in erased
+        // cells does not continue on the next row. The mark of this row
+        // stays: zsh and less send CR and EL on a continuation row before
+        // they write its text.
+        if end >= cols {
+            buffer.resetScreenEdgeWrap(after: buffer.yBase + y)
         }
         if clearRenderMode {
             line.renderMode = .single
@@ -5648,29 +5788,25 @@ open class Terminal {
             // https://marc.info/?l=bugtraq&m=104612710031920&w=2
             sendResponse (cc.OSC, "l", cc.ST)
         case [22, 0], [22, 0, 0]:
-            terminalTitleStack = terminalTitleStack + [terminalTitle]
-            terminalIconStack = terminalIconStack + [iconTitle]
+            Self.pushTitleStack(&terminalTitleStack, value: terminalTitle)
+            Self.pushTitleStack(&terminalIconStack, value: iconTitle)
         case [22, 1]:
-            terminalIconStack = terminalIconStack + [iconTitle]
+            Self.pushTitleStack(&terminalIconStack, value: iconTitle)
         case [22, 2]:
-            terminalTitleStack = terminalTitleStack + [terminalTitle]
+            Self.pushTitleStack(&terminalTitleStack, value: terminalTitle)
         case [23, 0], [23, 0, 0]:
-            if let nt = terminalTitleStack.last {
-                terminalTitleStack = terminalTitleStack.dropLast()
+            if let nt = terminalTitleStack.popLast() {
                 setTitle(text: nt)
             }
-            if let nt = terminalIconStack.last {
-                terminalIconStack = terminalIconStack.dropLast()
+            if let nt = terminalIconStack.popLast() {
                 setIconTitle(text: nt)
             }
         case [23, 1]:
-            if let nt = terminalIconStack.last {
-                terminalIconStack = terminalIconStack.dropLast()
+            if let nt = terminalIconStack.popLast() {
                 setIconTitle(text: nt)
             }
         case [23, 2]:
-            if let nt = terminalTitleStack.last {
-                terminalTitleStack = terminalTitleStack.dropLast()
+            if let nt = terminalTitleStack.popLast() {
                 setTitle(text: nt)
             }
 
@@ -5693,12 +5829,16 @@ open class Terminal {
     {
         guard collect.isEmpty else { return }
 
-        var left = min (cols-1, max (0, (pars.count > 0 ? pars[0] : 1) - 1))
-        let right = min (cols-1, max (0, (pars.count > 1 ? pars [1] : cols) - 1))
-        
-        left = min (left, right)
-        buffer.marginLeft = left
-        buffer.marginRight = right
+        // As xterm and Ghostty: a region must have two columns or more. A
+        // request with left >= right (after right is clamped to the screen)
+        // is ignored. A region of one column cannot hold a wide character.
+        let left = max (1, pars.count > 0 ? pars [0] : 1)
+        let rightParameter = pars.count > 1 ? pars [1] : 0
+        let right = min (cols, rightParameter == 0 ? cols : rightParameter)
+        guard left < right else { return }
+
+        buffer.marginLeft = left - 1
+        buffer.marginRight = right - 1
     }
     
     //
@@ -5994,6 +6134,8 @@ open class Terminal {
         switch mode {
         case 7:
             return wraparound
+        case 41:
+            return cold.moreFix
         case 67:
             return backarrowKeyMode
         case _ where Terminal.reportedOnlyDECModes.contains(mode):
@@ -6025,7 +6167,7 @@ open class Terminal {
         switch mode {
         case 7:
             return true
-        case 67:
+        case 41, 67:
             return false
         case _ where Terminal.reportedOnlyDECModes.contains(mode):
             return false
@@ -6052,6 +6194,8 @@ open class Terminal {
         switch mode {
         case 7: // DECAWM - Wraparound Mode
             setWraparound(value)
+        case 41: // more(1) fix
+            cold.moreFix = value
         case 67: // DECBKM
             backarrowKeyMode = value
         case _ where Terminal.reportedOnlyDECModes.contains(mode):
@@ -6188,8 +6332,6 @@ open class Terminal {
                 res = modeCouldBeImplementedButReset
             case 40: // Enable 80 to 132 transition
                 res = allow80To132 ? modeSet : modeReset
-            case 41: // xterm tab workaround in "more(1)" command
-                res = modeReset
             case 44: // MARGIN_BELL
                 res = modeAlwaysReset
             case 45: // REVERSEWRAP
@@ -7025,9 +7167,6 @@ open class Terminal {
                 cursorBlink = false
             case 40:
                 allow80To132 = false
-            case 41:
-                // Workaround not implemented 
-                break
             case 45:
                 reverseWraparound = false
             case 1045:
@@ -7321,7 +7460,7 @@ open class Terminal {
             case 47: // alt screen buffer
                 fallthrough
             case 1047: // alt screen buffer
-                activateAltBuffer (fillAttr: nil)
+                activateAltBuffer (fillAttr: nil, clearAltPointerShapes: par == 1049)
                 refresh (startRow: 0, endRow: rows - 1)
                 syncScrollArea ()
                 showCursor ()
@@ -7592,6 +7731,7 @@ open class Terminal {
         let p = max (pars.count == 0 ? 1 : pars [0], 1)
         // As xterm (ClearRight) and Ghostty.
         buffer.pendingWrap = false
+        buffer.resetScreenEdgeWrapAfterCursorRow()
 
         // ECH keeps protected cells only for ISO protection.
         if characterProtectionMode == .iso {
@@ -7679,6 +7819,24 @@ open class Terminal {
     {
         let p = min (rows*2, max (pars.count == 0 ? 1 : pars [0], 1))
         let defaultBlank = PackedCell()
+
+        // Like xterm, lines that SU scrolls off the top of the normal screen
+        // go to scrollback, exactly as a linefeed at the bottom margin would.
+        // tmux scrolls a burst of output with one CSI n S (with DECLRMM on but
+        // full-width margins), so dropping these lines left gaps in the
+        // scrollback of an attached client.
+        let fullWidth = !marginMode || (buffer.marginLeft == 0 && buffer.marginRight == cols - 1)
+        if fullWidth && buffer.hasScrollback && buffer.scrollTop == 0 {
+            // xterm limits the count to the height of the scroll region
+            // (xtermScroll in util.c). Without this limit, a large SU, which
+            // some programs send to clear the screen, would also push blank
+            // lines into scrollback.
+            let count = min (p, buffer.scrollBottom - buffer.scrollTop + 1)
+            for _ in 0..<count {
+                scroll(isWrapped: false)
+            }
+            return
+        }
 
         if marginMode {
             let row = buffer.scrollTop + buffer.yBase
@@ -7783,6 +7941,7 @@ open class Terminal {
                 p = buffer.marginRight - buffer.x + 1
             }
         }
+        buffer.resetScreenEdgeWrapAfterCursorRow()
         buffer.lines[buffer.y + buffer.yBase].deletePackedCells(
             pos: buffer.x, n: p,
             rightMargin: marginMode ? buffer.marginRight : cols - 1,
@@ -8011,6 +8170,9 @@ open class Terminal {
      */
     public func parse (buffer: ArraySlice<UInt8>)
     {
+        if parseDepth == 0, styleReclamationRetryBytes > 0 {
+            styleReclamationRetryBytes = max(0, styleReclamationRetryBytes - buffer.count)
+        }
         parseDepth += 1
         defer {
             parseDepth -= 1
@@ -8040,6 +8202,9 @@ open class Terminal {
     /// Parses one borrowed batch and completes all parser effects before return.
     private func parseBorrowed(_ bytes: Span<UInt8>)
     {
+        if parseDepth == 0, styleReclamationRetryBytes > 0 {
+            styleReclamationRetryBytes = max(0, styleReclamationRetryBytes - bytes.count)
+        }
         parseDepth += 1
         defer {
             parseDepth -= 1
@@ -8423,6 +8588,7 @@ open class Terminal {
         options.rows = rows
         options.cols = cols
         let savedCursorHidden = cursorHidden
+        let hadDirectory = hostCurrentDirectory != nil
         setup (isReset: true)
         clearAllKittyImages()
         cursorHidden = savedCursorHidden
@@ -8436,6 +8602,9 @@ open class Terminal {
         // contentOffset of a buffer that no longer exists and renders blank until
         // some unrelated layout pass happens to correct it.
         tdel?.bufferActivated (source: self)
+        if hadDirectory {
+            tdel?.hostCurrentDirectoryUpdated(source: self)
+        }
     }
 
     // Support for:
@@ -8565,16 +8734,26 @@ open class Terminal {
 
     /// Scrolls the active buffer after a terminal operation.
     /// View clients use the public view scrolling API.
+    /// A wrapped row that this method makes has no recorded cause.
     final func scroll (isWrapped: Bool = false)
+    {
+        scroll(buffer: _buffer, wrapCause: isWrapped ? .soft : .none)
+    }
+
+    /// Scrolls the active buffer and gives `wrapCause` to the new row.
+    /// `.screenEdge` is for a scroll that a full-width automatic wrap
+    /// causes. One value, and not two flags, goes through the scroll path:
+    /// a second argument added instructions to each line feed that scrolls.
+    final func scroll (wrapCause: BufferLine.WrapCause)
     {
         // Start the borrow from storage. A computed getter would return an
         // owned reference before the borrowed helper receives it.
-        scroll(buffer: _buffer, isWrapped: isWrapped)
+        scroll(buffer: _buffer, wrapCause: wrapCause)
     }
 
-    private func scroll (buffer: borrowing Buffer, isWrapped: Bool)
+    private func scroll (buffer: borrowing Buffer, wrapCause: BufferLine.WrapCause)
     {
-        scroll(buffer: buffer, lines: buffer.lines, isWrapped: isWrapped)
+        scroll(buffer: buffer, lines: buffer.lines, wrapCause: wrapCause)
     }
 
     /// Keep this ownership boundary out of line. It lets the caller lend the
@@ -8583,8 +8762,9 @@ open class Terminal {
     @inline(never)
     private func scroll (buffer: borrowing Buffer,
                          lines: borrowing CircularBufferLineList,
-                         isWrapped: Bool)
+                         wrapCause: BufferLine.WrapCause)
     {
+        let isWrapped = wrapCause != .none
         // The steady-state normal-screen case only rotates one full scrollback
         // ring and clears the recycled row. Keep it out of the general region
         // path below, which also handles margins, selections, images, viewport
@@ -8604,7 +8784,7 @@ open class Terminal {
                 ? lines[lines.count - 1].bidiState
                 : currentBidiState
             lines.recycle(owner: buffer, clearCell: currentEraseBlankCell,
-                          isWrapped: isWrapped,
+                          wrapCause: wrapCause,
                           bidiState: newLineState)
             buffer.linesTop += 1
             buffer.yDisp = buffer.yBase
@@ -8629,11 +8809,11 @@ open class Terminal {
             scrollInPlaceRegionFast(buffer: buffer, lines: lines,
                                     scrollTop: scrollTop, scrollBottom: scrollBottom,
                                     topRow: topRow, bottomRow: bottomRow,
-                                    isWrapped: isWrapped)
+                                    wrapCause: wrapCause)
             return
         }
 
-        scrollGeneral(buffer: buffer, lines: lines, isWrapped: isWrapped,
+        scrollGeneral(buffer: buffer, lines: lines, wrapCause: wrapCause,
                       scrollTop: scrollTop, scrollBottom: scrollBottom,
                       topRow: topRow, bottomRow: bottomRow)
     }
@@ -8643,10 +8823,12 @@ open class Terminal {
     @inline(never)
     private func scrollGeneral(buffer: borrowing Buffer,
                                lines: borrowing CircularBufferLineList,
-                               isWrapped: Bool,
+                               wrapCause: BufferLine.WrapCause,
                                scrollTop: Int, scrollBottom: Int,
                                topRow: Int, bottomRow: Int)
     {
+        let isWrapped = wrapCause != .none
+        let screenEdge = wrapCause == .screenEdge
         let bMarginLeft = buffer.marginLeft
         let bMarginRight = buffer.marginRight
         let hasScrollback = buffer.hasScrollback
@@ -8712,17 +8894,20 @@ open class Terminal {
             // Insert the line using the fastest method
             if bottomRow == lines.count - 1 {
                 if willBufferBeTrimmed {
-                    lines.recycle(owner: buffer, clearCell: eraseBlank, isWrapped: isWrapped,
+                    lines.recycle(owner: buffer, clearCell: eraseBlank, wrapCause: wrapCause,
                                   bidiState: newLineState)
                 } else {
-                    lines.push(buffer.getBlankLine(packedBlank: eraseBlank,
-                                                   isWrapped: isWrapped,
-                                                   bidiState: newLineState))
+                    let newLine = buffer.getBlankLine(packedBlank: eraseBlank,
+                                                      isWrapped: isWrapped,
+                                                      bidiState: newLineState)
+                    if screenEdge { newLine.markScreenEdgeWrap() }
+                    lines.push(newLine)
                 }
             } else {
                 let newLine = buffer.getBlankLine(packedBlank: eraseBlank,
                                                   isWrapped: isWrapped,
                                                   bidiState: newLineState)
+                if screenEdge { newLine.markScreenEdgeWrap() }
                 lines.splice (start: bottomRow + 1, deleteCount: 0,
                                      items: [newLine],
                                      change: { line in updateRange (line)})
@@ -8764,7 +8949,7 @@ open class Terminal {
 
             if !lines.shiftUpAndRecycle(owner: buffer, top: topRow, bottom: bottomRow,
                                         clearCell: eraseBlank,
-                                        isWrapped: isWrapped,
+                                        wrapCause: wrapCause,
                                         bidiState: newLineState) {
                 print ("Assertion on scroll, state was: bottomRow=\(bottomRow) topRow=\(topRow) yDisp=\(buffer.yDisp) linesTop=\(buffer.linesTop) isAlternate=\(isCurrentBufferAlternate)")
             }
@@ -8813,14 +8998,14 @@ open class Terminal {
                                          lines: borrowing CircularBufferLineList,
                                          scrollTop: Int, scrollBottom: Int,
                                          topRow: Int, bottomRow: Int,
-                                         isWrapped: Bool)
+                                         wrapCause: BufferLine.WrapCause)
     {
-        let newLineState = isWrapped
+        let newLineState = wrapCause != .none
             ? lines[bottomRow].bidiState
             : _currentBidiState
         if !lines.shiftUpAndRecycle(owner: buffer, top: topRow, bottom: bottomRow,
                                     clearCell: currentEraseBlankCell,
-                                    isWrapped: isWrapped,
+                                    wrapCause: wrapCause,
                                     bidiState: newLineState) {
             print ("Assertion on scroll, state was: bottomRow=\(bottomRow) topRow=\(topRow) yDisp=\(buffer.yDisp) linesTop=\(buffer.linesTop) isAlternate=\(isCurrentBufferAlternate)")
         }
@@ -9034,6 +9219,7 @@ open class Terminal {
     public func clearScrollback ()
     {
         // Only the normal buffer has scrollback
+        if normalBuffer.yBase > 0 { styleReclamationRetryBytes = 0 }
         normalBuffer.clearScrollback ()
         refresh (startRow: 0, endRow: self.rows - 1)
     }
@@ -9041,7 +9227,9 @@ open class Terminal {
     public func changeScrollback (_ newScrollback: Int?)
     {
         // Only the normal buffer has scrollback, the alt buffer should never have scrollback.
+        let previousLineCount = normalBuffer.lines.count
         normalBuffer.changeHistorySize(newScrollback)
+        if normalBuffer.lines.count < previousLineCount { styleReclamationRetryBytes = 0 }
 
         // Update the options to reflect the new scrollback size.
         options.scrollback = newScrollback ?? 0
@@ -9462,10 +9650,19 @@ open class Terminal {
         fatalError("Color matching is not implemented")
     }
     
+    static let maximumTitleStackDepth = 64
+
     var terminalTitle: String = ""              // The Xterm terminal title
     var iconTitle: String = ""                  // The Xterm minimized window title
     var terminalTitleStack: [String] = []
     var terminalIconStack: [String] = []
+
+    private static func pushTitleStack(_ stack: inout [String], value: String) {
+        if stack.count >= maximumTitleStackDepth {
+            stack.removeFirst(stack.count - maximumTitleStackDepth + 1)
+        }
+        stack.append(value)
+    }
     
     public func setTitle (text: String)
     {
@@ -9820,16 +10017,21 @@ open class Terminal {
                                                        limitedBy: lineMap.text.endIndex) else {
             return nil
         }
+        // A match can start inside the target Character (for example after a
+        // Unicode Prepend scalar like U+0600), where lowerBound > lastTargetIndex
+        // while still inside lastTarget's Character.
+        let lastTargetEnd = lastTargetIndex < lineMap.text.endIndex
+            ? lineMap.text.index(after: lastTargetIndex)
+            : lineMap.text.endIndex
 
-        let searchRange = NSRange(lineMap.text.startIndex..<lineMap.text.endIndex, in: lineMap.text)
-        let matches = regex.matches(in: lineMap.text, options: [], range: searchRange)
+        let matches = Self.ghosttyImplicitLinkMatches(in: lineMap.text, using: regex)
         for match in matches {
             guard match.range.length > 0,
-                  let textRange = Range(match.range, in: lineMap.text)
+                  let textRange = lineMap.text.scalarRange(for: match.range)
             else {
                 continue
             }
-            if textRange.lowerBound > lastTargetIndex {
+            if textRange.lowerBound >= lastTargetEnd {
                 break
             }
             if textRange.upperBound <= firstTargetIndex || suppressGhosttyLikeMatch(textRange, in: lineMap.text) {
@@ -9918,13 +10120,21 @@ open class Terminal {
         if cell.hasPayload {
             return cell.payloadCode
         }
-        if line.packedCode(at: col) == 0 && col > 0 && line.packedWidth(at: col - 1) == 2 {
+        if isWideTail(line, col: col) {
             let base = line.packedCell(at: col - 1)
             if base.hasPayload {
                 return base.payloadCode
             }
         }
         return nil
+    }
+
+    /// The tail cell of a wide character. It has no text, no payload, and
+    /// no role of its own.
+    @inline(__always)
+    private func isWideTail(_ line: BufferLine, col: Int) -> Bool
+    {
+        col > 0 && line.packedCode(at: col) == 0 && line.packedWidth(at: col - 1) == 2
     }
 
 #if !SWIFTTERM_EMBEDDED
@@ -9941,18 +10151,130 @@ open class Terminal {
         let targetCol: Int
     }
 
-    private struct LinkRowEdgeInfo: Sendable {
-        let firstCol: Int
-        let firstChar: Character
-        let lastCol: Int
-        let lastChar: Character
+    private static let ghosttyImplicitURLSchemes = #"https?://|mailto:|ftp://|file:|ssh:|git://|ssh://|tel:|magnet:|ipfs://|ipns://|gemini://|gopher://|news:"#
+    private static let ghosttyImplicitPathCharacters = #"[\w\-.~:\/?#@!$&*+;=%]"#
+
+    private static let ghosttyImplicitDirectPrefixRegex = try? NSRegularExpression(
+        pattern: ghosttyImplicitURLSchemes + #"|\.\.?/|(?<!\w)~/|(?<![\w~/])/(?!/)"#)
+    private static let ghosttyImplicitPathTokenRegex = try? NSRegularExpression(
+        pattern: ghosttyImplicitPathCharacters + "+")
+    private static let ghosttyImplicitComponentRegex = try? NSRegularExpression(
+        pattern: #"[.-]*(\w[\w.-]*)|[.-]+"#)
+    private static let ghosttyImplicitDottedComponentRegex = try? NSRegularExpression(pattern: #"\.\w"#)
+    private static let ghosttyImplicitEnvironmentRegex = try? NSRegularExpression(
+        pattern: #"(?<!\w)\$[A-Za-z_]\w*/"#)
+
+    // An unanchored search retries the path prefix and dotted-path lookahead
+    // at every character. A long word, or a long sequence of undotted path
+    // components, therefore takes quadratic time even when there is no link.
+    // Scan possible starts first, then apply the unchanged grammar only there.
+    private static func ghosttyImplicitLinkMatches(in text: String, using regex: NSRegularExpression) -> [NSTextCheckingResult]
+    {
+        guard let directPrefixRegex = ghosttyImplicitDirectPrefixRegex,
+              let pathTokenRegex = ghosttyImplicitPathTokenRegex,
+              let componentRegex = ghosttyImplicitComponentRegex,
+              let dottedComponentRegex = ghosttyImplicitDottedComponentRegex,
+              let environmentRegex = ghosttyImplicitEnvironmentRegex else {
+            return []
+        }
+        let string = text as NSString
+        let fullRange = NSRange(location: 0, length: string.length)
+        var starts = Set<Int>()
+        directPrefixRegex.enumerateMatches(in: text, range: fullRange) { match, _, _ in
+            if let match {
+                starts.insert(match.range.location)
+            }
+        }
+
+        // Cache the last dot in each run of path characters. Testing the
+        // dotted-path lookahead afresh for every component would be quadratic.
+        // Use literal search: a dot followed by a combining mark is still a dot
+        // to ICU, whereas NSString's default search uses canonical equivalence.
+        let tokens = pathTokenRegex.matches(in: text, range: fullRange).map { match in
+            (range: match.range, lastDot: string.range(of: ".", options: [.literal, .backwards], range: match.range).location)
+        }
+        let environments = environmentRegex.matches(in: text, range: fullRange)
+        var tokenIndex = 0
+        var environmentIndex = 0
+        var previousComponentEnd = -1
+        var chainStart = 0
+        func addEnvironments(before location: Int) {
+            while environmentIndex < environments.count && environments[environmentIndex].range.location < location {
+                let start = environments[environmentIndex].range.location
+                // All contiguous components before $NAME/ belong to the same
+                // prefix. Try the earliest start once, rather than every suffix
+                // of a/a/.../$NAME/ when the required body is missing.
+                starts.insert(previousComponentEnd == start ? chainStart : start)
+                starts.insert(start)
+                environmentIndex += 1
+            }
+        }
+        componentRegex.enumerateMatches(in: text, range: fullRange) { match, _, _ in
+            guard let match else { return }
+            addEnvironments(before: match.range.location)
+            guard NSMaxRange(match.range) < string.length,
+                  string.character(at: NSMaxRange(match.range)) == 47, // "/"
+                  match.range(at: 1).location != NSNotFound else { return }
+
+            // Within a maximal component all later word starts share the same
+            // slash and body. Keep its first word, and its first .word start,
+            // to preserve the earliest match without retrying each suffix.
+            let start = match.range(at: 1).location
+            if previousComponentEnd != start {
+                chainStart = start
+            }
+            previousComponentEnd = NSMaxRange(match.range) + 1
+            while tokenIndex < tokens.count && NSMaxRange(tokens[tokenIndex].range) <= start {
+                tokenIndex += 1
+            }
+            if tokenIndex < tokens.count {
+                let lastDot = tokens[tokenIndex].lastDot
+                if lastDot != NSNotFound && lastDot >= start {
+                    starts.insert(start)
+                }
+            }
+            if string.range(of: ".", options: .literal, range: match.range).location != NSNotFound,
+               let dotted = dottedComponentRegex.firstMatch(in: text, range: match.range) {
+                starts.insert(dotted.range.location)
+            }
+        }
+        addEnvironments(before: string.length)
+
+        var matches: [NSTextCheckingResult] = []
+        var previousMatchEnd = 0
+        for start in starts.sorted() where start >= previousMatchEnd {
+            let range = NSRange(location: start, length: string.length - start)
+            // Transparent bounds preserve lookbehinds at a candidate's start.
+            if let match = regex.firstMatch(in: text, options: [.anchored, .withTransparentBounds], range: range) {
+                matches.append(match)
+                previousMatchEnd = NSMaxRange(match.range)
+            }
+        }
+        return matches
     }
+
+#if DEBUG
+    /// Match ranges from the candidate-start search and from one unanchored
+    /// search with the same regex. The two must be equal: the candidate
+    /// scanner copies the regex's prefix grammar, and a test compares them
+    /// so that a change to one side cannot silently drop links.
+    static func testingImplicitLinkMatchRanges(in text: String) -> (candidates: [NSRange], unanchored: [NSRange])
+    {
+        guard let regex = ghosttyImplicitLinkRegex else {
+            return ([], [])
+        }
+        let fullRange = NSRange(location: 0, length: (text as NSString).length)
+        let candidates = ghosttyImplicitLinkMatches(in: text, using: regex).map(\.range)
+        let unanchored = regex.matches(in: text, range: fullRange).map(\.range)
+        return (candidates, unanchored)
+    }
+#endif
 
     // Ghostty-style URL/path pattern adapted for ICU regex.
     // Oniguruma uses a variable-length lookbehind in one branch; we keep
     // compatibility by applying an equivalent post-match suppression rule.
     private static let ghosttyImplicitLinkRegex: NSRegularExpression? = {
-        let urlSchemes = #"https?://|mailto:|ftp://|file:|ssh:|git://|ssh://|tel:|magnet:|ipfs://|ipns://|gemini://|gopher://|news:"#
+        let urlSchemes = ghosttyImplicitURLSchemes
         // NOTE: this used to be `\[[:0-9a-fA-F]+(?:[:0-9a-fA-F]*)+\]`. That inner `(?:X*)+` is a
         // classic catastrophic-backtracking construct: on input that opens a bracket but never
         // closes it (e.g. `https://[aaaaaaaa...`), ICU explores exponentially many ways to split
@@ -9962,10 +10284,9 @@ open class Terminal {
         // it is behaviour-preserving. Same inputs now complete in under a millisecond.
         let ipv6URLPattern = #"(?:\[[:0-9a-fA-F]+\](?::[0-9]+)?)"#
         let schemeURLChars = #"[\w\-.~:/?#@!$&*+,;=%]"#
-        let pathChars = #"[\w\-.~:\/?#@!$&*+;=%]"#
+        let pathChars = ghosttyImplicitPathCharacters
         let noTrailingPunctuation = #"(?<![,.])"#
         let noTrailingColon = #"(?<!:)"#
-        let trailingSpacesAtEOL = #"(?: +(?= *$))?"#
         let dottedPathLookahead = #"(?=[\w\-.~:\/?#@!$&*+;=%]*\.)"#
         let nonDottedPathLookahead = #"(?![\w\-.~:\/?#@!$&*+;=%]*\.)"#
         let dottedPathSpaceSegments = #"(?:(?<!:) (?!\w+:\/\/)(?!\.{0,2}\/)(?!~\/)[\w\-.~:\/?#@!$&*+;=%]*[\/.])*"#
@@ -10001,13 +10322,11 @@ open class Terminal {
             pathChars + "+" +
             dottedPathSpaceSegments +
             noTrailingColon +
-            trailingSpacesAtEOL +
             "|" +
             nonDottedPathLookahead +
             pathChars + "+" +
             anyPathSpaceSegments +
             noTrailingColon +
-            trailingSpacesAtEOL +
             ")"
 
         // Ghostty uses (?<!\$\d*) here, which is unsupported by ICU.
@@ -10018,17 +10337,43 @@ open class Terminal {
             bareRelativePathPrefix +
             pathChars + "+" +
             dottedPathSpaceSegments +
-            noTrailingColon +
-            trailingSpacesAtEOL
+            noTrailingColon
 
         let regex = schemeURLBranch + "|" + rootedOrRelativePathBranch + "|" + bareRelativePathBranch
         return try? NSRegularExpression(pattern: regex, options: [])
     }()
 
-    private static let ghosttyContinuationCharacters = CharacterSet(
-        charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~:/?#[]@!$&*+,;=%()"
-    )
+    /// The OSC 133 role of a cell as Ghostty's `selectLine` compares it:
+    /// output, prompt, or input. A cell with no role is output, so text
+    /// from a shell that does not send OSC 133 has one role only.
+    @inline(__always)
+    private static func implicitLinkRole(_ cell: PackedCell) -> UInt8
+    {
+        switch cell.semanticContentCode {
+        case 1...4: return 1
+        case 5: return 2
+        default: return 0
+        }
+    }
 
+    /// Builds the text that implicit link lookup searches, and the cell of
+    /// each character, for the logical line that contains `position`.
+    ///
+    /// This is Ghostty's `selectLine` and `selectionStringMap` for a link
+    /// (`Surface.linkAtPin`). The logical line crosses only a recorded
+    /// automatic wrap at the last column of the screen. A hard line break,
+    /// a row that a program draws with cursor movement, and a wrap at an
+    /// internal right margin each end the line. The shape of the text does
+    /// not join rows. The line also ends where the OSC 133 role of the
+    /// cells changes.
+    ///
+    /// Each row gives its cells up to the last cell that has a character.
+    /// Spaces are characters, so they stay and they are a link boundary. A
+    /// row before a recorded wrap had a character in the last column when
+    /// the wrap occurred. Blank cells at its end are thus not text: they
+    /// are the cell that a wide character did not fit in (Ghostty's spacer
+    /// head, with or without a background color), or cells that a resize
+    /// without reflow added.
     private func buildGhosttyImplicitLineMap(at position: Position, in buffer: Buffer) -> GhosttyImplicitLineMap?
     {
         guard position.row >= 0 && position.row < buffer.lines.count else {
@@ -10043,53 +10388,44 @@ open class Terminal {
         }
 
         var targetCol = max(0, min(position.col, targetRawLimit - 1))
-        if targetCol > 0 && targetLine.packedCode(at: targetCol) == 0 &&
-            targetLine.packedWidth(at: targetCol - 1) == 2 {
+        if isWideTail(targetLine, col: targetCol) {
             targetCol -= 1
         }
 
+        // A buffer without reflow keeps the cells after a narrower width.
+        // A row that has text there is cut on the screen, so its text does
+        // not continue on the next row.
+        let continues = { (row: Int) -> Bool in
+            guard buffer.lines[row + 1].isScreenEdgeWrapped else { return false }
+            let line = buffer.lines[row]
+            return line.count <= self.cols || line.getTrimmedLength() <= self.cols
+        }
         var startRow = targetRow
-        while startRow > 0 && buffer.lines[startRow].isWrapped {
+        while startRow > 0 && continues(startRow - 1) {
             startRow -= 1
         }
         var endRow = targetRow
-        while endRow + 1 < buffer.lines.count && buffer.lines[endRow + 1].isWrapped {
+        while endRow + 1 < buffer.lines.count && continues(endRow) {
             endRow += 1
         }
-        if startRow == targetRow && endRow == targetRow,
-           let (heuristicStart, heuristicEnd) = heuristicImplicitGroup(around: targetRow, in: buffer)
-        {
-            startRow = heuristicStart
-            endRow = heuristicEnd
-        }
 
+        // One pass over the rows. The role of each cell is kept, so that a
+        // line with one role (the usual case) needs no second pass.
         var text = ""
         var cells: [GhosttyImplicitCellRef] = []
+        var roles: [UInt8] = []
         cells.reserveCapacity((endRow - startRow + 1) * cols)
-        var targetIsInsideTrimmedContent = false
+        roles.reserveCapacity((endRow - startRow + 1) * cols)
+        var targetIndex: Int?
+        var hasOneRole = true
 
         for row in startRow...endRow {
             let line = buffer.lines[row]
-            let rawLimit = min(cols, line.count)
-            if rawLimit <= 0 {
-                continue
-            }
-            let lineLimit = min(rawLimit, line.getTrimmedLength())
-            if lineLimit <= 0 {
-                continue
-            }
-            let isContinuationRow = isImplicitContinuationRow(row, startRow: startRow, in: buffer)
-            let startCol = isContinuationRow ? firstNonWhitespaceColumn(in: line, lineLimit: lineLimit) : 0
-            guard startCol < lineLimit else {
-                continue
-            }
-            if row == targetRow && targetCol >= startCol && targetCol < lineLimit {
-                targetIsInsideTrimmedContent = true
-            }
-
-            for col in startCol..<lineLimit {
-                if col > 0 && line.packedCode(at: col) == 0 &&
-                    line.packedWidth(at: col - 1) == 2 {
+            let limit = min(min(cols, line.count), line.getTrimmedLength())
+            var col = 0
+            while col < limit {
+                defer { col += 1 }
+                if isWideTail(line, col: col) {
                     continue
                 }
                 let cell = line.packedView(at: col)
@@ -10097,7 +10433,15 @@ open class Terminal {
                 if character == "\u{0}" {
                     character = " "
                 }
+                let role = Self.implicitLinkRole(line.packedCell(at: col))
+                if let first = roles.first, first != role {
+                    hasOneRole = false
+                }
+                if row == targetRow && col == targetCol {
+                    targetIndex = cells.count
+                }
                 text.append(character)
+                roles.append(role)
                 cells.append(
                     GhosttyImplicitCellRef(
                         row: row,
@@ -10108,8 +10452,31 @@ open class Terminal {
             }
         }
 
-        guard !text.isEmpty, !cells.isEmpty, targetIsInsideTrimmedContent else {
+        // A target after the last character of its row has no text.
+        guard let targetIndex else {
             return nil
+        }
+
+        if !hasOneRole {
+            // Keep only the cells around the target that have its role.
+            let role = roles[targetIndex]
+            var first = targetIndex
+            while first > 0 && roles[first - 1] == role {
+                first -= 1
+            }
+            var end = targetIndex + 1
+            while end < roles.count && roles[end] == role {
+                end += 1
+            }
+            cells = Array(cells[first..<end])
+            // Read the characters again. An offset into `text` is not a
+            // cell index when a combining mark joined the character before
+            // it.
+            text = ""
+            for cell in cells {
+                let character = buffer.lines[cell.row].packedView(at: cell.col).getCharacter()
+                text.append(character == "\u{0}" ? " " : character)
+            }
         }
 
         return GhosttyImplicitLineMap(
@@ -10120,246 +10487,15 @@ open class Terminal {
         )
     }
 
-    private func isImplicitContinuationRow(_ row: Int, startRow: Int, in buffer: Buffer) -> Bool
-    {
-        guard row > startRow else {
-            return false
-        }
-        if buffer.lines[row].isWrapped {
-            return true
-        }
-        return canJoinImplicitRows(upper: row - 1, lower: row, in: buffer)
-    }
-
-    private func heuristicImplicitGroup(around row: Int, in buffer: Buffer) -> (start: Int, end: Int)?
-    {
-        var start = row
-        var end = row
-
-        while start > 0 && canJoinImplicitRows(upper: start - 1, lower: start, in: buffer) {
-            start -= 1
-        }
-        while end + 1 < buffer.lines.count && canJoinImplicitRows(upper: end, lower: end + 1, in: buffer) {
-            end += 1
-        }
-
-        return (start == row && end == row) ? nil : (start, end)
-    }
-
-    private func canJoinImplicitRows(upper: Int, lower: Int, in buffer: Buffer) -> Bool
-    {
-        guard let upperInfo = linkRowEdgeInfo(row: upper, in: buffer),
-              let lowerInfo = linkRowEdgeInfo(row: lower, in: buffer)
-        else {
-            return false
-        }
-
-        // Heuristic for editor-rendered wraps: the upper segment should reach
-        // near the visual right edge and the seam should form a valid link.
-        let continuationThreshold = max(0, cols - max(2, cols / 5))
-        guard upperInfo.lastCol >= continuationThreshold else {
-            return false
-        }
-
-        let upperScalars = upperInfo.lastChar.unicodeScalars
-        let lowerScalars = lowerInfo.firstChar.unicodeScalars
-        guard !upperScalars.isEmpty, !lowerScalars.isEmpty else {
-            return false
-        }
-        guard upperScalars.allSatisfy({ Self.ghosttyContinuationCharacters.contains($0) }),
-              lowerScalars.allSatisfy({ Self.ghosttyContinuationCharacters.contains($0) })
-        else {
-            return false
-        }
-
-        return seamContainsGhosttyImplicitLink(
-            upper: upper,
-            lower: lower,
-            upperLastCol: upperInfo.lastCol,
-            lowerFirstCol: lowerInfo.firstCol,
-            in: buffer
-        )
-    }
-
-    private func linkRowEdgeInfo(row: Int, in buffer: Buffer) -> LinkRowEdgeInfo?
-    {
-        guard row >= 0 && row < buffer.lines.count else {
-            return nil
-        }
-        let line = buffer.lines[row]
-        let rawLimit = min(cols, line.count)
-        guard rawLimit > 0 else {
-            return nil
-        }
-        let lineLimit = min(rawLimit, line.getTrimmedLength())
-        guard lineLimit > 0 else {
-            return nil
-        }
-
-        var first: (col: Int, char: Character)?
-        var col = 0
-        while col < lineLimit {
-            if let ch = linkCharacterAt(line: line, col: col), !ch.isWhitespace {
-                first = (col, ch)
-                break
-            }
-            col += 1
-        }
-        guard let first else {
-            return nil
-        }
-
-        var last: (col: Int, char: Character)?
-        var rcol = lineLimit - 1
-        while rcol >= first.col {
-            if let ch = linkCharacterAt(line: line, col: rcol), !ch.isWhitespace {
-                last = (rcol, ch)
-                break
-            }
-            if rcol == 0 { break }
-            rcol -= 1
-        }
-        guard let last else {
-            return nil
-        }
-
-        return LinkRowEdgeInfo(
-            firstCol: first.col,
-            firstChar: first.char,
-            lastCol: last.col,
-            lastChar: last.char
-        )
-    }
-
-    private func seamContainsGhosttyImplicitLink(
-        upper: Int,
-        lower: Int,
-        upperLastCol: Int,
-        lowerFirstCol: Int,
-        in buffer: Buffer
-    ) -> Bool
-    {
-        guard let regex = Self.ghosttyImplicitLinkRegex else {
-            return false
-        }
-        guard upper >= 0, upper < buffer.lines.count, lower >= 0, lower < buffer.lines.count else {
-            return false
-        }
-
-        let upperLine = buffer.lines[upper]
-        let upperLimit = min(min(cols, upperLine.count), upperLastCol + 1)
-        guard upperLimit > 0 else {
-            return false
-        }
-        let upperStart = max(0, upperLimit - 96)
-        let upperText = implicitLineSegmentText(line: upperLine, startCol: upperStart, endCol: upperLimit)
-        guard !upperText.isEmpty else {
-            return false
-        }
-
-        let lowerLine = buffer.lines[lower]
-        let lowerLimit = min(min(cols, lowerLine.count), lowerLine.getTrimmedLength())
-        guard lowerFirstCol < lowerLimit else {
-            return false
-        }
-        let lowerEnd = min(lowerLimit, lowerFirstCol + 96)
-        let lowerText = implicitLineSegmentText(line: lowerLine, startCol: lowerFirstCol, endCol: lowerEnd)
-        guard !lowerText.isEmpty else {
-            return false
-        }
-
-        let candidate = upperText + lowerText
-        let seamOffset = upperText.utf16.count
-        let searchRange = NSRange(candidate.startIndex..<candidate.endIndex, in: candidate)
-        for match in regex.matches(in: candidate, options: [], range: searchRange) {
-            let matchStart = match.range.location
-            let matchEnd = match.range.location + match.range.length
-            guard matchStart < seamOffset, matchEnd > seamOffset else {
-                continue
-            }
-            guard let textRange = Range(match.range, in: candidate) else {
-                continue
-            }
-            if suppressGhosttyLikeMatch(textRange, in: candidate) {
-                continue
-            }
-            return true
-        }
-
-        return false
-    }
-
-    private func implicitLineSegmentText(line: BufferLine, startCol: Int, endCol: Int) -> String
-    {
-        let boundedStart = max(0, startCol)
-        let boundedEnd = min(line.count, endCol)
-        guard boundedStart < boundedEnd else {
-            return ""
-        }
-
-        var result = ""
-        result.reserveCapacity(boundedEnd - boundedStart)
-        for col in boundedStart..<boundedEnd {
-            if col > 0 && line.packedCode(at: col) == 0 &&
-                line.packedWidth(at: col - 1) == 2 {
-                continue
-            }
-            var character = line.packedCharacter(at: col)
-            if character == "\u{0}" {
-                character = " "
-            }
-            result.append(character)
-        }
-        return result
-    }
-
-    private func linkCharacterAt(line: BufferLine, col: Int) -> Character?
-    {
-        guard col >= 0 && col < line.count else {
-            return nil
-        }
-        let cell = line.packedView(at: col)
-        if cell.code != 0 {
-            return cell.getCharacter()
-        }
-        if col > 0 && line.packedWidth(at: col - 1) == 2 {
-            let base = line.packedView(at: col - 1)
-            if base.code != 0 {
-                return base.getCharacter()
-            }
-        }
-        return nil
-    }
-
-    private func firstNonWhitespaceColumn(in line: BufferLine, lineLimit: Int) -> Int
-    {
-        guard lineLimit > 0 else {
-            return 0
-        }
-        var col = 0
-        while col < lineLimit {
-            let cell = line.packedView(at: col)
-            if cell.code != 0 {
-                if !cell.getCharacter().isWhitespace {
-                    return col
-                }
-            } else if col > 0 && line.packedWidth(at: col - 1) == 2 {
-                let base = line.packedView(at: col - 1)
-                if base.code != 0 && !base.getCharacter().isWhitespace {
-                    return col
-                }
-            }
-            col += 1
-        }
-        return lineLimit
-    }
-
     private func suppressGhosttyLikeMatch(_ range: Range<String.Index>, in text: String) -> Bool
     {
-        guard range.lowerBound > text.startIndex else {
+        // A match can start inside a Character: U+0600 joins the letter after
+        // it. Then no Character ends before the match, so step by scalar.
+        let scalars = text.unicodeScalars
+        guard range.lowerBound > scalars.startIndex else {
             return false
         }
-        return text[text.index(before: range.lowerBound)] == "$"
+        return scalars[scalars.index(before: range.lowerBound)] == "$"
     }
 
 #endif
@@ -10576,6 +10712,10 @@ final class ViewTerminal: Terminal {
 
 // Default implementations
 public extension TerminalDelegate {
+    func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool { false }
+
+    func mousePointerShapeChanged(source: Terminal) {}
+
     func clipboardReadRequest(source: Terminal, selection: String) -> Bool { false }
 
     func cursorStyleChanged (source: Terminal, newStyle: CursorStyle)

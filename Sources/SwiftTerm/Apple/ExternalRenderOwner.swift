@@ -141,11 +141,14 @@ extension FrameViewState {
     /// The view state of a `TerminalRenderView`, on macOS or iOS.
     @MainActor
     init (renderView view: TerminalRenderView) {
-        linkHighlightRange = nil
+        linkHighlightRange = view.linkHighlightRanges.flatMap { ranges in
+            ranges.isEmpty ? nil : ranges.map { Terminal.LinkMatch.RowRange(row: $0.line, range: $0.range) }
+        }
         linkHighlightMode = .hover
         commandActive = false
         textBlinkVisible = true
         notifyUpdateChanges = false
+        highlightsAllSearchMatches = false
         fonts = view.frameFonts()
         cellDimension = view.cellDimension
         viewBounds = view.bounds
@@ -165,6 +168,7 @@ extension FrameViewState {
         cellPixelHeight = Int((cellDimension.height * scale).rounded())
         imageScale = view.getImageScale()
         metalBufferingMode = view.metalBufferingMode
+        metalTextBlending = view.metalTextBlending
         antiAliasCustomBlockGlyphs = view.antiAliasCustomBlockGlyphs
         appearance = view.frameAppearance()
         customBlockGlyphs = view.customBlockGlyphs

@@ -70,6 +70,107 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
         }
     }
 
+    // None of these inputs has a link. The unanchored regex used to retry
+    // the whole remaining word/component chain at every character, blocking
+    // the caller for seconds on a single long logical line.
+    @Test func testLongNonLinksDoNotRetryEverySuffix() {
+        let inputs = [
+            String(repeating: "a", count: 81_920),
+            String(repeating: "a/", count: 40_960),
+            String(repeating: "a-", count: 40_960) + "/",
+            String(repeating: "a/", count: 40_960) + "$HOME/"
+        ]
+        for input in inputs {
+            let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 80, rows: 24, scrollback: 5_000))
+            terminal.feed(text: input)
+            let start = ProcessInfo.processInfo.systemUptime
+            let link = terminal.link(at: .buffer(Position(col: 20, row: 500)), mode: .explicitAndImplicit)
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            #expect(link == nil)
+            // A generous bound catches the multi-second regression without
+            // requiring a microbenchmark's timing on shared CI runners.
+            #expect(elapsed < 2)
+        }
+    }
+
+    @Test func testLongLinksRemainCompleteAcrossWrappedRows() {
+        let inputs = [
+            "https://example.com/" + String(repeating: "a", count: 81_920),
+            "/" + String(repeating: "a/", count: 40_960) + "file",
+            String(repeating: "a/", count: 40_960) + "file.txt",
+            String(repeating: "a/", count: 40_960) + "$HOME/file"
+        ]
+        for input in inputs {
+            let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 80, rows: 24, scrollback: 5_000))
+            terminal.feed(text: input)
+            let link = terminal.link(at: .buffer(Position(col: 20, row: 500)), mode: .explicitAndImplicit)
+            #expect(link == input)
+        }
+    }
+
+    @Test func testLinkAfterLongNonLinkText() {
+        let prefix = String(repeating: "a", count: 81_920) + " \""
+        let expected = "https://example.com/file.txt"
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 80, rows: 24, scrollback: 5_000))
+        terminal.feed(text: prefix + expected + "\"")
+        let offset = prefix.utf8.count + 5
+        let link = terminal.link(at: .buffer(Position(col: offset % 80, row: offset / 80)), mode: .explicitAndImplicit)
+        #expect(link == expected)
+    }
+
+    @Test func testCandidatePrefixesPreserveUnicodeAndBoundaries() {
+        let cases: [(String, String)] = [
+            ("a.\u{301}/file", "a.\u{301}/file"),
+            ("--foo/file.txt", "foo/file.txt"),
+            ("...config/file", ".config/file"),
+            ("中/$HOME/file", "中/$HOME/file"),
+            ("https://x/(word) .config/file", ".config/file"),
+            ("/tmp/a.txt .config/file", "/tmp/a.txt .config/")
+        ]
+        for (input, expected) in cases {
+            assertImplicitMatch(input: input, expected: expected)
+        }
+        assertNoImplicitMatch(input: "foo$HOME/bar")
+        assertNoImplicitMatch(input: "foo~/bar")
+    }
+
+#if DEBUG
+    // The candidate-start search must find the same matches as one unanchored
+    // search with the same regex. Random strings from link fragments catch a
+    // change to the regex's prefixes that the candidate scanner does not copy.
+    @Test func testCandidateSearchMatchesUnanchoredSearch() {
+        struct SeededGenerator: RandomNumberGenerator {
+            var state: UInt64
+            mutating func next() -> UInt64 {
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                return state
+            }
+        }
+        let fragments = [
+            "a", "b", "1", "_", "é", "中", "😀", "\u{301}", "x.txt", ".", "..", "-", "/", "//", "~", "~/",
+            "./", "../", "$", "$H/", "$1", ":", ":80", ",", " ", "  ", "\t", "(", ")", "[", "]", "[::1]",
+            "\"", "'", "?", "#", "@", "!", "&", "*", "+", ";", "=", "%",
+            "http://", "https://", "file:", "ssh:", "ssh://", "tel:", "news:", "mailto:"
+        ]
+        var generator = SeededGenerator(state: 0x5357_5446_5445_524d)
+        var failures = 0
+        for _ in 0..<5_000 {
+            var text = ""
+            for _ in 0..<Int.random(in: 1...40, using: &generator) {
+                text += fragments[Int.random(in: 0..<fragments.count, using: &generator)]
+            }
+            let ranges = Terminal.testingImplicitLinkMatchRanges(in: text)
+            if ranges.candidates != ranges.unanchored {
+                failures += 1
+                if failures <= 5 {
+                    Issue.record("\(text.debugDescription): candidates \(ranges.candidates), unanchored \(ranges.unanchored)")
+                }
+            }
+        }
+        #expect(failures == 0)
+    }
+#endif
+
     @Test func testGhosttyStyleImplicitPositiveCases() {
         let cases: [(String, String)] = [
             ("hello https://example.com world", "https://example.com"),
@@ -101,7 +202,7 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
             ("IPv6 address https://[2001:db8::1]:8080/path", "https://[2001:db8::1]:8080/path"),
             ("IPv6 address https://[2001:db8::1]:8080(foo)", "https://[2001:db8::1]:8080"),
             ("../example.py", "../example.py"),
-            ("../example.py ", "../example.py "),
+            ("../example.py ", "../example.py"),
             ("first time ../example.py contributor ", "../example.py"),
             ("src/config/url.zig", "src/config/url.zig"),
             ("app/folder/file.rb:1", "app/folder/file.rb:1"),
@@ -115,7 +216,7 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
             ("  - shared/src/foo/SomeItem.m:12, shared/src/", "shared/src/foo/SomeItem.m:12"),
             ("foo.local/share", "foo.local/share"),
             ("2024/report.txt", "2024/report.txt"),
-            ("./spaces-end.   ", "./spaces-end.   "),
+            ("./spaces-end.   ", "./spaces-end."),
             ("./space middle", "./space middle")
         ]
 
@@ -184,5 +285,33 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
 
         let row2 = terminal.link(at: .buffer(Position(col: 2, row: 2)), mode: .explicitAndImplicit)
         #expect(row2 == input)
+    }
+
+    /// These characters join the letter after them into one `Character`, so
+    /// the URL starts inside the first `Character` of the line.
+    @Test(arguments: ["\u{600}", "\u{6dd}", "\u{d4e}", "\u{110bd}"])
+    func testLookupOfAURLThatStartsInsideACharacter(_ prefix: String) {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 40, rows: 4))
+        terminal.feed(text: prefix + "https://example.com")
+
+        let firstCell = terminal.link(at: .buffer(Position(col: 0, row: 0)), mode: .explicitAndImplicit)
+        #expect(firstCell == "https://example.com")
+
+        let interior = terminal.link(at: .buffer(Position(col: 5, row: 0)), mode: .explicitAndImplicit)
+        #expect(interior == "https://example.com")
+
+        let midLine = Terminal(delegate: self, options: TerminalOptions(cols: 40, rows: 4))
+        midLine.feed(text: "foo " + prefix + "https://example.com")
+
+        #expect(midLine.link(at: .buffer(Position(col: 3, row: 0)), mode: .explicitAndImplicit) == nil)
+        #expect(midLine.link(at: .buffer(Position(col: 4, row: 0)), mode: .explicitAndImplicit) == "https://example.com")
+        #expect(midLine.link(at: .buffer(Position(col: 9, row: 0)), mode: .explicitAndImplicit) == "https://example.com")
+    }
+
+    /// A `Prepend` character also joins a following `$` into one `Character`;
+    /// stepping by scalar must still suppress a `$`-prefixed path match.
+    @Test(arguments: ["\u{600}", "\u{6dd}", "\u{d4e}", "\u{110bd}"])
+    func testDollarSuppressionStillAppliesAfterPrependCharacter(_ prefix: String) {
+        assertNoImplicitMatch(input: prefix + "$10/bar.txt")
     }
 }

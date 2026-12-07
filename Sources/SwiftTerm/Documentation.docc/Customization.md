@@ -27,6 +27,38 @@ variants on iOS, use `setFonts(normal:bold:italic:boldItalic:)`.
 
 Call `resetFontSize()` to return to the default font.
 
+### Fallback Fonts
+
+When the primary terminal font lacks a glyph (for example CJK characters, mathematical symbols, or secondary scripts), CoreText normally falls straight through to the system default cascade list. Set ``TerminalView/fallbackFonts`` to insert an ordered list of preferred fallback fonts ahead of the system cascade:
+
+```swift
+// macOS
+terminalView.font = NSFont(name: "SF Mono", size: 14)!
+terminalView.fallbackFonts = [
+    NSFont(name: "Hiragino Sans", size: 14)!,
+    NSFont(name: "Apple Symbols", size: 14)!,
+]
+
+// iOS / visionOS
+terminalView.font = UIFont(name: "Menlo", size: 14)!
+terminalView.fallbackFonts = [
+    UIFont(name: "PingFang SC", size: 14)!,
+    UIFont(name: "Apple Symbols", size: 14)!,
+]
+```
+
+``TerminalRenderView/fallbackFonts`` exposes the same property on macOS, iOS, and visionOS when drawing external frames (see <doc:ExternalRendering>).
+
+Key behaviors:
+
+- **Ordered resolution with CoreText shaping:** CoreText searches `fallbackFonts` in order before any caller-supplied `kCTFontCascadeListAttribute` on ``TerminalView/font`` and the OS default cascade list. Multi-scalar grapheme clusters (combining marks, emoji ZWJ sequences, flags, and BiDi text) continue to shape natively through CoreText on both the Core Graphics and Metal renderers.
+- **Automatic sizing and style derivation:** Each fallback font is automatically resized to match `font.pointSize`, and matching bold, italic, and bold-italic variants are derived for styled terminal cells. On styled cells, SwiftTerm checks the primary font's regular face before stepping into `fallbackFonts`, and falls back to a fallback font's regular face if it has no bold or italic variant.
+- **Preserved across font updates and zoom:** Changing `font`, calling `resetFontSize()` on macOS, or calling `setFonts(normal:bold:italic:boldItalic:)` on iOS keeps the current `fallbackFonts` and reapplies them at the new primary font's point size. Reading `font` returns your unmodified base font, and setting `fallbackFonts = []` restores the original font and any cascade list you attached to it.
+- **No terminal resize:** Cell metrics are calculated strictly from the primary font. Updating `fallbackFonts` invalidates renderer caches and redraws immediately without changing the grid dimensions or sending a resize (`SIGWINCH`).
+- **Full descriptor support:** Because `fallbackFonts` accepts `NSFont` / `UIFont` instances rather than name strings, fonts registered at runtime with `CTFontManagerRegisterFontsForURL`, variable-font instances, and fonts with custom OpenType feature settings work directly and are distinguished by their full CoreText descriptors.
+
+> Note: ``TerminalView/fallbackFonts`` complements ``TerminalView/glyphFallbackProvider``. Use `fallbackFonts` for general Unicode script and symbol fallback with standard CoreText shaping, and ``TerminalGlyphFallbackProvider`` when you need per-codepoint cell placement policies (such as ``TerminalGlyphPlacementPolicy`` for Nerd Font icons). When both are set, a glyph claimed by `glyphFallbackProvider` that is missing from the primary style face is still handled by the provider ahead of `fallbackFonts`.
+
 ## Colors
 
 ### Foreground and Background
@@ -105,6 +137,16 @@ terminalView.optionAsMetaKey = false
 terminalView.optionAsMetaKeyForFunctionalKeys = true
 ```
 
+Many keyboard layouts put common terminal characters behind Option (Option+7 is
+`|` on a Norwegian layout). `optionAsMetaSide` makes one Option key Meta and
+gives the other one to the layout, so the user has the two functions:
+
+```swift
+terminalView.optionAsMetaKey = true
+terminalView.optionAsMetaSide = .left   // right Option types layout characters
+terminalView.optionAsMetaKeyForFunctionalKeys = true
+```
+
 On iOS with an external keyboard, `optionAsMetaKey` is available too. The iOS
 view also supports toggling it at runtime with Option-Command-O.
 
@@ -148,6 +190,26 @@ Important: `.implicit` means "explicit + implicit fallback", not "implicit only.
 Link activation is also gated by `linkHighlightMode`. The reporting mode chooses
 how links are discovered during tracking, while highlight mode decides whether a
 click/tap is allowed to open the link.
+
+### Touch Link Activation (iOS and visionOS)
+
+A finger cannot hover, so the `linkHighlightMode` rules apply only to pointer
+clicks. `touchLinkActivation` sets what a touch on a link does:
+
+```swift
+terminalView.touchLinkActivation = .tap   // Default: a tap on a link opens it
+terminalView.touchLinkActivation = .none  // A tap on a link acts as a tap on text
+```
+
+With `.none`, use `linkRequest(at:)` to find the link under a point and show
+your own menu or use your own gesture:
+
+```swift
+if let request = terminalView.linkRequest(at: location) {
+    // Show "Open Link" and "Copy Link", then for example:
+    terminalView.terminalDelegate?.requestOpenLink(source: terminalView, request: request)
+}
+```
 
 ### Link Color
 
@@ -195,8 +257,9 @@ When a click/tap lands on an active link, ``TerminalView`` calls
   Custom URL schemes require confirmation, with Cancel as the default. Local
   files must exist and must not be executable files, scripts, applications, or
   other active content. The check resolves symbolic links and rejects remote
-  file hosts. OSC 8 targets must have a scheme; detected paths can become file
-  URLs. Alerts show as a sheet on the window of the view.
+  file hosts. OSC 8 targets must have a scheme, unless `resolveLocalLink`
+  resolves them; detected paths can become file URLs. Alerts show as a sheet
+  on the window of the view.
 - When `resolvesLinksAgainstShellDirectory` is true, a detected relative path
   resolves against the shell's directory, when the shell reports it with OSC 7.
   Without OSC 7, or when the property is false, a relative path resolves
@@ -208,6 +271,33 @@ When a click/tap lands on an active link, ``TerminalView`` calls
   false by default. `LocalProcessTerminalView` sets it to true. Keep it false
   for a view that shows a remote session. A local shell can still start a
   remote session, for example with ssh; SwiftTerm cannot see that.
+- On macOS, override `resolveLocalLink(_:shellDirectory:)` in a `TerminalView`
+  subclass when the host knows where the session's files are, for example in
+  a container or a project directory. The view gives it each explicit or
+  detected path, as the terminal output has it, such as `main.swift:12` or
+  `~/notes.txt`, plus the local OSC 7 directory as a `URL?` (nil when there is
+  none). The directory is given even when `resolvesLinksAgainstShellDirectory`
+  is false. The host decides how to use it; OSC 7 cannot prove that the
+  session is local. The method returns one of these:
+  - `.file(url)`: open this file. Remove a source-location suffix first. The
+    file still goes through the checks above. To open at a line or column,
+    implement `requestOpenLink(source:request:)`.
+  - `.blocked`: do not open the link.
+  - `.useDefault`: use the default policy, as if there was no override. Return
+    it for the paths that the host does not know.
+
+  The view does not call it for URLs, for text with unsafe characters, or when
+  OSC 7 names a different host. It runs on the main actor, also for the
+  pointer over a link and for the OSC 8 preview, so it must be fast. It must
+  not call `withTerminal`, because `isAllowedByDefaultPolicy(_:)` can run while
+  the terminal lock is held. The pointer and the preview keep the answer while
+  they stay on the link, or until the shell directory changes. When the
+  answers change for another reason, call `invalidateLocalLinkResolution()`.
+  A click always resolves and checks the target again.
+- If your delegate opens links that the default policy blocks, override
+  `pointerShowsHand(overLink:isExplicit:)` to return true for them. The
+  pointer then shows the hand, and the preview shows the original target
+  without a blocked mark.
 - A custom delegate can give `openDefault` a rewrite of the link. For an OSC 8
   target, a rewrite must be a URL with a scheme, such as a `file://` URL.
   It can call `openDefault` later, for example after an async step. Nothing
@@ -397,6 +487,10 @@ try terminalView.setUseMetal(true)
 terminalView.metalBufferingMode = .perRowPersistent   // default
 terminalView.metalBufferingMode = .perFrameAggregated // for full-screen TUIs
 
+// Choose how monochrome glyph coverage is blended
+terminalView.metalTextBlending = .native          // default, matches Core Graphics
+terminalView.metalTextBlending = .linearCorrected // even stroke weight across themes
+
 // Check current renderer
 if terminalView.isUsingMetalRenderer {
     print("GPU rendering active")
@@ -449,3 +543,78 @@ terminalView.progressReportTimeout = nil  // keep the bar until the program remo
 Changing it while a bar is on screen restarts the wait from that moment, and
 `nil` cancels a wait already running. The default is
 ``TerminalView/defaultProgressReportTimeout``.
+
+## Session Signals
+
+A host that embeds a terminal usually wants to know what the session is doing —
+whether to show a spinner beside its tab, hold back input while a command runs,
+or surface a notification the application posted.
+
+``TerminalViewDelegate/progressReport(source:report:)`` is called every time the
+view handles an OSC 9;4 progress report, with the report it just applied to the
+progress bar. The states mean:
+
+- `set` and `indeterminate`: the application is working, with or without a
+  percentage.
+- `error`: the work stopped on a failure. The bar stays up, in red, until the
+  application removes it or the silence timer runs out.
+- `pause`: the work is paused. The bar stays up, in orange, until the application resumes
+  or removes it, or the silence timer runs out.
+- `remove`: the report is over.
+
+Every report other than `remove` is live, and each live report is followed by
+exactly one `remove`: from the application, from the silence timer that clears
+a bar the application never removed (``TerminalView/progressReportTimeout``),
+from the process exiting (``LocalProcessTerminalView``), or from the view
+closing (``TerminalView/updateUiClosed()``); the last three arrive as a
+synthetic report. A `remove` the application sends with no report live is not
+passed on, since some shell integrations send one at every prompt, and nothing
+is reported once the view closes.
+
+The silence timer ends `error` and `pause` reports too, so with the default
+timeout a failure the application leaves up becomes a `remove` after 15
+seconds. A host that wants a failure to stay until the application clears it
+sets ``TerminalView/progressReportTimeout`` to `nil`.
+
+A host that runs its own session over a plain ``TerminalView`` (an SSH
+connection, or its own ``LocalProcess``) calls
+``TerminalView/endProgressReport()`` when the session ends, since a program
+that goes away mid-report never sends its removal.
+
+```swift
+func progressReport (source: TerminalView, report: Terminal.ProgressReport) {
+    switch report.state {
+    case .set, .indeterminate: status = .working
+    case .error: status = .failed
+    case .pause: status = .paused
+    case .remove: status = .idle
+    }
+}
+```
+
+The view keeps the live report in ``TerminalView/currentProgressReport``, so a
+delegate attached while one is live, or a host that changes delegates, reads
+the state there instead of waiting for the next report.
+
+``TerminalViewDelegate/notification(source:title:body:)`` is called when the
+application posts a desktop notification with OSC 777
+(`ESC ] 777 ; notify ; title ; body BEL`) or with iTerm2's OSC 9
+(`ESC ] 9 ; body BEL`), which arrives with an empty title. An OSC 9 payload that
+is a number, alone or before a semicolon, is one of ConEmu's commands and is not
+passed on. SwiftTerm never posts a notification itself:
+whether it becomes a banner, a badge, or nothing at all is the host's policy.
+The title and body are untrusted plain text, passed on verbatim, one call for
+each sequence: any program that writes to the terminal can send them, including
+a remote one over SSH or a file printed with `cat`. Do not present them as if
+they came from the system, and expect them in bursts.
+
+Both are defaulted to do nothing, so neither is a breaking change for an
+existing delegate.
+
+``LocalProcessTerminalView`` is its own ``TerminalViewDelegate``, so a host
+that uses it implements
+``LocalProcessTerminalViewDelegate/progressReported(source:report:)`` and
+``LocalProcessTerminalViewDelegate/notificationPosted(source:title:body:)``
+instead; the view forwards them, and they are defaulted there too. Their names
+differ from the ``TerminalViewDelegate`` methods, so a type that conforms to
+both protocols still compiles.

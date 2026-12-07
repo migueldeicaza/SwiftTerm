@@ -16,6 +16,9 @@ import MetalKit
 #if canImport(ImageIO)
 import ImageIO
 #endif
+#if canImport(os)
+import os.log
+#endif
 import SwiftUI
 
 let SwiftTermUnderlineStyleKey = NSAttributedString.Key("SwiftTermUnderlineStyle")
@@ -44,6 +47,35 @@ func terminalDevicePixelIndex(pointOffset: CGFloat, scale: CGFloat, pixelCount: 
     guard value > 0 else { return 0 }
     guard value < CGFloat(pixelCount) else { return pixelCount - 1 }
     return Int(value)
+}
+
+func terminalCellIndex(
+    offset: CGFloat,
+    cellSize: CGFloat,
+    minIndex: Int = 0,
+    maxIndex: Int
+) -> Int {
+    let upper = max(minIndex, maxIndex)
+    let fallback = min(max(0, minIndex), upper)
+    guard !offset.isNaN, cellSize.isFinite, cellSize > 0 else {
+        return fallback
+    }
+    if offset.isInfinite {
+        return offset > 0 ? upper : minIndex
+    }
+    let raw = offset / cellSize
+    guard raw.isFinite else {
+        return offset >= 0 ? upper : minIndex
+    }
+    if raw <= CGFloat(minIndex) {
+        return minIndex
+    }
+    // CGFloat(Int.max) rounds up to 2^63, which traps when converted to Int.
+    let maxSafeFloat = CGFloat(Int.max).nextDown
+    if raw >= min(CGFloat(upper), maxSafeFloat) {
+        return upper
+    }
+    return min(max(minIndex, Int(raw)), upper)
 }
 
 #if os(iOS) || os(visionOS)
@@ -104,12 +136,25 @@ struct ImmutableFontReference: @unchecked Sendable {
     var value: TTFont { storage }
 }
 
+/// Immutable `CTFont` array captured once on the main actor so per-run
+/// primary-font checks do not allocate.
+struct ImmutableCTFontList: @unchecked Sendable {
+    let values: [CTFont]
+
+    @MainActor
+    init (_ fonts: [CTFont]) {
+        values = fonts.map { ImmutableFontReference($0 as TTFont).value as CTFont }
+    }
+}
+
 /// The four immutable fonts used by one frame.
 struct FrameFontSet: Sendable {
     private let normalReference: ImmutableFontReference
     private let boldReference: ImmutableFontReference
     private let italicReference: ImmutableFontReference
     private let boldItalicReference: ImmutableFontReference
+    private let unCascadedPrimaryFaces: ImmutableCTFontList
+    let cascadeSignature: UInt64
 
     @MainActor
     init (_ fonts: TerminalView.FontSet) {
@@ -117,6 +162,8 @@ struct FrameFontSet: Sendable {
         boldReference = ImmutableFontReference(fonts.bold)
         italicReference = ImmutableFontReference(fonts.italic)
         boldItalicReference = ImmutableFontReference(fonts.boldItalic)
+        unCascadedPrimaryFaces = ImmutableCTFontList(fonts.unCascadedPrimaryFaces)
+        cascadeSignature = fonts.cascadeSignature
     }
 
     var normal: TTFont { normalReference.value }
@@ -124,11 +171,17 @@ struct FrameFontSet: Sendable {
     var italic: TTFont { italicReference.value }
     var boldItalic: TTFont { boldItalicReference.value }
 
-    /// True when `font` is one of the frame's fonts; false for a font
-    /// CoreText substituted from its fallback cascade.
+    /// True when `font` is one of the frame's primary fonts (including an
+    /// un-cascaded primary face resolved from a styled face's cascade); false
+    /// for a font CoreText substituted from a fallback cascade.
     func contains (_ font: CTFont) -> Bool {
-        CFEqual(font, normal) || CFEqual(font, bold)
-            || CFEqual(font, italic) || CFEqual(font, boldItalic)
+        FontCascade.isPrimaryFace(
+            font,
+            normal: normal as CTFont,
+            bold: bold as CTFont,
+            italic: italic as CTFont,
+            boldItalic: boldItalic as CTFont,
+            unCascadedPrimaryFaces: unCascadedPrimaryFaces.values)
     }
 
     func underlinePosition () -> CGFloat {
@@ -241,6 +294,11 @@ struct FrameAppearance: Sendable, Equatable {
     let linkColor: FrameColor?
     /// Overrides only the underline of highlighted links.
     let linkUnderlineColor: FrameColor?
+    /// The background of the cells that "highlight all matches" paints, or
+    /// `nil` for a view that has no search.
+    var searchMatchBackgroundColor: FrameColor? = nil
+    /// The text color of those cells; `nil` keeps the cell's own color.
+    var searchMatchForegroundColor: FrameColor? = nil
 }
 
 /// Caches main-actor font copies and dynamic-color resolution for frame input.
@@ -255,6 +313,8 @@ final class FrameCaptureCache {
     private var sourceColors: [TTColor] = []
     private var sourceLinkColor: TTColor?
     private var sourceLinkUnderlineColor: TTColor?
+    private var sourceSearchMatchBackgroundColor: TTColor?
+    private var sourceSearchMatchForegroundColor: TTColor?
     private var appearanceSignature = 0
     private var cachedAppearance: FrameAppearance?
 
@@ -267,6 +327,7 @@ final class FrameCaptureCache {
         let current = [view.fontSet.normal, view.fontSet.bold,
                        view.fontSet.italic, view.fontSet.boldItalic]
         if let cachedFonts,
+           cachedFonts.cascadeSignature == view.fontSet.cascadeSignature,
            sourceFonts.count == current.count,
            zip(sourceFonts, current).allSatisfy({ $0.0.isEqual($0.1) }) {
             return cachedFonts
@@ -292,6 +353,8 @@ final class FrameCaptureCache {
         ]
         let linkColor = view.linkColor
         let linkUnderlineColor = view.linkUnderlineColor
+        let searchMatchBackgroundColor = view.searchMatchBackgroundColor
+        let searchMatchForegroundColor = view.searchMatchForegroundColor
 #if os(macOS)
         let signature = view.effectiveAppearance.name.rawValue.hashValue
 #else
@@ -302,7 +365,10 @@ final class FrameCaptureCache {
            sourceColors.count == current.count,
            zip(sourceColors, current).allSatisfy({ $0.0.isEqual($0.1) }),
            sourceLinkColor?.isEqual(linkColor) ?? (linkColor == nil),
-           sourceLinkUnderlineColor?.isEqual(linkUnderlineColor) ?? (linkUnderlineColor == nil) {
+           sourceLinkUnderlineColor?.isEqual(linkUnderlineColor) ?? (linkUnderlineColor == nil),
+           sourceSearchMatchBackgroundColor?.isEqual(searchMatchBackgroundColor) ?? false,
+           sourceSearchMatchForegroundColor?.isEqual(searchMatchForegroundColor)
+               ?? (searchMatchForegroundColor == nil) {
             return cachedAppearance
         }
 
@@ -314,7 +380,11 @@ final class FrameCaptureCache {
             caretColor: FrameColor(current[4], view: view),
             caretTextColor: FrameColor(current[5], view: view),
             linkColor: linkColor.map { FrameColor($0, view: view) },
-            linkUnderlineColor: linkUnderlineColor.map { FrameColor($0, view: view) })
+            linkUnderlineColor: linkUnderlineColor.map { FrameColor($0, view: view) },
+            searchMatchBackgroundColor: FrameColor(searchMatchBackgroundColor, view: view),
+            searchMatchForegroundColor: searchMatchForegroundColor.map { FrameColor($0, view: view) })
+        sourceSearchMatchBackgroundColor = searchMatchBackgroundColor
+        sourceSearchMatchForegroundColor = searchMatchForegroundColor
         sourceColors = current
         sourceLinkColor = linkColor
         sourceLinkUnderlineColor = linkUnderlineColor
@@ -467,6 +537,10 @@ final class CoreGraphicsRenderCache {
         cgColors.removeAll(keepingCapacity: true)
     }
 
+    func clearLines() {
+        ctLines.removeAll(keepingCapacity: true)
+    }
+
     /// Only short segments are cached. They are isolated BiDi cells whose
     /// layout cost is much greater than the key-copy cost. Host fallback runs
     /// also include the font object identity because platform font equality
@@ -539,6 +613,9 @@ struct FrameViewState: Sendable {
     let commandActive: Bool
     let textBlinkVisible: Bool
     let notifyUpdateChanges: Bool
+    /// The view's "highlight all matches" option. The render owner reads the
+    /// option only from here.
+    let highlightsAllSearchMatches: Bool
 
     // What SnapshotRenderContext reads, plus the geometry the frame tick uses
     // to compute its dirty region.
@@ -551,6 +628,7 @@ struct FrameViewState: Sendable {
     let cellPixelHeight: Int
     let imageScale: CGFloat
     let metalBufferingMode: MetalBufferingMode
+    let metalTextBlending: MetalTextBlending
     let fontSmoothing: Bool
     let antiAliasCustomBlockGlyphs: Bool
     let cursorHasFocus: Bool
@@ -579,6 +657,7 @@ struct FrameViewState: Sendable {
         commandActive = view.commandActive
         textBlinkVisible = view.textBlinkVisible
         notifyUpdateChanges = view.notifyUpdateChanges
+        highlightsAllSearchMatches = view.highlightsAllSearchMatches
 
         fonts = view.frameCaptureCache.fonts(for: view)
         cellDimension = view.cellDimension
@@ -598,6 +677,7 @@ struct FrameViewState: Sendable {
         cellPixelHeight = cellPixelDimension(cellDimension.height, scale: backingScale)
         imageScale = view.getImageScale()
         metalBufferingMode = view.metalBufferingMode
+        metalTextBlending = view.metalTextBlending
         antiAliasCustomBlockGlyphs = view.antiAliasCustomBlockGlyphs
         appearance = view.frameCaptureCache.appearance(for: view)
         customBlockGlyphs = view.customBlockGlyphs
@@ -634,6 +714,9 @@ struct MainFrameEffects: Sendable {
     var scrollPosition: Double
     var blinkRows: [Int] = []
     var resizedTo: FrameTerminalSize? = nil
+    /// Not nil when the "highlight all matches" search was too slow: ask
+    /// for a frame after this time, in seconds, to search again.
+    var searchRetryDelay: TimeInterval? = nil
 #if os(macOS)
     var scroller: TerminalView.ScrollerState? = nil
     /// The selection the frame shows, so VoiceOver hears of a change to it
@@ -653,6 +736,16 @@ struct SnapshotNativeColors {
     let linkColor: TTColor?
     let linkUnderlineColor: TTColor?
     let ansiColors: [TTColor]
+    var searchMatchBackgroundColor: TTColor? = nil
+    var searchMatchForegroundColor: TTColor? = nil
+}
+
+/// The highlight that covers a cell. The selection, which holds the current
+/// search match, has priority.
+enum CellHighlight {
+    case none
+    case selection
+    case searchMatch
 }
 
 struct SnapshotRenderContext {
@@ -662,6 +755,7 @@ struct SnapshotRenderContext {
     let renderingScale: CGFloat
     let imageScale: CGFloat
     let metalBufferingMode: MetalBufferingMode
+    let metalTextBlending: MetalTextBlending
     let fontSmoothing: Bool
     let antiAliasCustomBlockGlyphs: Bool
     let cursorHasFocus: Bool
@@ -701,9 +795,19 @@ struct SnapshotRenderContext {
     /// default background, so the selection color arrives already composited
     /// over it; the pixels match the highlight drawn over the default background.
     let selectionFillColor: TTColor
+    /// The columns of the search matches, by screen row; see
+    /// `TerminalSnapshot.searchMatchRows`.
+    let searchMatchRows: [[Range<Int>]]
+    let searchMatchFirstRow: Int
+    /// The search match highlight as it is painted, composited in the same
+    /// way as `selectionFillColor`. `nil` paints no match.
+    let searchMatchFillColor: TTColor?
+    /// The text color of a search match; `nil` keeps the cell's own color.
+    let searchMatchForegroundColor: TTColor?
     let bidiHostPolicy: BidiHostPolicy
     let glyphFallbackProvider: (any TerminalGlyphFallbackProvider)?
     let cols: Int
+    let rows: Int
 
     /// Identifies the values used to build attributed-string dictionaries.
     /// Equal visual inputs produce the same identity across frames, so the
@@ -714,11 +818,13 @@ struct SnapshotRenderContext {
     init (viewState: FrameViewState, snapshot: TerminalSnapshot) {
         self.init(viewState: viewState, style: snapshot.style,
                   nativeColors: snapshot.nativeColors(for: viewState.appearance),
-                  cols: snapshot.cols)
+                  cols: snapshot.cols, rows: snapshot.rowCount,
+                  searchMatchRows: snapshot.searchMatchRows,
+                  searchMatchFirstRow: snapshot.firstRow)
     }
 
     init (viewState: FrameViewState, style: SnapshotStyle, ansiColors: [Color],
-          cols: Int) {
+          cols: Int, rows: Int) {
         let appearance = viewState.appearance
         self.init(
             viewState: viewState,
@@ -732,12 +838,15 @@ struct SnapshotRenderContext {
                 caretTextColor: appearance.caretTextColor.nativeColor,
                 linkColor: appearance.linkColor?.nativeColor,
                 linkUnderlineColor: appearance.linkUnderlineColor?.nativeColor,
-                ansiColors: ansiColors.map(TTColor.make(color:))),
-            cols: cols)
+                ansiColors: ansiColors.map(TTColor.make(color:)),
+                searchMatchBackgroundColor: appearance.searchMatchBackgroundColor?.nativeColor,
+                searchMatchForegroundColor: appearance.searchMatchForegroundColor?.nativeColor),
+            cols: cols, rows: rows)
     }
 
     private init (viewState: FrameViewState, style: SnapshotStyle,
-                  nativeColors: SnapshotNativeColors, cols: Int) {
+                  nativeColors: SnapshotNativeColors, cols: Int, rows: Int,
+                  searchMatchRows: [[Range<Int>]] = [], searchMatchFirstRow: Int = 0) {
         fonts = viewState.fonts
         cellDimension = viewState.cellDimension
         viewBounds = viewState.viewBounds
@@ -746,6 +855,7 @@ struct SnapshotRenderContext {
         cursorHasFocus = viewState.cursorHasFocus
         imageScale = viewState.imageScale
         metalBufferingMode = viewState.metalBufferingMode
+        metalTextBlending = viewState.metalTextBlending
         antiAliasCustomBlockGlyphs = viewState.antiAliasCustomBlockGlyphs
         effectiveForegroundColor = nativeColors.effectiveForegroundColor
         effectiveBackgroundColor = nativeColors.effectiveBackgroundColor
@@ -771,19 +881,30 @@ struct SnapshotRenderContext {
             translucentCellBackgroundAlpha = defaultBackgroundAlpha
             selectionFillColor = compositedColor(selectedTextBackgroundColor,
                                                  over: effectiveBackgroundColor)
+            if let matchColor = nativeColors.searchMatchBackgroundColor {
+                searchMatchFillColor = compositedColor(matchColor, over: effectiveBackgroundColor)
+            } else {
+                searchMatchFillColor = nil
+            }
         } else {
             translucentCellBackgroundAlpha = nil
             selectionFillColor = selectedTextBackgroundColor
+            searchMatchFillColor = nativeColors.searchMatchBackgroundColor
         }
+        searchMatchForegroundColor = nativeColors.searchMatchForegroundColor
+        self.searchMatchRows = searchMatchFillColor == nil ? [] : searchMatchRows
+        self.searchMatchFirstRow = searchMatchFirstRow
         bidiHostPolicy = viewState.bidiHostPolicy
         glyphFallbackProvider = viewState.glyphFallbackProvider
         self.cols = cols
+        self.rows = rows
 
         var identityHasher = Hasher()
         identityHasher.combine(fonts.normal.hash)
         identityHasher.combine(fonts.bold.hash)
         identityHasher.combine(fonts.italic.hash)
         identityHasher.combine(fonts.boldItalic.hash)
+        identityHasher.combine(fonts.cascadeSignature)
         identityHasher.combine(glyphFallbackProvider?.cacheIdentity ?? 0)
         identityHasher.combine(effectiveForegroundColor.hash)
         identityHasher.combine(effectiveBackgroundColor.hash)
@@ -793,6 +914,8 @@ struct SnapshotRenderContext {
         identityHasher.combine(caretTextColor.hash)
         identityHasher.combine(linkColor?.hash)
         identityHasher.combine(linkUnderlineColor?.hash)
+        identityHasher.combine(searchMatchFillColor?.hash)
+        identityHasher.combine(searchMatchForegroundColor?.hash)
         for color in self.ansiColors {
             identityHasher.combine(color.hash)
         }
@@ -801,6 +924,29 @@ struct SnapshotRenderContext {
         identityHasher.combine(minimumContrastRatio)
         identityHasher.combine(translucentCellBackgroundAlpha)
         identity = UInt64(bitPattern: Int64(identityHasher.finalize()))
+    }
+
+    /// The colors that a highlighted cell gets in place of its own.
+    /// A nil `foreground` keeps the cell's text color.
+    @inline(__always)
+    func highlightColors (_ highlight: CellHighlight) -> (fill: TTColor, foreground: TTColor?)? {
+        switch highlight {
+        case .none:
+            return nil
+        case .selection:
+            return (selectionFillColor, selectedTextForegroundColor)
+        case .searchMatch:
+            return searchMatchFillColor.map { ($0, searchMatchForegroundColor) }
+        }
+    }
+
+    /// The search match columns of the buffer row `absoluteRow`, in ascending
+    /// order. Empty for a row with no match.
+    @inline(__always)
+    func searchMatchColumns (forRow absoluteRow: Int) -> [Range<Int>] {
+        let index = absoluteRow - searchMatchFirstRow
+        guard index >= 0, index < searchMatchRows.count else { return [] }
+        return searchMatchRows[index]
     }
 
     /// ``CellGeometry/baselineOffset(normalFont:cellHeight:)`` for the fonts and
@@ -1541,6 +1687,7 @@ extension TerminalView {
         let owner = renderOwner
         let signal = frameSignal
         let diagnosticsState = diagnosticsState
+        let outputGeneration = outputGeneration
         feedSender.configure(
             feedBytes: { bytes in
                 signal.markDirty()
@@ -1551,6 +1698,7 @@ extension TerminalView {
                     diagnostics.bytesFed += bytes.count
                     diagnostics.batches += 1
                 }
+                outputGeneration.withLock { $0 &+= 1 }
                 signal.markDirty()
             },
             feedText: { text in
@@ -1560,6 +1708,7 @@ extension TerminalView {
                     diagnostics.bytesFed += text.utf8.count
                     diagnostics.batches += 1
                 }
+                outputGeneration.withLock { $0 &+= 1 }
                 signal.markDirty()
             })
     }
@@ -1616,7 +1765,12 @@ extension TerminalView {
     /// Defaults to `true` (standard macOS font smoothing).
     @objc open var fontSmoothing: Bool {
         get { _fontSmoothing }
-        set { _fontSmoothing = newValue }
+        set {
+            guard _fontSmoothing != newValue else { return }
+            _fontSmoothing = newValue
+            withTerminal { $0.updateFullScreen() }
+            frameDriver.markDirty()
+        }
     }
 #endif
 
@@ -1640,6 +1794,7 @@ extension TerminalView {
         self.urlAttributes = [:]
         self.colors = Array(repeating: nil, count: 256)
         self.trueColors = [:]
+        coreGraphicsRenderCache.clearLines()
     }
     
     // This is invoked when the font changes to recompute state
@@ -1647,18 +1802,39 @@ extension TerminalView {
     {
         resetCaches()
         self.cellDimension = computeFontDimensions ()
+        applyCellDimensionChange()
+    }
+
+    /// Applies a new `cellDimension` to the terminal and the screen.
+    ///
+    /// Used by `resetFont` and `remeasureCellDimensionIfBackingScaleChanged`.
+    /// It goes through `processSizeChange`, not `resize(cols:rows:)`: the
+    /// soft reset in `resize(cols:rows:)` would clear the modes, scroll region
+    /// and attributes of the program that is running. `processSizeChange`
+    /// also uses `getEffectiveWidth`, so the scroller width is not counted as
+    /// columns, and zooming in and back out does not drift the column count.
+    func applyCellDimensionChange ()
+    {
         refreshCachedViewState()
         if (frame.width > 0) && (frame.height > 0) {
-            // Use getEffectiveWidth so the scroller's reserved width is taken
-            // into account, matching processSizeChange(). Computing columns from
-            // the raw frame width here would over-count by the scroller width,
-            // so zooming the font in and back out would drift the column count.
-            let newCols = Int(getEffectiveWidth(size: frame.size) / cellDimension.width)
-            let newRows = Int(frame.height / cellDimension.height)
-            resize(cols: newCols, rows: newRows)
+            processSizeChange(newSize: frame.size)
+            // The renderers draw from the frame snapshot. If the grid keeps
+            // the same row and column counts, a size change leaves no dirty
+            // rows; request a full frame after the snapshot has the new cell
+            // geometry.
+            withTerminal { $0.updateFullScreen() }
+            // A live resize may have queued counts measured with the old cell
+            // size (or a frame may already be applying them), and the next
+            // frame would restore them over the ones just set. Queue the
+            // corrected counts in their place; if they match, the frame only
+            // updates the pixel geometry.
+            queueSizeChange(newSize: frame.size)
         }
+        // `needsDisplay` alone repaints the previous snapshot, and the GPU
+        // renderers ignore it. Mark the frame driver so a frame with the new
+        // cell geometry is drawn even when the terminal is idle.
+        invalidateTerminalContents()
         updateCaretView()
-        
         #if os(macOS)
         needsDisplay = true
         #else
@@ -1673,8 +1849,21 @@ extension TerminalView {
         caretView.updateCursorStyle()
     }
     
-    /// The frame used by the caretView
+    /// The frame of the cell under the cursor, in view coordinates.
+    ///
+    /// With Core Graphics, it is the frame of the caret view, at the cursor
+    /// that the last frame drew. With Metal, the renderer draws the cursor and
+    /// does not move the caret view. Then SwiftTerm calculates the frame from
+    /// the terminal's cursor.
+    ///
+    /// You can read this property in a delegate callback that holds the
+    /// terminal lock.
     public var caretFrame: CGRect {
+#if canImport(MetalKit)
+        if isUsingMetalRenderer, let rect = liveCaretRect() {
+            return rect
+        }
+#endif
         return caretView?.frame ?? CGRect.zero
     }
     
@@ -1786,12 +1975,20 @@ extension TerminalView {
     public var enableOsc8Hyperlinks: Bool {
         get { withTerminal { $0.enableOsc8Hyperlinks } }
         set {
-            withTerminal { $0.enableOsc8Hyperlinks = newValue }
+            let changed = withTerminal { terminal -> Bool in
+                guard terminal.enableOsc8Hyperlinks != newValue else { return false }
+                terminal.enableOsc8Hyperlinks = newValue
+                return true
+            }
+            guard changed else { return }
             linkHighlightRange = nil
 #if os(macOS)
             removePreviewUrl()
 #endif
             frameDriver.markDirty()
+#if os(macOS)
+            refreshPointer()
+#endif
         }
     }
 
@@ -1914,6 +2111,26 @@ extension TerminalView {
         renderOwner.semanticPromptRow(searchingUpward: false)
     }
 
+    /// Returns the buffer rows that hold the output of one OSC 133 command,
+    /// scrollback included.
+    ///
+    /// The range starts at the first row after the prompt that has output,
+    /// and ends at the last row before the next prompt that has output. Blank
+    /// lines between the two are part of the range. The command's input rows
+    /// and trailing blank lines are not.
+    ///
+    /// A host can use this to enable a "Select Command Output" command, and
+    /// ``selectSemanticCommandOutput(forPromptAt:)`` to do it.
+    ///
+    /// - Parameter promptRow: A buffer row that opens a primary prompt, as
+    ///   ``previousSemanticPromptRow()`` or ``nextSemanticPromptRow()`` return
+    ///   it. When nil, the newest command that has output is used.
+    /// - Returns: nil when `promptRow` does not open a primary prompt, when
+    ///   the command has no output, or while the alternate buffer is shown.
+    public nonisolated func semanticCommandOutputRows(forPromptAt promptRow: Int? = nil) -> ClosedRange<Int>? {
+        renderOwner.semanticCommandOutputRows(forPromptAt: promptRow)
+    }
+
     /// Performs DECSTR through the normal parser feed path.
     public nonisolated func softReset() {
         feedSender.feed(text: "\u{1b}[!p")
@@ -2030,8 +2247,13 @@ extension TerminalView {
         let newRows = Int (newSize.height / cellDimension.height)
         let newCols = Int (getEffectiveWidth (size: newSize) / cellDimension.width)
         let cellPixels = currentCellPixelSize()
+        // Counts queued before this, by a font change or a live resize, were
+        // measured on an older frame. A caller that wants a frame to apply
+        // counts after this queues them again (applyCellDimensionChange).
+        renderOwner.mailbox.dropQueuedSize()
         
         var didResize = false
+        var pixelsChanged = false
         withTerminal { terminal in
             if newCols != terminal.cols || newRows != terminal.rows {
                 selection.active = false
@@ -2043,9 +2265,11 @@ extension TerminalView {
                 search.invalidate ()
                 didResize = true
             } else {
+                let previous = terminal.pixelGeometry
                 terminal.updatePixelGeometry(
                     cellWidth: cellPixels.width,
                     cellHeight: cellPixels.height)
+                pixelsChanged = terminal.pixelGeometry != previous
             }
         }
         if didResize {
@@ -2053,6 +2277,13 @@ extension TerminalView {
             terminalDelegate?.sizeChanged (source: self, newCols: newCols, newRows: newRows)
             updateScroller()
             return true
+        }
+        if pixelsChanged {
+            // A font or line-spacing change can alter the cell pixels and keep
+            // the rows and columns. The host must still get the new size: for
+            // example, `LocalProcessTerminalView` sends `ws_xpixel` and
+            // `ws_ypixel` to the PTY from this callback.
+            terminalDelegate?.sizeChanged (source: self, newCols: newCols, newRows: newRows)
         }
         return false
     }
@@ -2169,14 +2400,22 @@ extension TerminalView {
         let cellWidth = "W".size(withAttributes: fontAttributes).width
         #endif
         // Snap to pixel grid to avoid sub-pixel seams between adjacent cells
-        let scale = backingScaleFactor()
+        let scale = sanitizedBackingScale()
         // Remembered so the grid can be re-snapped when the view moves to a
         // screen with a different pixel density; see
         // `remeasureCellDimensionIfBackingScaleChanged`.
         cellDimensionBackingScale = scale
         let snappedWidth = (cellWidth * scale).rounded() / scale
         let snappedHeight = ceil(cellHeight * scale) / scale
-        return CellDimension(width: max(1, snappedWidth), height: max(min(snappedHeight, 8192), 1))
+        let safeWidth = snappedWidth.isNaN ? 1 : min(max(1, snappedWidth), 8192)
+        let safeHeight = snappedHeight.isNaN ? 1 : min(max(1, snappedHeight), 8192)
+        return CellDimension(width: safeWidth, height: safeHeight)
+    }
+
+    private func sanitizedBackingScale () -> CGFloat
+    {
+        let rawScale = backingScaleFactor()
+        return rawScale.isFinite && rawScale > 0 ? rawScale : 1
     }
 
     /// Re-snaps the cell grid when the view's pixel density no longer matches
@@ -2192,36 +2431,17 @@ extension TerminalView {
     /// Only runs while the view has a window: a detached view would measure
     /// against `NSScreen.main`, so it keeps its grid until it is attached.
     ///
-    /// Unlike `resetFont`, this does not go through `resize(cols:rows:)`,
-    /// whose `softReset()` would clear modes set by the running program.
-    /// `processSizeChange` resizes the terminal only when the rows or columns
-    /// change, and otherwise just updates the pixel geometry. Returns whether
-    /// the grid was re-measured.
+    /// Like `resetFont`, this uses `applyCellDimensionChange`, so the modes
+    /// that the running program set are kept. Returns whether the grid was
+    /// re-measured.
     @discardableResult
     func remeasureCellDimensionIfBackingScaleChanged () -> Bool
     {
-        guard window != nil, cellDimension != nil, backingScaleFactor() != cellDimensionBackingScale else {
+        guard window != nil, cellDimension != nil, sanitizedBackingScale() != cellDimensionBackingScale else {
             return false
         }
         cellDimension = computeFontDimensions()
-        refreshCachedViewState()
-        processSizeChange(newSize: frame.size)
-        // Core Graphics draws from the frame snapshot. If the grid still has
-        // the same row and column counts, a size change leaves no dirty rows;
-        // request a full frame after the snapshot has the new cell geometry.
-        withTerminal { $0.updateFullScreen() }
-        // A live resize may have queued counts measured with the old cell
-        // size (or a frame may already be applying them), and the next frame
-        // would restore them over the ones just set. Queue the corrected
-        // counts in their place; if they match, the frame only updates the
-        // pixel geometry.
-        queueSizeChange(newSize: frame.size)
-        updateCaretView()
-        #if os(macOS)
-        needsDisplay = true
-        #else
-        setNeedsDisplay(frame)
-        #endif
+        applyCellDimensionChange()
         return true
     }
 
@@ -2529,7 +2749,13 @@ extension TerminalView {
         let directory = source.hostCurrentDirectory
         onMain { [weak self] in
             guard let self else { return }
+#if os(macOS)
+            self.refreshPreviewUrl()
+#endif
             self.terminalDelegate?.hostCurrentDirectoryUpdate(source: self, directory: directory)
+#if os(macOS)
+            self.refreshPointer()
+#endif
         }
     }
 
@@ -2680,10 +2906,78 @@ extension TerminalView {
     {
         let capturedTitle = title
         let capturedBody = body
-        onMain {
-            let _ = capturedTitle
-            let _ = capturedBody
+        onMain { [weak self] in
+            guard let self, self.uiShutdownState == .active else { return }
+            self.terminalDelegate?.notification(source: self, title: capturedTitle, body: capturedBody)
         }
+    }
+
+    // MARK: Progress reports (OSC 9;4)
+
+    /// Applies a report to the bar and tells the host.
+    ///
+    /// Nothing reaches the host once the view is closing: a report the parser
+    /// queued before ``updateUiClosed()``, or one the process writes after it,
+    /// would land after the removal the close sent and leave the host busy for
+    /// a session that is gone. A removal is passed on only while a report is
+    /// live, so the host hears each report end once, and never an end it did
+    /// not hear start: some shell integrations send `9;4;0` at every prompt.
+    @MainActor
+    func handleProgressReport(_ report: Terminal.ProgressReport) {
+        guard uiShutdownState == .active else { return }
+        if report.state == .remove {
+            let wasLive = currentProgressReport != nil
+            clearProgressReport()
+            guard wasLive else { return }
+        } else {
+            currentProgressReport = report
+            progressBarView?.apply(state: report.state, progress: report.progress)
+            resetProgressReportTimer()
+        }
+        terminalDelegate?.progressReport(source: self, report: report)
+    }
+
+    /// Ends the live OSC 9;4 report, and tells the host with a removal.
+    /// Nothing happens when no report is live.
+    ///
+    /// The view calls it when the silence timer runs out, and
+    /// ``LocalProcessTerminalView`` calls it when its process exits. A host
+    /// that runs its own session, an SSH connection or its own
+    /// ``LocalProcess``, calls it when that session ends, since a program
+    /// that goes away mid-report never sends its removal.
+    ///
+    /// It also works while ``updateUiClosed()`` waits for the GPU to finish,
+    /// so a host is not left busy until that close is retried.
+    @MainActor
+    public func endProgressReport() {
+        guard uiShutdownState != .stopped, currentProgressReport != nil else { return }
+        clearProgressReport()
+        terminalDelegate?.progressReport(source: self, report: Terminal.ProgressReport(state: .remove, progress: nil))
+    }
+
+    @MainActor
+    func clearProgressReport() {
+        cancelProgressReportTimer()
+        currentProgressReport = nil
+        progressBarView?.apply(state: .remove, progress: nil)
+    }
+
+    /// Clears the report while the view is stopping, and says whether the host
+    /// is owed its removal. ``updateUiClosed()`` sends it once the view has
+    /// stopped, so a host that closes the session when it hears the removal
+    /// finds the teardown finished, and its own ``updateUiClosed()`` returns
+    /// at once.
+    @MainActor
+    func shutdownProgressReport() -> Bool {
+        let owed = currentProgressReport != nil
+        clearProgressReport()
+        return owed
+    }
+
+    /// The removal owed for a report that was live when the view closed.
+    @MainActor
+    func reportClosedProgressRemoval() {
+        terminalDelegate?.progressReport(source: self, report: Terminal.ProgressReport(state: .remove, progress: nil))
     }
     
     //
@@ -2870,7 +3164,8 @@ extension TerminalView {
             textBlinkVisible: textBlinkVisible)
         let context = SnapshotRenderContext(viewState: FrameViewState(view: self),
                                             style: liveStyle,
-                                            ansiColors: terminal.ansiColors, cols: cols)
+                                            ansiColors: terminal.ansiColors, cols: cols,
+                                            rows: terminal.rows)
         var result = textBuilder.buildAttributedString(row: snapshotRow, absoluteRow: row,
                                                        context: context)
         result.images = line.images
@@ -3006,6 +3301,23 @@ extension TerminalView {
         guard linkVisibleForClick(match: match, hasCommandModifier: hasCommandModifier) else {
             return nil
         }
+        return resolvedLinkLocked(match: match, at: position)
+    }
+
+    /// The link at a buffer position, explicit or implicit. It ignores the
+    /// highlight mode, the hover state and the modifier keys.
+    func linkAtPositionLocked(_ position: Position) -> (link: String, params: [String:String], isExplicit: Bool)?
+    {
+        terminal.terminalLock.preconditionLocked()
+        guard let match = terminal.linkMatch(at: .buffer(position), mode: .explicitAndImplicit) else {
+            return nil
+        }
+        return resolvedLinkLocked(match: match, at: position)
+    }
+
+    /// Gives the target and the OSC 8 parameters of a match.
+    func resolvedLinkLocked(match: Terminal.LinkMatch, at position: Position) -> (link: String, params: [String:String], isExplicit: Bool)
+    {
         if match.isExplicit,
            let payload = payloadStringLocked(at: position),
            let (url, params) = urlAndParamsFrom(payload: payload) {
@@ -3057,12 +3369,18 @@ extension CoreGraphicsPaintHost {
                                               renderingScale: 1)
     }
 
-    /// True when `font` is one of the view's fonts; false for a font
-    /// CoreText substituted from its fallback cascade.
+    /// True when `font` is one of the view's primary fonts (including an
+    /// un-cascaded primary face resolved from a styled face's cascade); false
+    /// for a font CoreText substituted from a fallback cascade.
     func isPrimaryFont (_ font: CTFont) -> Bool
     {
-        CFEqual(font, fontSet.normal) || CFEqual(font, fontSet.bold)
-            || CFEqual(font, fontSet.italic) || CFEqual(font, fontSet.boldItalic)
+        FontCascade.isPrimaryFace(
+            font,
+            normal: fontSet.normal as CTFont,
+            bold: fontSet.bold as CTFont,
+            italic: fontSet.italic as CTFont,
+            boldItalic: fontSet.boldItalic as CTFont,
+            unCascadedPrimaryFaces: fontSet.unCascadedPrimaryFaces)
     }
 
     /// Policy-aware variant for host glyph-fallback runs: applies the run's
@@ -3506,18 +3824,22 @@ extension CoreGraphicsPaintHost {
                     continue
                 }
                 let geometry = placement.geometry
+                let rowEndAdd = geometry.row.addingReportingOverflow(geometry.rows)
+                let rowEnd = rowEndAdd.overflow ? Int.max : rowEndAdd.partialValue
                 guard screenRow >= geometry.row,
-                      screenRow < geometry.row + geometry.rows,
+                      screenRow < rowEnd,
                       let image = kittyRenderImage(placement) else { continue }
                 let offsetX = CGFloat(placement.pixelOffsetX) / offsetScale
                 let offsetY = CGFloat(placement.pixelOffsetY) / offsetScale
-                let rowsBelow = geometry.row + geometry.rows - 1 - screenRow
+                let rowsBelow = rowEnd - 1 - screenRow
                 let rect = CGRect(
                     x: CGFloat(geometry.column) * kittyCellWidth + offsetX,
                     y: lineOrigin.y - CGFloat(rowsBelow) * kittyCellHeight + offsetY,
                     width: max(0, CGFloat(geometry.columns) * kittyCellWidth - offsetX),
                     height: max(0, CGFloat(geometry.rows) * kittyCellHeight - offsetY))
-                guard rect.width > 0, rect.height > 0 else { continue }
+                guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+                      rect.width.isFinite, rect.height.isFinite,
+                      rect.width > 0, rect.height > 0 else { continue }
                 context.saveGState()
                 context.clip(to: lineRect)
                 image.draw(in: rect)
@@ -4113,7 +4435,7 @@ extension TerminalView {
         let tick = Profiling.begin(.frameTick)
         defer { tick.end() }
         guard let viewState = captureFrameViewState() else { return }
-#if os(macOS) && canImport(MetalKit)
+#if canImport(MetalKit)
         if usesRenderLoop {
             publishFrameViewState(viewState)
             renderLoop?.signal()
@@ -4181,6 +4503,12 @@ extension TerminalView {
 #endif
         updateTextBlinkLifecycle(blinkRows: effects.blinkRows)
 
+        if let delay = effects.searchRetryDelay {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.frameDriver?.markDirty()
+            }
+        }
+
         if let changed = effects.rangeChanged {
             terminalDelegate?.rangeChanged(source: self, startY: changed.start,
                                            endY: changed.end)
@@ -4209,6 +4537,30 @@ extension TerminalView {
             terminalDelegate?.scrolled(source: self, position: effects.scrollPosition)
         }
         updateDebugDisplay()
+    }
+
+    /// Delivers `effects` on a later main-actor turn, filtering out state that
+    /// a newer frame or shutdown has superseded before the task runs.
+    func scheduleDeferredFrameSideEffects (_ effects: MainFrameEffects)
+    {
+        Task { @MainActor [weak self] in
+            guard let self, self.uiShutdownState == .active else { return }
+            var effects = effects
+            // Output can arrive, and a display-link frame can run, before this
+            // Task: report the current scroll position, and drop a size that a
+            // newer frame has already reported.
+            let (current, scrollPosition) = self.withTerminal {
+                (FrameTerminalSize(cols: $0.cols, rows: $0.rows), self.scrollPositionLocked())
+            }
+            effects.scrollPosition = scrollPosition
+            // Use the blink rows from the latest frame. The captured rows can
+            // stop a timer that a newer frame started, or start an old timer.
+            effects.blinkRows = self.publishedBlinkRows()
+            if let resized = effects.resizedTo, resized != current {
+                effects.resizedTo = nil
+            }
+            self.applyFrameSideEffects(effects)
+        }
     }
 
     /// Hands the prepared frame to whichever renderer is active.
@@ -4257,6 +4609,196 @@ extension TerminalView {
     }
 #endif
 
+#if canImport(MetalKit)
+    /// The running render loop, or nil. Safe from any thread.
+    ///
+    /// The loop is assigned on main but read from the parse thread as well, so
+    /// every access goes through `viewStateLock`.
+    func activeRenderLoop () -> RenderLoop? {
+        viewStateLock.lock()
+        let loop = renderLoopStorage
+        viewStateLock.unlock()
+        guard let loop, loop.isRunning else { return nil }
+        return loop
+    }
+
+    var renderLoop: RenderLoop? {
+        viewStateLock.lock()
+        defer { viewStateLock.unlock() }
+        return renderLoopStorage
+    }
+
+    /// True when frames are prepared and drawn on the render loop rather than
+    /// on the main thread.
+    ///
+    /// Only the layer surface can do this: `MTKView` draws from the view
+    /// system's display cycle, which is main-thread only (io-gaps.md G1, WO-F4).
+    var usesRenderLoop: Bool {
+        activeRenderLoop() != nil
+    }
+
+    /// Whether frames are being prepared and drawn on a render loop rather
+    /// than on the main thread.
+    ///
+    /// Public because a report that names the renderer must ask what actually
+    /// ran rather than re-derive it from the launch flags — the two drifted
+    /// apart the moment the default changed, and a mislabelled row is worse
+    /// than no row.
+    public var isUsingRenderLoop: Bool {
+        usesRenderLoop
+    }
+
+    func startRenderLoopIfNeeded () {
+        guard usesMetalLayerSurfaceSetting, metalView?.needsExternalDrawCall == true,
+              renderLoop == nil else {
+            return
+        }
+        let owner = renderOwner
+        let applyEffects: @MainActor @Sendable (MainFrameEffects) -> Void = { [weak self] effects in
+            guard let self else { return }
+            var effects = effects
+            // A resize applied at once on main can come after this frame
+            // resized the terminal, and it has reported the newer size.
+            // Do not report the older one after it.
+            if let resized = effects.resizedTo {
+                let current = self.withTerminal {
+                    FrameTerminalSize(cols: $0.cols, rows: $0.rows)
+                }
+                if resized != current {
+                    effects.resizedTo = nil
+                }
+            }
+            self.applyFrameSideEffects(effects)
+        }
+        let loop = RenderLoop {
+            guard let effects = owner.renderPublishedFrame() else { return }
+            Task { @MainActor in applyEffects(effects) }
+        }
+#if !os(macOS)
+        if frameDriver?.isVisibilitySuspended == true {
+            loop.pause()
+        }
+#endif
+        viewStateLock.lock()
+        renderLoopStorage = loop
+        viewStateLock.unlock()
+        loop.start()
+    }
+
+    /// Runs `body` on the main thread with no frame in flight.
+    ///
+    /// Use it for anything structural: replacing the surface, tearing the
+    /// renderer down, drawing a frame synchronously. Must not be called while
+    /// holding the terminal lock — see `RenderLoop.frameLock`.
+    func withRenderLoopSuspended<T> (_ body: () -> T) -> T {
+        guard let renderLoop, renderLoop.isRunning else { return body() }
+        renderLoop.frameLock.lock()
+        defer { renderLoop.frameLock.unlock() }
+        return body()
+    }
+
+#if !os(macOS)
+    /// Pauses the render loop and waits for the GPU while nothing can see the
+    /// terminal, and lets it draw again when something can. Runs before the
+    /// background notification returns: iOS terminates an app that submits
+    /// GPU work in the background.
+    func holdRenderLoop (while hidden: Bool) {
+        if hidden {
+            renderLoop?.pause()
+            if !renderOwner.waitForMetalIdle() {
+#if canImport(os)
+                os_log("SwiftTerm: Metal renderer remained busy while pausing for background",
+                       log: .default, type: .error)
+#endif
+            }
+        } else {
+            if let viewState = captureFrameViewState() {
+                publishFrameViewState(viewState)
+            }
+            renderLoop?.resume()
+        }
+    }
+#endif
+
+    func stopRenderLoop () {
+        viewStateLock.lock()
+        let loop = renderLoopStorage
+        renderLoopStorage = nil
+        viewStateLock.unlock()
+        loop?.invalidate()
+    }
+
+    /// The value `usesMetalLayerSurface` starts at. `SWIFTTERM_METAL_LAYER=0`
+    /// picks the `MTKView` surface at launch, the same way `--metal` picks the
+    /// renderer at launch — an initial value, not the switch itself.
+    static let defaultUsesMetalLayerSurface =
+        ProcessInfo.processInfo.environment["SWIFTTERM_METAL_LAYER"] != "0"
+
+    /// Whether the renderer draws into a `CAMetalLayer` this view owns, which
+    /// is what lets frames be prepared and drawn on a render loop instead of
+    /// the main thread (io-gaps.md G1).
+    ///
+    /// **On by default since WO-F5.** On the bidi flood the main-thread stall
+    /// p99 is 0.03–0.12 ms against 6.9–19.1 ms for `MTKView`, with throughput
+    /// and frame production unchanged.
+    ///
+    /// Settable at runtime, like ``setUseMetal(_:)``: setting it while Metal
+    /// is active rebuilds the surface in place, so a misbehaving frame can be
+    /// compared against the other surface without relaunching and losing
+    /// whatever provoked it.
+    public var usesMetalLayerSurface: Bool {
+        get { usesMetalLayerSurfaceSetting }
+        set { try? setUsesMetalLayerSurface(newValue) }
+    }
+
+    /// Selects the Metal surface, rebuilding it if Metal is already running.
+    ///
+    /// Throws for the same reasons ``setUseMetal(_:)`` does — the rebuild can
+    /// fail to create a device, renderer or shader library — in which case the
+    /// view falls back to Core Graphics rather than keeping a dead surface.
+    public func setUsesMetalLayerSurface(_ enabled: Bool) throws {
+        guard usesMetalLayerSurfaceSetting != enabled else { return }
+        usesMetalLayerSurfaceSetting = enabled
+        // Not running Metal: the choice applies the next time it starts.
+        guard useMetalRenderer else { return }
+        try updateMetalRenderer(enabled: false)
+        try updateMetalRenderer(enabled: true)
+    }
+
+    /// Connects a surface to its renderer.
+    ///
+    /// The two surfaces are driven differently, and this is the only place
+    /// that difference lives: `MTKView` calls its delegate from the view
+    /// system's display cycle, while the layer surface has no delegate and
+    /// asks us for a frame through a closure — which is what lets a render
+    /// loop take over in WO-F4.
+    func bindSurface(_ surface: any MetalRenderTarget) -> MetalMainActorDrawDelegate? {
+        if let mtkView = surface as? MTKView {
+            let delegate = MetalMainActorDrawDelegate(terminalView: self,
+                                                       renderOwner: renderOwner)
+            mtkView.delegate = delegate
+            return delegate
+        } else if let layerView = surface as? TerminalMetalLayerView {
+            let frameSignal = frameDriver.signal
+            layerView.onNeedsDisplay = {
+                // Marking dirty, not rendering: the surface asks for a frame
+                // from the layout pass, and the render loop is what turns
+                // that into a draw on the next tick.
+                frameSignal.markDirty()
+            }
+        }
+        return nil
+    }
+
+    func unbindSurface(_ surface: (any MetalRenderTarget)?) {
+        if let mtkView = surface as? MTKView {
+            mtkView.delegate = nil
+        } else if let layerView = surface as? TerminalMetalLayerView {
+            layerView.onNeedsDisplay = nil
+        }
+    }
+#endif
+
     func updateCursorPosition()
     {
         guard let viewState = captureFrameViewState() else { return }
@@ -4287,23 +4829,84 @@ extension TerminalView {
         } else if cursor.hidden && caretView.superview == self {
             caretView.removeFromSuperview()
         }
-        let doublePosition = cursor.renderMode == .single ? 1.0 : 2.0
-        #if os(iOS) || os(visionOS)
-        let offset = cellDimension.height * CGFloat(cursor.absoluteRow)
-        let lineOrigin = CGPoint(x: 0, y: offset)
-        #else
-        let offset = cellDimension.height * CGFloat(cursor.screenRow + 1)
-        let lineOrigin = CGPoint(x: 0, y: frame.height - offset)
-        #endif
-        caretView.frame.origin = CGPoint(
-            x: lineOrigin.x + cellDimension.width * doublePosition * CGFloat(cursor.visualCol),
-            y: lineOrigin.y)
-        caretView.frame.size.width = cellDimension.width * doublePosition *
-            CGFloat(cursor.columnWidth)
+        let rect = caretRect(screenRow: cursor.screenRow, absoluteRow: cursor.absoluteRow,
+                             visualCol: cursor.visualCol, columnWidth: cursor.columnWidth,
+                             renderMode: cursor.renderMode)
+        caretView.frame.origin = rect.origin
+        caretView.frame.size.width = rect.width
         caretView.powerlineRenderMode = cursor.renderMode
         caretView.setText(cursor.renderData)
     }
     
+    /// The caret rectangle, in view coordinates, for a cursor at these cells.
+    /// The height is one cell; `caretView` gets its height from `updateCaretView`.
+    func caretRect (screenRow: Int, absoluteRow: Int, visualCol: Int, columnWidth: Int,
+                    renderMode: BufferLine.RenderLineMode) -> CGRect
+    {
+        let doublePosition = renderMode == .single ? 1.0 : 2.0
+        #if os(iOS) || os(visionOS)
+        let y = cellDimension.height * CGFloat(absoluteRow)
+        #else
+        let y = frame.height - cellDimension.height * CGFloat(screenRow + 1)
+        #endif
+        return CGRect(x: cellDimension.width * doublePosition * CGFloat(visualCol),
+                      y: y,
+                      width: cellDimension.width * doublePosition * CGFloat(columnWidth),
+                      height: cellDimension.height)
+    }
+
+#if canImport(MetalKit)
+    /// Calculates the caret rectangle, in view coordinates, from the terminal's
+    /// live cursor. Use it only when Metal draws the cursor: Metal does not
+    /// move `caretView`.
+    ///
+    /// On macOS, when the cursor is not on a visible row (the user scrolled
+    /// back), the rectangle goes on the nearest visible row, at the cursor
+    /// column. On iOS and visionOS, the view is a scroll view and `caretRect`
+    /// calculates y from the absolute row. Thus the rectangle stays at the
+    /// cursor row in the content.
+    ///
+    /// The terminal lock is not reentrant. When the calling thread holds the
+    /// lock (for example in a delegate callback), this function reads the
+    /// terminal directly. It cannot then enter the render owner, so it uses
+    /// the logical column also on a BiDi row.
+    ///
+    /// This function does not do a BiDi layout under the terminal lock. It
+    /// gets the visual column from the BiDi layout of the last render
+    /// snapshot, after it releases the lock.
+    func liveCaretRect () -> CGRect?
+    {
+        let lockHeld = terminal.terminalLock.isLockedByCurrentThread
+        let read = { (terminal: Terminal) -> (screenRow: Int, absoluteRow: Int, logicalCol: Int,
+                                               columnWidth: Int, renderMode: BufferLine.RenderLineMode,
+                                               onScreen: Bool)? in
+            let buffer = terminal.displayBuffer
+            let absoluteRow = buffer.yBase + buffer.y
+            guard terminal.rows > 0, absoluteRow >= 0, absoluteRow < buffer.lines.count else {
+                return nil
+            }
+            let screenRow = absoluteRow - buffer.yDisp
+            let onScreen = screenRow >= 0 && screenRow < terminal.rows
+            let line = buffer.lines[absoluteRow]
+            // The same cell that the render snapshot uses for its cursor.
+            let logicalCol = line.count > 0 ? max(0, min(buffer.x, line.count - 1)) : buffer.x
+            let width = line.count > 0 ? max(1, Int(line.packedView(at: logicalCol).width)) : 1
+            return (min(max(screenRow, 0), terminal.rows - 1), absoluteRow, logicalCol,
+                    width, line.renderMode, onScreen)
+        }
+        guard let cursor = lockHeld ? read(terminal) : withTerminal(read) else { return nil }
+        var visualCol = cursor.logicalCol
+        if !lockHeld, cursor.onScreen,
+           let column = renderOwner.snapshotVisualColumn(absoluteRow: cursor.absoluteRow,
+                                                         logicalColumn: cursor.logicalCol) {
+            visualCol = column
+        }
+        return caretRect(screenRow: cursor.screenRow, absoluteRow: cursor.absoluteRow,
+                         visualCol: visualCol, columnWidth: cursor.columnWidth,
+                         renderMode: cursor.renderMode)
+    }
+#endif
+
     /// Queues a frame without waiting for the next display-link callback.
     func updateDisplay ()
     {
@@ -4354,7 +4957,7 @@ extension TerminalView {
     /// each tick carried the 6 ms draw.
     func requestImmediateFrame ()
     {
-#if os(macOS) && canImport(MetalKit)
+#if canImport(MetalKit)
         // Not while nothing can see the terminal: signalling the loop bypasses
         // the display link, which is where the occlusion pause lives, so this
         // is the one path that could keep a render thread drawing into an
@@ -4499,8 +5102,6 @@ extension TerminalView {
             result.metalRowsRebuilt = counters.rowsRebuilt
             result.atlasInvalidationBuildAttempts = counters.atlasInvalidationBuildAttempts
         }
-#endif
-#if os(macOS) && canImport(MetalKit)
         if let loopCounters = renderLoop?.currentCounters {
             result.renderLoopFrames = loopCounters.frames
             result.renderLoopCoalesced = loopCounters.coalesced
@@ -4516,8 +5117,6 @@ extension TerminalView {
         frameDriver?.resetCounters()
 #if canImport(MetalKit)
         renderOwner.resetMetalCounters()
-#endif
-#if os(macOS) && canImport(MetalKit)
         renderLoop?.resetCounters()
 #endif
     }
@@ -4531,6 +5130,7 @@ extension TerminalView {
             diagnostics.bytesFed += count
             diagnostics.batches += 1
         }
+        outputGeneration.withLock { $0 &+= 1 }
     }
 
     func setupFrameDriver () {
@@ -4541,9 +5141,16 @@ extension TerminalView {
         driver.onViewUpdate = { [weak self] in
             self?.applyPendingViewUpdates()
         }
+        if driver.isVisibilitySuspended {
+            renderOwner.setTerminalVisibility(.notVisible)
+        }
         driver.onVisibilityChanged = { [weak self] visible in
-            self?.renderOwner.setTerminalVisibility(
+            guard let self else { return }
+            self.renderOwner.setTerminalVisibility(
                 visible ? .potentiallyVisible : .notVisible)
+#if canImport(MetalKit) && !os(macOS)
+            self.holdRenderLoop(while: !visible)
+#endif
         }
         frameDriver = driver
     }
@@ -4831,6 +5438,11 @@ extension TerminalView {
     public func programStatusProcessExited() {
         withTerminal { $0.programStatusProcessExited() }
     }
+
+    /// Empties both pointer-shape stacks after a remote or child process exits.
+    public func resetMousePointerShapes() {
+        withTerminal { $0.resetMousePointerShapes() }
+    }
          
     /**
      * Triggers a resize of the underlying terminal to the desired columsn and rows
@@ -4845,6 +5457,8 @@ extension TerminalView {
                 cellWidth: cellPixels.width,
                 cellHeight: cellPixels.height)
             terminal.softReset()
+            // Search positions and highlight ranges are for the old layout.
+            search?.invalidate()
         }
         terminalDelegate?.sizeChanged(source: self, newCols: cols, newRows: rows)
         updateScroller()
@@ -5032,6 +5646,14 @@ extension TerminalView {
     }
     
     public nonisolated func createImageFromBitmap(source: Terminal, bytes: inout [UInt8], width: Int, height: Int) {
+        guard width > 0, height > 0 else {
+            return
+        }
+        let (bytesPerRow, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        let (totalBytes, totalOverflow) = bytesPerRow.multipliedReportingOverflow(by: height)
+        guard !rowOverflow, !totalOverflow, bytes.count >= totalBytes else {
+            return
+        }
         let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo: CGBitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
         let pixelData = NSData(bytes: bytes, length: bytes.count)
@@ -5040,7 +5662,7 @@ extension TerminalView {
         }
         guard let cgimage: CGImage = CGImage(
                 width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-                bytesPerRow: width * 4, space: rgbColorSpace, bitmapInfo: bitmapInfo,
+                bytesPerRow: bytesPerRow, space: rgbColorSpace, bitmapInfo: bitmapInfo,
                 provider: providerRef, decode: nil, shouldInterpolate: true,
                 intent: .defaultIntent) else {
             return
@@ -5067,10 +5689,295 @@ extension TerminalView {
         let terminalPixels = CGFloat(columns) * cellWidth * imageScale
         return CGFloat(imageWidth) > terminalPixels ? .percent(100) : .auto
     }
-   
+
+    /// ImageIO formats that support subsampled decoding without allocating the
+    /// full uncompressed pixel buffer first.
+    private nonisolated static let subsampledRasterImageTypes: Set<String> = [
+        "public.jpeg",
+        "public.heic",
+        "public.heif",
+    ]
+
+    /// Draws a lazy ImageIO `CGImage` once into an RGBA bitmap so `insertImage`
+    /// does not re-decode the source container on every stripe.
+    private nonisolated static func rasterizeInlineCGImage(_ image: CGImage) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        let (bytesPerRow, overflow) = width.multipliedReportingOverflow(by: 4)
+        guard width > 0, height > 0, !overflow,
+              let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return nil
+        }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
+    }
+
+    /// Scans JPEG markers up to the first start-of-frame or scan header and
+    /// returns `true` when the bitstream uses progressive encoding (SOF2/6/10/14).
+    nonisolated static func isProgressiveJpegData(_ data: Data) -> Bool {
+        guard data.count >= 4 else { return false }
+        return data.withUnsafeBytes { raw in
+            guard let bytes = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return false
+            }
+            let count = raw.count
+            guard bytes[0] == 0xFF, bytes[1] == 0xD8 else { return false }
+            var i = 2
+            while i + 1 < count {
+                if bytes[i] != 0xFF {
+                    return false
+                }
+                while i < count && bytes[i] == 0xFF {
+                    i += 1
+                }
+                guard i < count else { return false }
+                let marker = bytes[i]
+                i += 1
+                switch marker {
+                case 0xC2, 0xC6, 0xCA, 0xCE:
+                    return true
+                case 0xC0, 0xC1, 0xC3, 0xC5, 0xC7, 0xC9, 0xCB, 0xCD, 0xCF, 0xDA, 0xD9:
+                    return false
+                case 0x01, 0xD0...0xD8:
+                    continue
+                default:
+                    guard i + 1 < count else { return false }
+                    let segmentLength = (Int(bytes[i]) << 8) | Int(bytes[i + 1])
+                    guard segmentLength >= 2, i + segmentLength <= count else { return false }
+                    i += segmentLength
+                }
+            }
+            return false
+        }
+    }
+
+    #if canImport(ImageIO)
+    /// Returns `true` when JFIF metadata or JPEG SOF markers indicate
+    /// progressive encoding, which causes ImageIO to decode the full image on
+    /// each crop.
+    private nonisolated static func isProgressiveJpeg(data: Data, props: [CFString: Any]) -> Bool {
+        if let jfif = props[kCGImagePropertyJFIFDictionary] as? [CFString: Any],
+           (jfif[kCGImagePropertyJFIFIsProgressive] as? NSNumber)?.boolValue == true {
+            return true
+        }
+        return Self.isProgressiveJpegData(data)
+    }
+    #endif
+
+    /// Selects the smallest power-of-two divisor (2, 4, or 8) whose reduced
+    /// dimensions fit within `maximumDecodedBytes`, and returns
+    /// `max(1, max(width, height) / divisor)` as the thumbnail pixel cap.
+    /// Setting `kCGImageSourceThumbnailMaxPixelSize` at or below `longSide / 2`
+    /// lets ImageIO decode at a reduced resolution instead of decoding the full
+    /// source image first. Divisor 2 handles almost all inputs within the 4x
+    /// source ceiling; 4 and 8 cover odd-dimension rounding and narrow strips.
+    nonisolated static func subsampledInlineDecodePlan(
+        width: Int,
+        height: Int,
+        bytesPerPixel: Int,
+        maximumDecodedBytes: Int
+    ) -> (divisor: Int, maxPixelSize: Int)? {
+        guard width > 0, height > 0, bytesPerPixel > 0, maximumDecodedBytes > 0 else {
+            return nil
+        }
+        let longSide = max(width, height)
+        for divisor in [2, 4, 8] {
+            let subWidth = (width + divisor - 1) / divisor
+            let subHeight = (height + divisor - 1) / divisor
+            let (pixels, pOverflow) = Int64(subWidth).multipliedReportingOverflow(by: Int64(subHeight))
+            let (bytes, bOverflow) = pixels.multipliedReportingOverflow(by: Int64(bytesPerPixel))
+            if !pOverflow && !bOverflow && bytes > 0 && bytes <= Int64(maximumDecodedBytes) {
+                return (divisor, max(1, longSide / divisor))
+            }
+        }
+        return nil
+    }
+
+    /// Computes the maximum estimated source decoded byte size before ImageIO
+    /// decoding or subsampled downsampling.
+    nonisolated static func inlineImageSourceByteCeiling(
+        forType type: String,
+        limits: InlineImageConfiguration
+    ) -> Int64 {
+        let canDownsample = limits.downsampleOversizedImages && Self.subsampledRasterImageTypes.contains(type)
+        if canDownsample {
+            let (quadBytes, quadOverflow) = Int64(limits.maximumDecodedBytes).multipliedReportingOverflow(by: 4)
+            let cappedQuad = min(Int64(400 * 1024 * 1024), quadOverflow ? Int64.max : quadBytes)
+            return max(Int64(limits.maximumDecodedBytes), cappedQuad)
+        } else {
+            return Int64(limits.maximumDecodedBytes)
+        }
+    }
+
+    /// Decodes an untrusted inline image payload through ImageIO using
+    /// `Terminal.allowedRasterImageTypes` and the pixel and byte limits in
+    /// `terminal.options.inlineImages`. This method rejects vector formats,
+    /// document formats, and oversized images before it allocates a bitmap.
+    /// When `downsampleOversizedImages` is `true`, it downsamples JPEG and
+    /// HEIC/HEIF images whose full decoded size exceeds `maximumDecodedBytes`
+    /// while their dimensions stay within `maximumPixelDimension`. It honors
+    /// embedded EXIF orientation and DPI metadata on both macOS and iOS.
+    nonisolated static func decodeInlineImage(data: Data, terminal: Terminal) -> TTImage? {
+        let limits = terminal.options.inlineImages
+        guard !data.isEmpty,
+              limits.maximumPixelDimension > 0,
+              limits.maximumDecodedBytes > 0 else {
+            return nil
+        }
+        #if canImport(ImageIO)
+        let pngSignature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
+        if data.starts(with: pngSignature),
+           !terminal.validateKittyPNGHeader(
+                data,
+                maxDimension: limits.maximumPixelDimension,
+                maxPixelBytes: limits.maximumDecodedBytes) {
+            return nil
+        }
+        let imageOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, imageOptions),
+              let type = CGImageSourceGetType(source) as String?,
+              Terminal.allowedRasterImageTypes.contains(type),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, imageOptions) as? [CFString: Any],
+              let pixelWidth = props[kCGImagePropertyPixelWidth] as? Int,
+              let pixelHeight = props[kCGImagePropertyPixelHeight] as? Int,
+              pixelWidth > 0,
+              pixelHeight > 0,
+              pixelWidth <= limits.maximumPixelDimension,
+              pixelHeight <= limits.maximumPixelDimension,
+              let bytesPerPixel = Terminal.estimatedDecodedBytesPerPixel(from: props) else {
+            return nil
+        }
+        let (pixelCount, pixelOverflow) = Int64(pixelWidth).multipliedReportingOverflow(by: Int64(pixelHeight))
+        let (fullDecodedBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: Int64(bytesPerPixel))
+        guard !pixelOverflow, !byteOverflow, fullDecodedBytes > 0 else {
+            return nil
+        }
+
+        let sourceByteCeiling = Self.inlineImageSourceByteCeiling(forType: type, limits: limits)
+        guard fullDecodedBytes <= sourceByteCeiling else {
+            return nil
+        }
+
+        func decodedImageFitsBudget(_ image: CGImage) -> Bool {
+            let decodedBpp = max(4, (image.bitsPerPixel + 7) / 8)
+            let (pixels, pOverflow) = Int64(image.width).multipliedReportingOverflow(by: Int64(image.height))
+            let (bytes, bOverflow) = pixels.multipliedReportingOverflow(by: Int64(decodedBpp))
+            return !pOverflow && !bOverflow && bytes > 0 && bytes <= Int64(limits.maximumDecodedBytes)
+        }
+
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
+        let swapsAxes = orientation >= 5 && orientation <= 8
+        let needsDownsample = fullDecodedBytes > Int64(limits.maximumDecodedBytes)
+        let needsTransform = orientation != 1
+
+        let cgImage: CGImage
+        if !needsDownsample && !needsTransform {
+            guard let decoded = CGImageSourceCreateImageAtIndex(source, 0, imageOptions),
+                  decoded.width == pixelWidth,
+                  decoded.height == pixelHeight,
+                  decodedImageFitsBudget(decoded) else {
+                return nil
+            }
+            let isProgressiveJpeg = type == "public.jpeg" && Self.isProgressiveJpeg(data: data, props: props)
+            if type == "public.jpeg" && !isProgressiveJpeg {
+                cgImage = decoded
+            } else {
+                cgImage = Self.rasterizeInlineCGImage(decoded) ?? decoded
+            }
+        } else {
+            let maxPixelSize: Int
+            if needsDownsample {
+                guard let plan = Self.subsampledInlineDecodePlan(
+                    width: pixelWidth,
+                    height: pixelHeight,
+                    bytesPerPixel: bytesPerPixel,
+                    maximumDecodedBytes: limits.maximumDecodedBytes) else {
+                    return nil
+                }
+                maxPixelSize = plan.maxPixelSize
+            } else {
+                maxPixelSize = max(pixelWidth, pixelHeight)
+            }
+
+            func makeThumbnail(maxPixels: Int) -> CGImage? {
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: false,
+                    kCGImageSourceShouldCache: false,
+                ]
+                return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            }
+
+            guard let firstThumb = makeThumbnail(maxPixels: maxPixelSize),
+                  firstThumb.width > 0,
+                  firstThumb.height > 0 else {
+                return nil
+            }
+            let selectedThumb: CGImage
+            if decodedImageFitsBudget(firstThumb) {
+                selectedThumb = firstThumb
+            } else if needsDownsample {
+                let actualBpp = max(4, (firstThumb.bitsPerPixel + 7) / 8)
+                let actualBytes = Double(firstThumb.width) * Double(firstThumb.height) * Double(actualBpp)
+                let shrink = sqrt(Double(limits.maximumDecodedBytes) / actualBytes)
+                let longSide = max(firstThumb.width, firstThumb.height)
+                let retryMaxPixels = max(1, min(maxPixelSize - 1, Int(floor(Double(longSide) * shrink)) - 1))
+                guard retryMaxPixels < maxPixelSize,
+                      let retryThumb = makeThumbnail(maxPixels: retryMaxPixels),
+                      retryThumb.width > 0,
+                      retryThumb.height > 0,
+                      decodedImageFitsBudget(retryThumb) else {
+                    return nil
+                }
+                selectedThumb = retryThumb
+            } else {
+                return nil
+            }
+            cgImage = selectedThumb
+        }
+
+        func validDpi(_ key: CFString) -> CGFloat {
+            guard let raw = (props[key] as? NSNumber)?.doubleValue,
+                  raw.isFinite, raw >= 1.0, raw <= 72_000.0 else {
+                return 72.0
+            }
+            return CGFloat(raw)
+        }
+        let rawDpiWidth = validDpi(kCGImagePropertyDPIWidth)
+        let rawDpiHeight = validDpi(kCGImagePropertyDPIHeight)
+        let orientedPixelWidth = swapsAxes ? pixelHeight : pixelWidth
+        let orientedPixelHeight = swapsAxes ? pixelWidth : pixelHeight
+        let orientedDpiWidth = swapsAxes ? rawDpiHeight : rawDpiWidth
+        let orientedDpiHeight = swapsAxes ? rawDpiWidth : rawDpiHeight
+        let pointWidth = CGFloat(orientedPixelWidth) * 72.0 / orientedDpiWidth
+        let pointHeight = CGFloat(orientedPixelHeight) * 72.0 / orientedDpiHeight
+        guard pointWidth.isFinite, pointHeight.isFinite, pointWidth > 0, pointHeight > 0 else {
+            return nil
+        }
+        #if os(iOS) || os(visionOS)
+        let imageScale = CGFloat(cgImage.width) / pointWidth
+        let validScale = (imageScale.isFinite && imageScale > 0) ? imageScale : 1.0
+        return UIImage(cgImage: cgImage, scale: validScale, orientation: .up)
+        #else
+        return NSImage(cgImage: cgImage, size: CGSize(width: pointWidth, height: pointHeight))
+        #endif
+        #else
+        return nil
+        #endif
+    }
+
     public nonisolated func createImage (source: Terminal, data: Data, width widthRequest: ImageSizeRequest, height heightRequest: ImageSizeRequest, preserveAspectRatio: Bool)
     {
-        guard let img = TTImage(data: data) else {
+        guard let img = Self.decodeInlineImage(data: data, terminal: source) else {
             return
         }
         insertImage(img, terminal: source,
@@ -5088,13 +5995,23 @@ extension TerminalView {
                                   height heightRequest: ImageSizeRequest,
                                   preserveAspectRatio: Bool)
     {
-        guard let metrics = cachedImageMetricsValue() else {
+        let limits = terminal.options.inlineImages
+        guard limits.maximumDisplayDimension > 0,
+              limits.maximumDisplayRows > 0,
+              let metrics = cachedImageMetricsValue() else {
             return
         }
         let cellSize = metrics.cellSize
+        let displayScale = metrics.imageScale
+        guard image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0,
+              cellSize.width.isFinite, cellSize.height.isFinite,
+              cellSize.width > 0, cellSize.height > 0,
+              displayScale.isFinite, displayScale > 0 else {
+            return
+        }
         let buffer = terminal.buffer
         var img = image
-        let displayScale = metrics.imageScale
         
         // Converts a size request in a single dimension into an absolute pixel value, where
         // the `dim` is the request, `regionSize` is the available view space, and `imageSize` is
@@ -5112,26 +6029,15 @@ extension TerminalView {
             }
         }
 
-        let widthImageSize: CGFloat
-        let heightImageSize: CGFloat
-        switch widthRequest {
-        case .auto:
-            widthImageSize = img.size.width
-        default:
-            widthImageSize = img.size.width
-        }
-        switch heightRequest {
-        case .auto:
-            heightImageSize = img.size.height
-        default:
-            heightImageSize = img.size.height
-        }
+        let widthImageSize = img.size.width
+        let heightImageSize = img.size.height
 
         let terminalRegion = CGSize(width: CGFloat(terminal.cols) * cellSize.width,
                                     height: CGFloat(terminal.rows) * cellSize.height)
         var width = getPixels (fromDim: widthRequest, regionSize: terminalRegion.width, imageSize: widthImageSize, cellSize: cellSize.width)
         var height = getPixels (fromDim: heightRequest, regionSize: terminalRegion.height, imageSize: heightImageSize, cellSize: cellSize.height)
         
+        var needsScale = false
         if preserveAspectRatio {
             switch (widthRequest, heightRequest) {
             case (.auto, .auto):
@@ -5141,13 +6047,62 @@ extension TerminalView {
             case (.auto, _):
                 width = (height * img.size.width) / img.size.height
             case (_, _):
-                img = scale (image: img, size: CGSize (width: width, height: height))
+                needsScale = true
             }
         }
-        
-        let rows = Int (ceil (height/cellSize.height))
+
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else {
+            return
+        }
+
+        let maxDisplay = CGFloat(limits.maximumDisplayDimension)
+        if width > maxDisplay || height > maxDisplay {
+            if preserveAspectRatio {
+                let factor = min(maxDisplay / width, maxDisplay / height)
+                width *= factor
+                height *= factor
+            } else {
+                width = min(width, maxDisplay)
+                height = min(height, maxDisplay)
+            }
+        }
+        let maxHeightForRows = CGFloat(limits.maximumDisplayRows) * cellSize.height
+        if height > maxHeightForRows {
+            if preserveAspectRatio {
+                let factor = maxHeightForRows / height
+                width *= factor
+                height = maxHeightForRows
+            } else {
+                height = maxHeightForRows
+            }
+        }
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else {
+            return
+        }
+
+        let rowsDouble = ceil (height / cellSize.height)
+        guard rowsDouble.isFinite,
+              rowsDouble >= 1 else {
+            return
+        }
+        let rows = min(limits.maximumDisplayRows, Int(rowsDouble))
+
+        if needsScale {
+            img = scale (image: img, size: CGSize (width: width, height: height))
+            guard img.size.width.isFinite, img.size.height.isFinite,
+                  img.size.width > 0, img.size.height > 0 else {
+                return
+            }
+        }
+
+        let heightRatio = img.size.height / height
+        guard heightRatio.isFinite, heightRatio > 0 else {
+            return
+        }
         
         let stripeSize = CGSize (width: width, height: cellSize.height)
+        let stripePixelWidth = max(1, Int(stripeSize.width.rounded(.up)))
+        let stripePixelHeight = max(1, Int(cellSize.height.rounded(.up)))
         var didScroll = false
         #if os(iOS) || os(visionOS)
         var srcY: CGFloat = 0
@@ -5155,7 +6110,6 @@ extension TerminalView {
         var srcY: CGFloat = img.size.height
         #endif
         
-        let heightRatio = img.size.height/height
         for _ in 0..<rows {
             #if os(macOS)
             srcY -= cellSize.height * heightRatio
@@ -5167,7 +6121,7 @@ extension TerminalView {
             srcY += cellSize.height * heightRatio
             #endif
             
-            let attachedImage = AppleImage (image: stripe, width: Int (stripeSize.width), height: Int (cellSize.height), onCol: terminal.buffer.x)
+            let attachedImage = AppleImage (image: stripe, width: stripePixelWidth, height: stripePixelHeight, onCol: terminal.buffer.x)
             buffer.attachImage(attachedImage, toLineAt: buffer.y+buffer.yBase)
 
             terminal.updateRange (buffer.y)
@@ -5218,6 +6172,43 @@ extension TerminalView {
         }
     }
     
+    /// Records the selection at the start of a user gesture.
+    func beginUserSelectionGesture () {
+        guard terminal != nil else { return }
+        selectionRevisionAtGestureStart = withTerminal { _ in selection.revision }
+    }
+
+    /// Reports the selection as finished if it changed after
+    /// ``beginUserSelectionGesture()``. A second call with no new gesture
+    /// does nothing.
+    func endUserSelectionGesture () {
+        guard terminal != nil else { return }
+        let revision = withTerminal { _ in selection.revision }
+        guard revision != selectionRevisionAtGestureStart else { return }
+        selectionRevisionAtGestureStart = revision
+        userSelectionFinished ()
+    }
+
+    /// Runs a user gesture that completes in one step, such as a tap or a
+    /// menu command, and reports the selection if the gesture changed it.
+    func userSelectionGesture (_ body: () -> Void) {
+        beginUserSelectionGesture ()
+        body ()
+        endUserSelectionGesture ()
+    }
+
+    /// Notifies the delegate, then copies the text as ``copyOnSelect`` specifies.
+    /// Does nothing when no range is selected.
+    private func userSelectionFinished () {
+        guard withTerminal({ _ in selection.active && selection.hasSelectionRange }) else { return }
+        terminalDelegate?.selectionFinished (source: self)
+        // Read the text after the delegate call, because the host can change
+        // or clear the selection there. Build it only when it is necessary.
+        guard copyOnSelect != .off, let text = getSelection (),
+              !text.allSatisfy(\.isWhitespace) else { return }
+        writeCopyOnSelectText (text)
+    }
+
     /// Selects the entire buffer
     public func selectAll () {
         withTerminal { _ in
@@ -5229,6 +6220,44 @@ extension TerminalView {
     public func selectNone () {
         withTerminal { _ in
             selection.selectNone()
+        }
+    }
+
+    /// Sets the selection to the given buffer positions, scrollback included.
+    ///
+    /// A host can use this to highlight a region without a drag gesture, for
+    /// example the cells of a search match. The selection looks and copies
+    /// the same as one the user made. The end is exclusive, except that an
+    /// end in the last column includes that column. Positions outside the
+    /// buffer are clamped to it.
+    public func setSelectionRange(start: Position, end: Position) {
+        withTerminal { _ in
+            selection.setSelection(start: start, end: end)
+        }
+    }
+
+    /// Selects the output of one OSC 133 command, as whole rows.
+    ///
+    /// The selection is a row selection, as a triple-click makes: the copy
+    /// includes the last column, and Shift-click extends it by whole rows.
+    /// The search and the selection occur in one hold of the terminal lock,
+    /// so output that arrives during the call cannot move the rows. The rows
+    /// are the ones ``semanticCommandOutputRows(forPromptAt:)`` returns.
+    ///
+    /// - Parameter promptRow: A buffer row that opens a primary prompt. When
+    ///   nil, the newest command that has output is used.
+    /// - Returns: true when the output is selected. false when there is no
+    ///   such output, or while the alternate buffer is shown. The current
+    ///   selection does not change.
+    @discardableResult
+    public func selectSemanticCommandOutput(forPromptAt promptRow: Int? = nil) -> Bool {
+        withTerminal { terminal in
+            guard !terminal.isCurrentBufferAlternate,
+                  let rows = terminal.buffer.semanticCommandOutputRows(forPromptAt: promptRow) else {
+                return false
+            }
+            selection.select(rows: rows)
+            return true
         }
     }
 
@@ -5382,6 +6411,12 @@ extension TerminalViewDelegate {
         request: KittyClipboardPermissionRequest
     ) -> KittyClipboardPermissionResult {
         .deny
+    }
+
+    public func progressReport(source: TerminalView, report: Terminal.ProgressReport) {
+    }
+
+    public func notification(source: TerminalView, title: String, body: String) {
     }
 }
 

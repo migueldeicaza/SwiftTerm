@@ -16,6 +16,16 @@ import UIKit
 struct GlyphKey: Hashable {
     let rasterFontToken: UInt32
     let glyph: CGGlyph
+    /// True only when macOS font smoothing is enabled and this glyph is drawn
+    /// dark-on-light; false otherwise so both polarities coexist in the atlas
+    /// without flushing on selections, inverse video, or visual bells.
+    let darkOnLight: Bool
+
+    init(rasterFontToken: UInt32, glyph: CGGlyph, darkOnLight: Bool = false) {
+        self.rasterFontToken = rasterFontToken
+        self.glyph = glyph
+        self.darkOnLight = darkOnLight
+    }
 }
 
 private struct CoreTextFontIdentity: Hashable {
@@ -492,23 +502,36 @@ struct RowCacheInputs {
     /// The selected columns, from the row's buffer position.
     var selection: Range<Int>?
     /// The hovered link's columns, in the hover highlight modes.
-    var link: Range<Int>?
+    var link: [Range<Int>]
+    /// The columns of the search matches, for "highlight all matches".
+    var searchMatches: [Range<Int>]
     var images: [SnapshotImage]
     var hasBidiLayout: Bool
 
+    private static func linkRanges(forRow absoluteRow: Int,
+                                   in ranges: [Terminal.LinkMatch.RowRange]?) -> [Range<Int>] {
+        guard let ranges else { return [] }
+        var result: [Range<Int>] = []
+        for item in ranges where item.row == absoluteRow {
+            result.append(item.range)
+        }
+        return result
+    }
+
     init(row: TerminalSnapshot.Row, absoluteRow: Int, context: SnapshotRenderContext) {
         selection = context.selection.columns(forRow: absoluteRow)
+        searchMatches = context.searchMatchColumns(forRow: absoluteRow)
         switch context.linkHighlightMode {
         case .always, .alwaysWithModifier:
             // Decided by the cells' own link payloads and the modifier, which
             // is part of the signature.
-            link = nil
+            link = []
         case .hover:
-            link = context.linkHighlightRange?.first(where: { $0.row == absoluteRow })?.range
+            link = Self.linkRanges(forRow: absoluteRow, in: context.linkHighlightRange)
         case .hoverWithModifier:
             link = context.commandActive
-                ? context.linkHighlightRange?.first(where: { $0.row == absoluteRow })?.range
-                : nil
+                ? Self.linkRanges(forRow: absoluteRow, in: context.linkHighlightRange)
+                : []
         }
         images = row.images
         hasBidiLayout = row.bidiLayout != nil
@@ -516,6 +539,7 @@ struct RowCacheInputs {
 
     func matches(_ other: RowCacheInputs) -> Bool {
         selection == other.selection && link == other.link &&
+            searchMatches == other.searchMatches &&
             hasBidiLayout == other.hasBidiLayout &&
             images.count == other.images.count &&
             zip(images, other.images).allSatisfy { $0.hasSameValue(as: $1) }
@@ -645,6 +669,7 @@ struct CacheSignature: Hashable {
     let cols: Int
     let fontName: String
     let fontSize: Double
+    let fontCascadeSignature: UInt64
     let isAltBuffer: Bool
     let kittyStamp: KittyCacheStamp
     let bidiHostPolicy: BidiHostPolicy
@@ -657,6 +682,7 @@ struct CacheSignature: Hashable {
     let linkModifierActive: Bool
     let customBlockGlyphs: Bool
     let antiAliasCustomBlockGlyphs: Bool
+    let fontSmoothing: Bool
     let imageScale: Double
 }
 
@@ -1054,9 +1080,11 @@ final class MetalTerminalRenderer {
     private let commandQueue: MTLCommandQueue
     private let textPipeline: MTLRenderPipelineState
     private let textGrayPipeline: MTLRenderPipelineState
+    private let textGrayLinearPipeline: MTLRenderPipelineState
     private let colorPipeline: MTLRenderPipelineState
     private let cellTextPipeline: MTLRenderPipelineState
     private let cellTextGrayPipeline: MTLRenderPipelineState
+    private let cellTextGrayLinearPipeline: MTLRenderPipelineState
     private let cellColorPipeline: MTLRenderPipelineState
     /// Cell backgrounds that replace the pass clear instead of blending over
     /// it; see `SnapshotRenderContext.translucentCellBackgroundAlpha`.
@@ -1070,6 +1098,10 @@ final class MetalTerminalRenderer {
     private let rasterizer = CoreTextGlyphRasterizer()
     private let glyphBitmapResultCache = GlyphBitmapResultCache()
     private let rasterFontRegistry = RasterFontRegistry()
+    /// Whether a raster font can hold colour glyphs, by raster font token.
+    /// Tokens are never rebound, so an entry stays true for its token; the
+    /// table is emptied with the registry only to bound it.
+    private var colorCapableRasterFonts: [UInt32: Bool] = [:]
     private let glyphMetricsCache = GlyphMetricsCache()
     private let colorSIMDCache = MetalColorSIMDCache()
     // Profiling-only identity comparison. These maps stay empty when
@@ -1262,6 +1294,11 @@ final class MetalTerminalRenderer {
                                                                             pixelFormat: pixelFormat,
                                                                             vertexName: "terminal_text_vertex",
                                                                             fragmentName: "terminal_text_fragment_gray"),
+              let textGrayLinearPipeline = MetalTerminalRenderer.makeTextPipeline(device: device,
+                                                                                  library: library,
+                                                                                  pixelFormat: pixelFormat,
+                                                                                  vertexName: "terminal_text_vertex",
+                                                                                  fragmentName: "terminal_text_fragment_gray_linear"),
               let cellTextPipeline = MetalTerminalRenderer.makeTextPipeline(device: device,
                                                                             library: library,
                                                                             pixelFormat: pixelFormat,
@@ -1272,6 +1309,11 @@ final class MetalTerminalRenderer {
                                                                                 pixelFormat: pixelFormat,
                                                                                 vertexName: "terminal_cell_text_vertex",
                                                                                 fragmentName: "terminal_text_fragment_gray"),
+              let cellTextGrayLinearPipeline = MetalTerminalRenderer.makeTextPipeline(device: device,
+                                                                                      library: library,
+                                                                                      pixelFormat: pixelFormat,
+                                                                                      vertexName: "terminal_cell_text_vertex",
+                                                                                      fragmentName: "terminal_text_fragment_gray_linear"),
               let colorPipeline = MetalTerminalRenderer.makeColorPipeline(device: device,
                                                                           library: library,
                                                                           pixelFormat: pixelFormat,
@@ -1292,9 +1334,11 @@ final class MetalTerminalRenderer {
         }
         self.textPipeline = textPipeline
         self.textGrayPipeline = textGrayPipeline
+        self.textGrayLinearPipeline = textGrayLinearPipeline
         self.colorPipeline = colorPipeline
         self.cellTextPipeline = cellTextPipeline
         self.cellTextGrayPipeline = cellTextGrayPipeline
+        self.cellTextGrayLinearPipeline = cellTextGrayLinearPipeline
         self.cellColorPipeline = cellColorPipeline
         self.cellBackgroundReplacePipeline = cellBackgroundReplacePipeline
         let samplerDesc = MTLSamplerDescriptor()
@@ -1487,8 +1531,13 @@ final class MetalTerminalRenderer {
 
         let backgroundPipeline = renderContext.translucentCellBackgroundAlpha == nil
             ? cellColorPipeline : cellBackgroundReplacePipeline
+        let activeCellTextGrayPipeline = renderContext.metalTextBlending == .linearCorrected
+            ? cellTextGrayLinearPipeline : cellTextGrayPipeline
+        let activeTextGrayPipeline = renderContext.metalTextBlending == .linearCorrected
+            ? textGrayLinearPipeline : textGrayPipeline
         if let frame = drawData.frame {
             drawFrameData(frame, backgroundPipeline: backgroundPipeline,
+                          cellTextGrayPipeline: activeCellTextGrayPipeline,
                           encoder: encoder, viewport: viewport)
         } else {
             let rows = drawData.rows
@@ -1521,7 +1570,7 @@ final class MetalTerminalRenderer {
             drawVertexBuffers(rows: rows,
                               bufferKey: \.glyphGrayBuffer,
                               countKey: \.glyphGrayCount,
-                              pipeline: cellTextGrayPipeline,
+                              pipeline: activeCellTextGrayPipeline,
                               texture: grayscaleAtlas.texture,
                               encoder: encoder,
                               viewport: viewport)
@@ -1568,7 +1617,7 @@ final class MetalTerminalRenderer {
 
         if !drawData.cursorGlyphVerticesGray.isEmpty {
             if let buffer = makeBuffer(drawData.cursorGlyphVerticesGray) {
-                encoder.setRenderPipelineState(textGrayPipeline)
+                encoder.setRenderPipelineState(activeTextGrayPipeline)
                 encoder.setVertexBuffer(buffer, offset: 0, index: 0)
                 var viewportVar = viewport
                 encoder.setVertexBytes(&viewportVar, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
@@ -1606,9 +1655,18 @@ final class MetalTerminalRenderer {
         if capturesRenderedTexture {
             lastRenderedTexture = drawable.texture
         }
-        commandBuffer.present(drawable)
         bufferPool.commit(commandBuffer: commandBuffer)
-        commandBuffer.commit()
+        if drawableFrame.presentsWithTransaction {
+            // CAMetalLayer.presentsWithTransaction: commit, wait until
+            // scheduled, then present, so the drawable joins the current
+            // Core Animation transaction.
+            commandBuffer.commit()
+            commandBuffer.waitUntilScheduled()
+            drawable.present()
+        } else {
+            commandBuffer.present(drawable)
+            commandBuffer.commit()
+        }
         if waitForCompletionAfterCommit {
             // Testing only: makes the drawable texture readable right after
             // render() returns, so a test can compare what two surfaces
@@ -1727,6 +1785,7 @@ final class MetalTerminalRenderer {
                                        cols: snapshot.cols,
                                        fontName: context.fonts.normal.fontName,
                                        fontSize: Double(context.fonts.normal.pointSize),
+                                       fontCascadeSignature: context.fonts.cascadeSignature,
                                        isAltBuffer: snapshot.isAltBuffer,
                                        kittyStamp: kittyStamp,
                                        bidiHostPolicy: context.bidiHostPolicy,
@@ -1738,6 +1797,7 @@ final class MetalTerminalRenderer {
                                        linkModifierActive: linkModifierActive,
                                        customBlockGlyphs: context.customBlockGlyphs,
                                        antiAliasCustomBlockGlyphs: context.antiAliasCustomBlockGlyphs,
+                                       fontSmoothing: rasterizer.fontSmoothing,
                                        imageScale: Double(context.imageScale))
         if signature != cacheSignature {
             if signature.glyphFallbackIdentity != cacheSignature?.glyphFallbackIdentity {
@@ -1748,7 +1808,17 @@ final class MetalTerminalRenderer {
                 // so tokens are never rebound to another font.
                 glyphBitmapResultCache.removeAll()
                 rasterFontRegistry.removeAll()
+                colorCapableRasterFonts.removeAll(keepingCapacity: true)
                 scaledFontCache.removeAll()
+            }
+            if signature.fontCascadeSignature != cacheSignature?.fontCascadeSignature {
+                shaperCache.removeAll()
+            }
+            if signature.fontSmoothing != cacheSignature?.fontSmoothing {
+                glyphBitmapResultCache.removeAll()
+                customGlyphCache.removeAll()
+                grayscaleAtlas.reset()
+                colorAtlas.reset()
             }
             rowCache.removeAll()
             cacheSignature = signature
@@ -2110,6 +2180,15 @@ final class MetalTerminalRenderer {
 
                 let textColor = runAttributes[.foregroundColor] as? TTColor ?? context.effectiveForegroundColor
                 let textColorSIMD = colorToSIMD(textColor)
+                let cellBgColor = (runAttributes[.selectionBackgroundColor] as? TTColor)
+                    ?? (runAttributes[.backgroundColor] as? TTColor)
+                    ?? context.effectiveBackgroundColor
+                let hasExplicitBg = runAttributes.keys.contains(.selectionBackgroundColor)
+                    || runAttributes.keys.contains(SwiftTermExplicitBackgroundKey)
+                let darkOnLight = usesDarkOnLightSmoothing(
+                    foreground: textColorSIMD,
+                    background: colorToSIMD(cellBgColor),
+                    defaultBackground: hasExplicitBg ? colorToSIMD(context.effectiveBackgroundColor) : nil)
 
                 let glyphPolicy = runAttributes[SwiftTermGlyphPolicyKey] as? TerminalGlyphPlacementPolicy
                 let policyIconHeight = glyphPolicy != nil
@@ -2150,7 +2229,8 @@ final class MetalTerminalRenderer {
                             fittingFont: glyphRun.font,
                             renderingScale: scale,
                             metricsFont: &metricsFont,
-                            glyph: glyph) else {
+                            glyph: glyph,
+                            darkOnLight: darkOnLight) else {
                             continue
                         }
                         let entry = resolvedGlyph.entry
@@ -2391,6 +2471,22 @@ final class MetalTerminalRenderer {
             }
             let rasterFontToken = rasterTokens[face]
             let textColorSIMD = colorToSIMD(style.foreground)
+            let cellBgSIMD: SIMD4<Float>
+            let hasExplicitBg: Bool
+            if let selectionBackground = style.selectionBackground {
+                cellBgSIMD = colorToSIMD(selectionBackground)
+                hasExplicitBg = true
+            } else if style.explicitBackground {
+                cellBgSIMD = colorToSIMD(style.background)
+                hasExplicitBg = true
+            } else {
+                cellBgSIMD = colorToSIMD(context.effectiveBackgroundColor)
+                hasExplicitBg = false
+            }
+            let darkOnLight = usesDarkOnLightSmoothing(
+                foreground: textColorSIMD,
+                background: cellBgSIMD,
+                defaultBackground: hasExplicitBg ? colorToSIMD(context.effectiveBackgroundColor) : nil)
             for column in run.start..<run.end {
                 let glyph = font.glyph(for: UInt32(plain.codes[column]))
                 recordProfileGlyphIdentityAlias(fullFontToken: fullTokens[face],
@@ -2401,7 +2497,8 @@ final class MetalTerminalRenderer {
                                                      fittingFont: font.shapedFont,
                                                      renderingScale: scale,
                                                      metricsFont: &metricsFonts[face],
-                                                     glyph: glyph) else {
+                                                     glyph: glyph,
+                                                     darkOnLight: darkOnLight) else {
                     continue
                 }
                 let entry = resolvedGlyph.entry
@@ -2696,20 +2793,25 @@ final class MetalTerminalRenderer {
                 maxY: Float(lineOriginPx.y + cellHeightPx))
             for placement in snapshot.kitty.renderSnapshot.placements where !placement.isVirtual {
                 let geometry = placement.geometry
+                let rowEndAdd = geometry.row.addingReportingOverflow(geometry.rows)
+                let rowEnd = rowEndAdd.overflow ? Int.max : rowEndAdd.partialValue
                 guard screenRow >= geometry.row,
-                      screenRow < geometry.row + geometry.rows,
+                      screenRow < rowEnd,
                       let image = snapshot.kitty.renderSnapshot.imagesById[placement.imageId],
                       let texture = kittyTexture(
                         imageId: placement.imageId,
                         renderSnapshot: snapshot.kitty.renderSnapshot) else { continue }
                 let offsetX = CGFloat(placement.pixelOffsetX) / context.imageScale
                 let offsetY = CGFloat(placement.pixelOffsetY) / context.imageScale
-                let rowsBelow = geometry.row + geometry.rows - 1 - screenRow
+                let rowsBelow = rowEnd - 1 - screenRow
                 let rect = CGRect(
                     x: CGFloat(geometry.column) * cellWidth + offsetX,
                     y: lineOrigin.y - CGFloat(rowsBelow) * cellHeight + offsetY,
                     width: max(0, CGFloat(geometry.columns) * cellWidth - offsetX),
                     height: max(0, CGFloat(geometry.rows) * cellHeight - offsetY))
+                guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+                      rect.width.isFinite, rect.height.isFinite,
+                      rect.width > 0, rect.height > 0 else { continue }
                 let source = placement.visibleSource
                 let sourceBottom = image.height - source.y - source.height
                 let uvRect = CGRect(
@@ -2889,7 +2991,8 @@ final class MetalTerminalRenderer {
                 let fallbackTag: UInt64 = attributes[SwiftTermGlyphPolicyKey] != nil
                     ? UInt64(bitPattern: Int64(ObjectIdentifier(runFont).hashValue)) : 0
                 guard let shaped = shaperCache.shape(text: text, font: runFont as CTFont,
-                                                     fallbackTag: fallbackTag) else {
+                                                     fallbackTag: fallbackTag,
+                                                     cascadeSignature: context.fonts.cascadeSignature) else {
                     return
                 }
                 shapedRuns.append(ShapedRun(attributes: attributes,
@@ -2972,6 +3075,7 @@ final class MetalTerminalRenderer {
         // caches because their tokens must never be rebound to another font.
         let previousEvictions = glyphBitmapResultCache.emptyEvictionCount
         glyphBitmapResultCache.removeAll()
+        colorCapableRasterFonts.removeAll(keepingCapacity: true)
         if ProfilingStats.enabled {
             activeProfileCounters.rasterFontRegistryLookups += 1
             activeProfileCounters.rasterFontRegistryMisses += 1
@@ -3080,13 +3184,60 @@ final class MetalTerminalRenderer {
         return metrics
     }
 
+    @inline(__always)
+    private static func relativeLuminance(_ color: SIMD4<Float>) -> Float {
+        0.2126 * color.x + 0.7152 * color.y + 0.0722 * color.z
+    }
+
+    @inline(__always)
+    private func usesDarkOnLightSmoothing(foreground: SIMD4<Float>,
+                                          background: SIMD4<Float>,
+                                          defaultBackground: SIMD4<Float>? = nil) -> Bool {
+#if os(macOS)
+        guard rasterizer.fontSmoothing else { return false }
+        let fgLuma = Self.relativeLuminance(foreground)
+        // Composite translucent cell/selection backgrounds over the terminal's
+        // default background, and weight any remaining window translucency
+        // against a mid-gray backdrop so low-alpha backgrounds do not
+        // misclassify text polarity.
+        let backdropLuma: Float
+        if let defaultBackground {
+            backdropLuma = Self.relativeLuminance(defaultBackground) * defaultBackground.w
+                + 0.5 * (1 - defaultBackground.w)
+        } else {
+            backdropLuma = 0.5
+        }
+        let bgLuma = Self.relativeLuminance(background) * background.w
+            + backdropLuma * (1 - background.w)
+        return fgLuma < bgLuma
+#else
+        return false
+#endif
+    }
+
+    private func rasterFontCanContainColorGlyphs(token: UInt32, font: CTFont) -> Bool {
+        if let known = colorCapableRasterFonts[token] {
+            return known
+        }
+        let capable = CoreTextGlyphRasterizer.canContainColorGlyphs(font)
+        colorCapableRasterFonts[token] = capable
+        return capable
+    }
+
     private func glyphEntry(rasterFontToken: UInt32,
                             font: CTFont,
                             fittingFont: CTFont,
                             renderingScale: CGFloat,
                             metricsFont: inout GlyphMetricsFont?,
-                            glyph: CGGlyph) -> ResolvedGlyph? {
-        let key = GlyphKey(rasterFontToken: rasterFontToken, glyph: glyph)
+                            glyph: CGGlyph,
+                            darkOnLight: Bool = false) -> ResolvedGlyph? {
+        // The rasterizer draws a colour-capable font the same way for either
+        // polarity, so such a font keeps one atlas entry per glyph.
+        let effectiveDarkOnLight = darkOnLight && rasterizer.fontSmoothing
+            && !rasterFontCanContainColorGlyphs(token: rasterFontToken, font: font)
+        let key = GlyphKey(rasterFontToken: rasterFontToken,
+                           glyph: glyph,
+                           darkOnLight: effectiveDarkOnLight)
         if ProfilingStats.enabled {
             activeProfileCounters.glyphAtlasLookups += 1
         }
@@ -3126,7 +3277,7 @@ final class MetalTerminalRenderer {
             activeProfileCounters.rasterizations += 1
         }
         let bitmap: GlyphBitmap
-        switch rasterizer.rasterize(font: font, glyph: glyph, metrics: metrics) {
+        switch rasterizer.rasterize(font: font, glyph: glyph, metrics: metrics, darkOnLight: effectiveDarkOnLight) {
         case .bitmap(let result):
             bitmap = result
             if ProfilingStats.enabled {
@@ -3583,7 +3734,7 @@ final class MetalTerminalRenderer {
         }
     }
 
-    private struct ShaperKey: Hashable {
+    struct ShaperKey: Hashable {
         let fontName: String
         let fontSize: CGFloat
         let text: String
@@ -3591,16 +3742,19 @@ final class MetalTerminalRenderer {
         /// size but are different fonts (for example after the host reloads
         /// its font and bumps the provider generation). 0 for ordinary runs.
         let fallbackTag: UInt64
+        /// Distinguishes fonts with the same PostScript name and size that
+        /// carry different cascade lists (`fallbackFonts` or caller cascades).
+        let cascadeSignature: UInt64
     }
 
-    private struct ShaperGlyphRun {
+    struct ShaperGlyphRun {
         let font: CTFont
         let glyphs: [CGGlyph]
         let positions: [CGPoint]
         let stringIndices: [CFIndex]
     }
 
-    private struct ShaperRun {
+    struct ShaperRun {
         let glyphRuns: [ShaperGlyphRun]
         let glyphCount: Int
     }
@@ -3618,7 +3772,7 @@ final class MetalTerminalRenderer {
         let runs: [ShapedRun]
     }
 
-    private final class ShaperCache {
+    final class ShaperCache {
         private let maxEntries: Int
         private var cache: [ShaperKey: ShaperRun] = [:]
         private var order: [ShaperKey] = []
@@ -3627,14 +3781,20 @@ final class MetalTerminalRenderer {
             self.maxEntries = maxEntries
         }
 
-        func shape(text: String, font: CTFont, fallbackTag: UInt64 = 0) -> ShaperRun? {
+        func removeAll() {
+            cache.removeAll(keepingCapacity: true)
+            order.removeAll(keepingCapacity: true)
+        }
+
+        func shape(text: String, font: CTFont, fallbackTag: UInt64 = 0, cascadeSignature: UInt64 = 0) -> ShaperRun? {
             guard !text.isEmpty else {
                 return nil
             }
             let key = ShaperKey(fontName: CTFontCopyPostScriptName(font) as String,
                                 fontSize: CTFontGetSize(font),
                                 text: text,
-                                fallbackTag: fallbackTag)
+                                fallbackTag: fallbackTag,
+                                cascadeSignature: cascadeSignature)
             if let cached = cache[key] {
                 return cached
             }
@@ -3809,6 +3969,7 @@ final class MetalTerminalRenderer {
     }
 
     private func drawFrameData(_ frame: FrameDrawData, backgroundPipeline: MTLRenderPipelineState,
+                               cellTextGrayPipeline: MTLRenderPipelineState,
                                encoder: MTLRenderCommandEncoder, viewport: SIMD2<Float>) {
         drawImageBatches(frame.belowBackgroundImageDraws, encoder: encoder, viewport: viewport)
 
@@ -4105,6 +4266,10 @@ final class MetalTerminalRenderer {
         }
         let yOffset = context.baselineOffset
         let textColorSIMD = colorToSIMD(caretTextColor)
+        let cursorDarkOnLight = usesDarkOnLightSmoothing(
+            foreground: textColorSIMD,
+            background: cursorColor,
+            defaultBackground: colorToSIMD(context.effectiveBackgroundColor))
 
         for run in runs {
             let runGlyphsCount = CTRunGetGlyphCount(run)
@@ -4140,7 +4305,8 @@ final class MetalTerminalRenderer {
                     fittingFont: ctFont,
                     renderingScale: scale,
                     metricsFont: &metricsFont,
-                    glyph: glyph) else {
+                    glyph: glyph,
+                    darkOnLight: cursorDarkOnLight) else {
                     continue
                 }
                 let entry = resolvedGlyph.entry

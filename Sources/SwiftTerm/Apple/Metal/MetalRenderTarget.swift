@@ -39,6 +39,10 @@ struct MetalDrawableFrame {
     let drawable: any CAMetalDrawable
     let renderPassDescriptor: MTLRenderPassDescriptor
     let geometry: MetalSurfaceGeometry
+    /// True when the drawable must join the current Core Animation
+    /// transaction: the renderer presents it from the calling thread once its
+    /// command buffer is scheduled, instead of from the GPU timeline.
+    var presentsWithTransaction = false
 }
 
 /// The part of a surface that the render thread can use.
@@ -161,6 +165,16 @@ final class MetalMainActorDrawDelegate: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
+#if !os(macOS)
+        // UIKit can ask for a draw in the background (a resize, a snapshot),
+        // and iOS terminates an app that submits GPU work then.
+        guard let frameDriver = terminalView?.frameDriver else { return }
+        if frameDriver.isVisibilitySuspended {
+            // Drawn when the view is visible again.
+            frameDriver.markDirty()
+            return
+        }
+#endif
         if !renderOwner.metalHasPreparedSnapshot {
             guard terminalView?.refreshSnapshotForMetal() == true else { return }
         }

@@ -36,7 +36,12 @@ open class TerminalRenderView: UIView, CaretHost {
     /// caret. A release is seen on the next frame tick, for example after
     /// ``requestRedraw()`` or a change of size or appearance.
     public weak var frameSource: TerminalExternalFrameSource? {
-        didSet { invalidateAll() }
+        didSet {
+            if frameSource !== oldValue {
+                linkHighlightRanges = nil
+            }
+            invalidateAll()
+        }
     }
 
     /// Called when the number of columns or rows that fit in the view changes.
@@ -46,10 +51,27 @@ open class TerminalRenderView: UIView, CaretHost {
 
     /// The font for the terminal text. Bold and italic variants come from it.
     public var font: UIFont {
-        get { fontSet.normal }
+        get { fontSet.baseNormal }
         set {
-            fontSet = TerminalView.FontSet(font: newValue)
+            fontSet = TerminalView.FontSet(font: newValue, fallbackFonts: fallbackFonts)
             updateMetrics()
+        }
+    }
+
+    /// Ordered fallback fonts consulted when the primary terminal font lacks a
+    /// glyph, ahead of any caller-supplied cascade list on ``font`` and the
+    /// system default cascade list.
+    ///
+    /// Each fallback font is automatically resized to match `font.pointSize`,
+    /// and bold/italic variants are derived for styled terminal cells.
+    /// `fallbackFonts` is preserved across ``font`` updates. Changing this
+    /// property invalidates caches and schedules a redraw without changing
+    /// ``cellSize`` or firing ``onGridSizeChange``.
+    ///
+    /// See ``TerminalView/fallbackFonts`` and <doc:Customization>.
+    public var fallbackFonts: [UIFont] = [] {
+        didSet {
+            applyFallbackFontsChange()
         }
     }
 
@@ -94,6 +116,8 @@ open class TerminalRenderView: UIView, CaretHost {
     public var bidiHostPolicy: BidiHostPolicy = .respectTerminal { didSet { invalidateAll() } }
     /// How the Metal renderer builds its GPU buffers, as in `TerminalView`.
     public var metalBufferingMode: MetalBufferingMode = .perRowPersistent { didSet { invalidateAll() } }
+    /// How the Metal renderer blends monochrome glyph coverage, as in `TerminalView`.
+    public var metalTextBlending: MetalTextBlending = .native { didSet { invalidateAll() } }
 
     /// The default foreground color: the color of text with no explicit color.
     public var nativeForegroundColor: UIColor = .label { didSet { colorsChanged() } }
@@ -118,6 +142,14 @@ open class TerminalRenderView: UIView, CaretHost {
     /// The underline color of highlighted links, as in
     /// `TerminalView.linkUnderlineColor`; nil keeps the underline color.
     public var linkUnderlineColor: UIColor? { didSet { colorsChanged() } }
+    /// Highlighted link spans to draw underlined, in the same line numbering as
+    /// ``TerminalExternalFrame/topLine``. Nil clears the highlight.
+    public var linkHighlightRanges: [TerminalExternalLinkRange]? = nil {
+        didSet {
+            guard linkHighlightRanges != oldValue else { return }
+            requestRedraw()
+        }
+    }
 
     /// Whether the view shows a focused (filled, blinking) caret.
     ///
@@ -147,9 +179,11 @@ open class TerminalRenderView: UIView, CaretHost {
 
     /// The cell under `point` (in view coordinates). Row 0 is the top row.
     public func cell (at point: CGPoint) -> (column: Int, row: Int) {
-        guard cellDimension.width > 0, cellDimension.height > 0 else { return (0, 0) }
-        let column = Int(max(0, point.x) / cellDimension.width)
-        let row = Int(max(0, point.y) / cellDimension.height)
+        guard cellDimension.width.isFinite, cellDimension.width > 0,
+              cellDimension.height.isFinite, cellDimension.height > 0 else { return (0, 0) }
+        let maxCell = Int(Int32.max) - 1
+        let column = terminalCellIndex(offset: point.x, cellSize: cellDimension.width, maxIndex: maxCell)
+        let row = terminalCellIndex(offset: point.y, cellSize: cellDimension.height, maxIndex: maxCell)
         return (column, row)
     }
 
@@ -184,6 +218,18 @@ open class TerminalRenderView: UIView, CaretHost {
 
     /// The caret frame in view coordinates.
     public var caretFrame: CGRect { caretView?.frame ?? .zero }
+
+    /// Whether `view` is this render view or one of its internal rendering
+    /// subviews (such as the Metal surface or caret), rather than a host-added
+    /// overlay or control.
+    open func isTerminalContentView (_ view: UIView) -> Bool {
+        if view === self || view === caretView { return true }
+#if canImport(MetalKit)
+        return view === metalSurface
+#else
+        return false
+#endif
+    }
 
     /// Asks for a new frame from the source. Safe from any thread.
     public nonisolated func requestRedraw () {
@@ -237,7 +283,7 @@ open class TerminalRenderView: UIView, CaretHost {
     private var caretView: CaretView!
     private var lastGrid: (columns: Int, rows: Int) = (0, 0)
     private var lastLayoutSize: CGSize = .zero
-    private var cachedFonts: (source: UIFont, fonts: FrameFontSet)?
+    private var cachedFonts: (source: UIFont, cascadeSignature: UInt64, fonts: FrameFontSet)?
     private var cachedAppearance: (key: [UIColor], traits: UITraitCollection, value: FrameAppearance)?
 
     /// Creates a view with no frame source.
@@ -342,8 +388,16 @@ open class TerminalRenderView: UIView, CaretHost {
         return CGSize(width: max(1, snappedWidth), height: max(min(snappedHeight, 8192), 1))
     }
 
+    private func applyFallbackFontsChange () {
+        fontSet = TerminalView.FontSet(font: fontSet.baseNormal, fallbackFonts: fallbackFonts)
+        cachedFonts = nil
+        coreGraphicsRenderCache.clearLines()
+        invalidateAll()
+    }
+
     private func updateMetrics () {
         cachedFonts = nil
+        coreGraphicsRenderCache.clearLines()
         cellDimension = computeCellDimension()
         caretView?.frame.size = cellDimension
         caretView?.updateCursorStyle()
@@ -359,11 +413,13 @@ open class TerminalRenderView: UIView, CaretHost {
     }
 
     func frameFonts () -> FrameFontSet {
-        if let cachedFonts, cachedFonts.source.isEqual(fontSet.normal) {
+        if let cachedFonts,
+           cachedFonts.cascadeSignature == fontSet.cascadeSignature,
+           cachedFonts.source.isEqual(fontSet.normal) {
             return cachedFonts.fonts
         }
         let fonts = FrameFontSet(fontSet)
-        cachedFonts = (fontSet.normal, fonts)
+        cachedFonts = (fontSet.normal, fontSet.cascadeSignature, fonts)
         return fonts
     }
 
