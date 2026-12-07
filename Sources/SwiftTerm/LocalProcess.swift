@@ -203,7 +203,7 @@ private final class LocalProcessChildReaper: @unchecked Sendable {
             waitResult = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
         } while waitResult == -1 && errno == EINTR
         if waitResult == 0 {
-            return info.si_pid == pid
+            return info.si_signo == SIGCHLD
         }
         return errno == ECHILD
     }

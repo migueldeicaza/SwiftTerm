@@ -7,6 +7,11 @@
 
 #if !SWIFTTERM_EMBEDDED
 import Foundation
+#if canImport(Musl)
+import Musl
+@_silgen_name("ioctl")
+private func swiftTermMuslIoctl(_ fd: CInt, _ request: CInt, _ arg: UnsafeMutableRawPointer) -> CInt
+#endif
 #if !os(WASI) && !os(iOS) && !os(tvOS) && !os(Windows) && !os(Android)
 
 /**
@@ -161,6 +166,10 @@ public class PseudoTerminalHelpers {
     {
 #if os(macOS)
         return ioctl(masterPtyDescriptor, TIOCSWINSZ, &windowSize)
+#elseif canImport(Musl)
+        return withUnsafeMutablePointer(to: &windowSize) { ptr in
+            swiftTermMuslIoctl(masterPtyDescriptor, CInt(TIOCSWINSZ), ptr)
+        }
 #else
 	return ioctl(masterPtyDescriptor, UInt(TIOCSWINSZ), &windowSize)
 #endif
@@ -172,7 +181,13 @@ public class PseudoTerminalHelpers {
     public static func availableBytes (fd: Int32) -> (status: Int32, size: Int32)
     {
         var size: Int32 = 0
+#if canImport(Musl)
+        let status = withUnsafeMutablePointer(to: &size) { ptr in
+            swiftTermMuslIoctl(fd, CInt(FIONREAD), ptr)
+        }
+#else
         let status = ioctl (fd, 0x4004667f /* FIONREAD */, &size)
+#endif
         return (status, size)
     }
 
