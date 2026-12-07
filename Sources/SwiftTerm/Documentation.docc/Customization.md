@@ -257,8 +257,9 @@ When a click/tap lands on an active link, ``TerminalView`` calls
   Custom URL schemes require confirmation, with Cancel as the default. Local
   files must exist and must not be executable files, scripts, applications, or
   other active content. The check resolves symbolic links and rejects remote
-  file hosts. OSC 8 targets must have a scheme; detected paths can become file
-  URLs. Alerts show as a sheet on the window of the view.
+  file hosts. OSC 8 targets must have a scheme, unless `resolveLocalLink`
+  resolves them; detected paths can become file URLs. Alerts show as a sheet
+  on the window of the view.
 - When `resolvesLinksAgainstShellDirectory` is true, a detected relative path
   resolves against the shell's directory, when the shell reports it with OSC 7.
   Without OSC 7, or when the property is false, a relative path resolves
@@ -270,6 +271,33 @@ When a click/tap lands on an active link, ``TerminalView`` calls
   false by default. `LocalProcessTerminalView` sets it to true. Keep it false
   for a view that shows a remote session. A local shell can still start a
   remote session, for example with ssh; SwiftTerm cannot see that.
+- On macOS, override `resolveLocalLink(_:shellDirectory:)` in a `TerminalView`
+  subclass when the host knows where the session's files are, for example in
+  a container or a project directory. The view gives it each explicit or
+  detected path, as the terminal output has it, such as `main.swift:12` or
+  `~/notes.txt`, plus the local OSC 7 directory as a `URL?` (nil when there is
+  none). The directory is given even when `resolvesLinksAgainstShellDirectory`
+  is false. The host decides how to use it; OSC 7 cannot prove that the
+  session is local. The method returns one of these:
+  - `.file(url)`: open this file. Remove a source-location suffix first. The
+    file still goes through the checks above. To open at a line or column,
+    implement `requestOpenLink(source:request:)`.
+  - `.blocked`: do not open the link.
+  - `.useDefault`: use the default policy, as if there was no override. Return
+    it for the paths that the host does not know.
+
+  The view does not call it for URLs, for text with unsafe characters, or when
+  OSC 7 names a different host. It runs on the main actor, also for the
+  pointer over a link and for the OSC 8 preview, so it must be fast. It must
+  not call `withTerminal`, because `isAllowedByDefaultPolicy(_:)` can run while
+  the terminal lock is held. The pointer and the preview keep the answer while
+  they stay on the link, or until the shell directory changes. When the
+  answers change for another reason, call `invalidateLocalLinkResolution()`.
+  A click always resolves and checks the target again.
+- If your delegate opens links that the default policy blocks, override
+  `pointerShowsHand(overLink:isExplicit:)` to return true for them. The
+  pointer then shows the hand, and the preview shows the original target
+  without a blocked mark.
 - A custom delegate can give `openDefault` a rewrite of the link. For an OSC 8
   target, a rewrite must be a URL with a scheme, such as a `file://` URL.
   It can call `openDefault` later, for example after an async step. Nothing
