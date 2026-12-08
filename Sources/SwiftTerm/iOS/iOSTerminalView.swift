@@ -1206,6 +1206,21 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
+    /// Whether a single tap can skip waiting for the double tap to fail: the view is
+    /// not first responder, no application tracks the mouse and the tap does not
+    /// activate a link, so `singleTap(_:)` would only make the view first responder.
+    func singleTapSkipsDoubleTapWait(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        // Same test as doubleTap(_:): while a tracking application is active, an unfocused
+        // double tap must reach doubleTap(_:) still unfocused so that it only focuses,
+        // even when shift or a selection keeps the single tap from forwarding a click.
+        guard !isFirstResponder,
+              !(allowMouseReporting && withTerminal({ $0.mouseMode.sendButtonPress() })) else {
+            return false
+        }
+        let touchType = (gestureRecognizer as? TerminalTapGestureRecognizer)?.touchType
+        return linkRequestForTap(at: gestureRecognizer.location(in: self), touchType: touchType) == nil
+    }
+
     /// Returns the link at a point in the view's coordinates, or nil when the
     /// point is not on a link.
     ///
@@ -1256,7 +1271,19 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
 
         guard isFirstResponder else {
-            _ = becomeFirstResponder()
+            let point = gestureRecognizer.location(in: self)
+            let timestamp = (gestureRecognizer as? TerminalTapGestureRecognizer)?.firstTouchTimestamp
+            focusTap = withTerminal { terminal in
+                guard let timestamp, !(allowMouseReporting && terminal.mouseMode.sendButtonPress()) else { return nil }
+                // The host can scroll the buffer as soon as the keyboard starts to show.
+                let position = calculateTapHitLocked(point: point).grid
+                let buffer = terminal.displayBuffer
+                guard position.row < buffer.lines.count else { return nil }
+                let line = buffer.lines[position.row]
+                return FocusTap(timestamp: timestamp, position: position, columns: buffer.cols,
+                                line: line, recycleGeneration: line.recycleGeneration)
+            }
+            if !becomeFirstResponder() { focusTap = nil }
             return
         }
 
@@ -1310,6 +1337,28 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         frameDriver.markDirty()
     }
     
+    /// Uses the original buffer position only for the sequence that began by focusing.
+    private func selectionTapHit(_ gestureRecognizer: UITapGestureRecognizer) -> Position {
+        defer { focusTap = nil }
+        let point = gestureRecognizer.location(in: self)
+        let timestamp = (gestureRecognizer as? TerminalTapGestureRecognizer)?.firstTouchTimestamp
+        return withTerminal { terminal in
+            let buffer = terminal.displayBuffer
+            if let focusTap, timestamp == focusTap.timestamp, let line = focusTap.line,
+               line.recycleGeneration == focusTap.recycleGeneration, buffer.cols == focusTap.columns {
+                let original = focusTap.position
+                if original.row < buffer.lines.count, buffer.lines[original.row] === line {
+                    return original
+                }
+                // A full scrollback can trim old rows during a height-only resize.
+                if let row = buffer.absoluteRow(of: line) {
+                    return Position(col: original.col, row: row)
+                }
+            }
+            return calculateTapHitLocked(point: point).grid
+        }
+    }
+
     @objc func doubleTap (_ gestureRecognizer: UITapGestureRecognizer)
     {
         guard gestureRecognizer.view != nil else { return }
@@ -1328,7 +1377,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
 
         if tapAction(tapCount: 2, gestureRecognizer: gestureRecognizer) == .selectWord {
-            let hit = calculateTapHit(gesture: gestureRecognizer).grid
+            let hit = selectionTapHit(gestureRecognizer)
             userSelectionGesture {
                 withTerminal { terminal in
                     selection.selectWordOrExpression(at: hit, in: terminal.displayBuffer)
@@ -1350,7 +1399,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
 
         if tapAction(tapCount: 3, gestureRecognizer: gestureRecognizer) == .selectLine {
-            let hit = calculateTapHit(gesture: gestureRecognizer).grid
+            let hit = selectionTapHit(gestureRecognizer)
             userSelectionGesture {
                 withTerminal { _ in selection.select(row: hit.row) }
             }
@@ -1747,15 +1796,19 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         let singleTap = TerminalTapGestureRecognizer (target: self, action: #selector(singleTap(_:)))
         addGestureRecognizer(singleTap)
         
-        let doubleTap = UITapGestureRecognizer (target: self, action: #selector(doubleTap(_:)))
+        let doubleTap = TerminalTapGestureRecognizer (target: self, action: #selector(doubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         addGestureRecognizer(doubleTap)
 
-        let tripleTap = UITapGestureRecognizer (target: self, action: #selector(tripleTap(_:)))
+        let tripleTap = TerminalTapGestureRecognizer (target: self, action: #selector(tripleTap(_:)))
         tripleTap.numberOfTapsRequired = 3
         addGestureRecognizer(tripleTap)
 
-        singleTap.require(toFail: doubleTap)
+        // A tap that only focuses the terminal does not wait for the double
+        // tap to fail; the delegate keeps that wait for every other tap.
+        let tapDelegate = SingleTapGestureDelegate(terminalView: self, doubleTap: doubleTap)
+        singleTapDelegate = tapDelegate
+        singleTap.delegate = tapDelegate
         doubleTap.require(toFail: tripleTap)
     }
 
@@ -4470,6 +4523,17 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     nonisolated let kittyClipboardBridge = AppleKittyClipboardBridge()
     private var pointerScrollAccumulator = WheelDistanceAccumulator<ProgramScrollRoute>()
     private var pointerScrollDelegate: PointerScrollGestureDelegate?
+    private var singleTapDelegate: SingleTapGestureDelegate?
+    /// First tap's buffer position before its focus action can resize the terminal.
+    private var focusTap: FocusTap?
+
+    private struct FocusTap {
+        let timestamp: TimeInterval
+        let position: Position
+        let columns: Int
+        weak var line: BufferLine?
+        let recycleGeneration: UInt64
+    }
 }
 
 @MainActor
@@ -4482,6 +4546,23 @@ private final class PointerScrollGestureDelegate: NSObject, UIGestureRecognizerD
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         terminalView?.shouldCapturePointerScroll(gestureRecognizer) ?? false
+    }
+}
+
+@MainActor
+private final class SingleTapGestureDelegate: NSObject, UIGestureRecognizerDelegate {
+    private weak var terminalView: TerminalView?
+    private weak var doubleTap: UIGestureRecognizer?
+
+    init(terminalView: TerminalView, doubleTap: UIGestureRecognizer) {
+        self.terminalView = terminalView
+        self.doubleTap = doubleTap
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard otherGestureRecognizer === doubleTap else { return false }
+        return !(terminalView?.singleTapSkipsDoubleTapWait(gestureRecognizer) ?? false)
     }
 }
 
