@@ -10286,11 +10286,15 @@ open class Terminal {
         let schemeURLChars = #"[\w\-.~:/?#@!$&*+,;=%]"#
         let pathChars = ghosttyImplicitPathCharacters
         let noTrailingPunctuation = #"(?<![,.])"#
-        let noTrailingColon = #"(?<!:)"#
+        // A path can't end in sentence punctuation, except for the dots of a
+        // `.` or `..` path segment, as in Ghostty.
+        let noTrailingPathPunctuation = #"(?:(?<![:.;!?])|(?<=\/\.)(?!\.)|(?<=\/\.\.)(?!\.))"#
         let dottedPathLookahead = #"(?=[\w\-.~:\/?#@!$&*+;=%]*\.)"#
+        // Like dottedPathLookahead, but a dot at the end of the path doesn't count.
+        let bareDottedPathLookahead = #"(?=[\w\-.~:\/?#@!$&*+;=%]*\.[\w\-.~:\/?#@!$&*+;=%])"#
         let nonDottedPathLookahead = #"(?![\w\-.~:\/?#@!$&*+;=%]*\.)"#
-        let dottedPathSpaceSegments = #"(?:(?<!:) (?!\w+:\/\/)(?!\.{0,2}\/)(?!~\/)[\w\-.~:\/?#@!$&*+;=%]*[\/.])*"#
-        let anyPathSpaceSegments = #"(?:(?<!:) (?!\w+:\/\/)(?!\.{0,2}\/)(?!~\/)[\w\-.~:\/?#@!$&*+;=%]+)*"#
+        let dottedPathSpaceSegments = #"(?:(?<![:;!?]) (?!\w+:\/\/)(?!\.{0,2}\/)(?!~\/)[\w\-.~:\/?#@!$&*+;=%]*[\/.])*"#
+        let anyPathSpaceSegments = #"(?:(?<![:;!?]) (?!\w+:\/\/)(?!\.{0,2}\/)(?!~\/)[\w\-.~:\/?#@!$&*+;=%]+)*"#
 
         // The body used to be `(?:IPV6|CHARS+SUFFIX?)+`: a `+` nested directly inside a `+`, so a
         // run of N body characters could be split across iterations in exponentially many ways.
@@ -10321,23 +10325,23 @@ open class Terminal {
             dottedPathLookahead +
             pathChars + "+" +
             dottedPathSpaceSegments +
-            noTrailingColon +
+            noTrailingPathPunctuation +
             "|" +
             nonDottedPathLookahead +
             pathChars + "+" +
             anyPathSpaceSegments +
-            noTrailingColon +
+            noTrailingPathPunctuation +
             ")"
 
         // Ghostty uses (?<!\$\d*) here, which is unsupported by ICU.
         // We enforce the same intent by skipping any match preceded by '$'.
         let bareRelativePathPrefix = #"(?<!\w)[\w][\w\-.]*\/"#
         let bareRelativePathBranch =
-            dottedPathLookahead +
+            bareDottedPathLookahead +
             bareRelativePathPrefix +
             pathChars + "+" +
             dottedPathSpaceSegments +
-            noTrailingColon
+            noTrailingPathPunctuation
 
         let regex = schemeURLBranch + "|" + rootedOrRelativePathBranch + "|" + bareRelativePathBranch
         return try? NSRegularExpression(pattern: regex, options: [])
