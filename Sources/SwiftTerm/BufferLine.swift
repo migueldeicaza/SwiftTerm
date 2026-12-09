@@ -844,6 +844,13 @@ public final class BufferLine: CustomDebugStringConvertible {
         }
     }
 
+    /// Puts back marks a shrinking resize clamped (a restored line end, see
+    /// Buffer.restoreCursorLineTail), clamped to the width there is now.
+    func restoreSemanticMarks(_ marks: [SemanticMark], width: Int) {
+        semanticMarks = marks
+        marksClampTo(width: width)
+    }
+
     /// Stores a shell-authored mark. Setting a mark of a kind the line
     /// already carries replaces that mark: readline redisplay re-emits `A`
     /// on the same row on every repaint.
