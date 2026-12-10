@@ -154,10 +154,10 @@ final class LinkLookupTests: TerminalDelegate {
         #expect(link == "/tmp/example.txt")
     }
 
-    @Test(arguments: ["/tmp/report.md", "./docs/report.md", "docs/report.md"])
-    func sentencePunctuationIsOutsideThePathLink(_ path: String) {
+    @Test(arguments: ["/tmp/report.md", "./docs/report.md", "docs/report.md"], [".", ",", ".,"])
+    func sentencePunctuationIsOutsideThePathLink(_ path: String, _ punctuation: String) {
         let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 80, rows: 1))
-        terminal.feed(text: path + ".")
+        terminal.feed(text: path + punctuation)
 
         #expect(implicitLink(terminal, col: path.count - 1, row: 0) == path)
         #expect(implicitLink(terminal, col: path.count, row: 0) == nil)
