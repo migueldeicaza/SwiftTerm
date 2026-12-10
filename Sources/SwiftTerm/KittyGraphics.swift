@@ -765,6 +765,7 @@ extension Terminal {
             if index == animation.currentIndex {
                 image.contentGeneration = nextKittyGeneration()
                 animation.frameShownAtNanoseconds = nil
+                updateFullScreen()
             }
         }
         image.animation = animation
@@ -803,6 +804,7 @@ extension Terminal {
             animation.currentIndex = current - 1
             animation.frameShownAtNanoseconds = nil
             image.contentGeneration = nextKittyGeneration()
+            updateFullScreen()
         }
         if control.height > 0 {
             animation.maxLoops = UInt32(control.height - 1)
@@ -903,6 +905,7 @@ extension Terminal {
         }
         if destinationFrame - 1 == animation.currentIndex {
             image.contentGeneration = nextKittyGeneration()
+            updateFullScreen()
         }
         kittyGraphicsState.imagesById[resolved.imageId] = image
         _ = nextKittyGeneration()
@@ -2819,6 +2822,7 @@ extension Terminal {
         }
         if changed {
             updateFullScreen()
+            tdel?.kittyGraphicsAnimationFrameChanged(source: self)
         }
         return nextDeadline
     }

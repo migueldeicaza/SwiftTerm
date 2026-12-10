@@ -2821,6 +2821,11 @@ extension TerminalView {
         frameSignal.requestViewUpdate()
     }
 
+    public nonisolated func kittyGraphicsAnimationFrameChanged (source: Terminal)
+    {
+        frameSignal.markDirty()
+    }
+
     /// Applies the changes the parse thread recorded for the main actor since
     /// the last call. The frame driver calls this before it draws.
     func applyPendingViewUpdates ()
