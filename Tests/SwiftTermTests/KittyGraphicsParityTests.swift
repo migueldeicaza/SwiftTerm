@@ -370,4 +370,249 @@ struct KittyGraphicsParityTests {
         #expect(snapshot.imagesById[2] == nil)
         #expect(snapshot.imagesById[3] != nil)
     }
+
+    private final class AnimationFrameTrackingDelegate: TerminalDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _frameChangedCount = 0
+        private var _observedTerminalLock = false
+        private var semaphore: DispatchSemaphore?
+
+        var frameChangedCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return _frameChangedCount
+        }
+
+        var observedTerminalLock: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return _observedTerminalLock
+        }
+
+        func installSemaphore(_ sem: DispatchSemaphore?) {
+            lock.lock()
+            semaphore = sem
+            lock.unlock()
+        }
+
+        func send(source: Terminal, data: ArraySlice<UInt8>) {}
+
+        func kittyGraphicsAnimationFrameChanged(source: Terminal) {
+            let lockHeld = source.terminalLock.isLockedByCurrentThread
+            lock.lock()
+            _frameChangedCount += 1
+            _observedTerminalLock = _observedTerminalLock || lockHeld
+            let sem = semaphore
+            lock.unlock()
+            sem?.signal()
+        }
+    }
+
+    @Test func animationFrameAdvanceNotifiesDelegateOnlyWhenFrameChanges() throws {
+        // Direct kittyGraphicsAdvanceAnimations updates frame RGBA and marks
+        // screen damage under terminalLock without firing the timer-only delegate.
+        let directDelegate = AnimationFrameTrackingDelegate()
+        let directTerminal = Terminal(delegate: directDelegate, options: TerminalOptions())
+        directTerminal.terminalLock.withLock {
+            send(directTerminal, control: "a=T,f=32,s=1,v=1,i=1,c=1,r=1,C=1", payload: [230, 50, 50, 255])
+            send(directTerminal, control: "a=f,f=32,s=1,v=1,i=1,z=60000,X=1", payload: [50, 120, 240, 255])
+            send(directTerminal, control: "a=a,i=1,r=1,z=60000")
+            send(directTerminal, control: "a=a,i=1,s=3,v=1")
+            directTerminal.clearUpdateRange()
+            _ = directTerminal.kittyGraphicsAdvanceAnimations(monotonicNanoseconds: 1_000_000)
+        }
+        #expect(directDelegate.frameChangedCount == 0)
+        #expect(directTerminal.terminalLock.withLock { directTerminal.getUpdateRange() } == nil)
+
+        let directFrame2 = try directTerminal.terminalLock.withLock {
+            _ = directTerminal.kittyGraphicsAdvanceAnimations(monotonicNanoseconds: 60_001_000_000)
+            let range = directTerminal.getUpdateRange()
+            let image = try #require(directTerminal.kittyGraphicsRenderSnapshot().imagesById[1])
+            send(directTerminal, control: "a=a,i=1,s=1")
+            return (range, image)
+        }
+        #expect(directFrame2.0 != nil)
+        #expect(Array(directFrame2.1.rgba) == [50, 120, 240, 255])
+        #expect(directDelegate.frameChangedCount == 0)
+
+        // Timer-driven advancement via fireKittyAnimationTimer notifies the
+        // delegate only when a frame actually changes, never for stale serials,
+        // never when stopped, and always after releasing terminalLock.
+        let delegate = AnimationFrameTrackingDelegate()
+        let terminal = Terminal(delegate: delegate, options: TerminalOptions())
+        let initialSerial: UInt64 = terminal.terminalLock.withLock {
+            send(terminal, control: "a=T,f=32,s=1,v=1,i=1,c=1,r=1,C=1", payload: [230, 50, 50, 255])
+            send(terminal, control: "a=f,f=32,s=1,v=1,i=1,z=60000,X=1", payload: [50, 120, 240, 255])
+            send(terminal, control: "a=a,i=1,r=1,z=60000")
+            send(terminal, control: "a=a,i=1,s=3,v=1")
+            return terminal.kittyAnimationTimerSerial
+        }
+        let anchor = TerminalEventTime.now().uptimeNanoseconds
+        #expect(delegate.frameChangedCount == 0)
+
+        // Before deadline: re-arms without frame change or delegate notification.
+        terminal.fireKittyAnimationTimer(
+            serial: initialSerial,
+            monotonicNanoseconds: anchor + 30_000_000_000)
+        #expect(delegate.frameChangedCount == 0)
+        let serialAfterEarlyFire = terminal.terminalLock.withLock { terminal.kittyAnimationTimerSerial }
+        #expect(serialAfterEarlyFire != initialSerial)
+
+        // Stale serial past deadline: must not advance or notify.
+        terminal.fireKittyAnimationTimer(
+            serial: initialSerial,
+            monotonicNanoseconds: anchor + 60_001_000_000)
+        #expect(delegate.frameChangedCount == 0)
+        let stillFrame1 = try terminal.terminalLock.withLock {
+            try #require(terminal.kittyGraphicsRenderSnapshot().imagesById[1])
+        }
+        #expect(Array(stillFrame1.rgba) == [230, 50, 50, 255])
+
+        // Current serial past deadline: advances to frame 2 and notifies outside terminalLock.
+        terminal.terminalLock.withLock { terminal.clearUpdateRange() }
+        terminal.fireKittyAnimationTimer(
+            serial: serialAfterEarlyFire,
+            monotonicNanoseconds: anchor + 60_001_000_000)
+        #expect(delegate.frameChangedCount == 1)
+        #expect(!delegate.observedTerminalLock)
+        let (frame2Range, frame2, serialOnFrame2) = try terminal.terminalLock.withLock {
+            (
+                terminal.getUpdateRange(),
+                try #require(terminal.kittyGraphicsRenderSnapshot().imagesById[1]),
+                terminal.kittyAnimationTimerSerial
+            )
+        }
+        #expect(frame2Range != nil)
+        #expect(Array(frame2.rgba) == [50, 120, 240, 255])
+
+        // Before frame 2 deadline: no spurious notification.
+        terminal.fireKittyAnimationTimer(
+            serial: serialOnFrame2,
+            monotonicNanoseconds: anchor + 90_000_000_000)
+        #expect(delegate.frameChangedCount == 1)
+
+        // Past frame 2 deadline: wraps to frame 1 and notifies outside terminalLock.
+        let serialBeforeWrap = terminal.terminalLock.withLock { terminal.kittyAnimationTimerSerial }
+        terminal.fireKittyAnimationTimer(
+            serial: serialBeforeWrap,
+            monotonicNanoseconds: anchor + 120_002_000_000)
+        #expect(delegate.frameChangedCount == 2)
+        #expect(!delegate.observedTerminalLock)
+        let frame1 = try terminal.terminalLock.withLock {
+            try #require(terminal.kittyGraphicsRenderSnapshot().imagesById[1])
+        }
+        #expect(Array(frame1.rgba) == [230, 50, 50, 255])
+
+        // Stopped animation must not notify when timer fires.
+        let serialBeforeStop: UInt64 = terminal.terminalLock.withLock {
+            send(terminal, control: "a=a,i=1,s=1")
+            return terminal.kittyAnimationTimerSerial
+        }
+        terminal.fireKittyAnimationTimer(
+            serial: serialBeforeStop,
+            monotonicNanoseconds: anchor + 300_000_000_000)
+        #expect(delegate.frameChangedCount == 2)
+        #expect(!delegate.observedTerminalLock)
+    }
+
+    @Test func animationTimerNotifiesDelegateWhileIdle() throws {
+        let delegate = AnimationFrameTrackingDelegate()
+        let sem = DispatchSemaphore(value: 0)
+        delegate.installSemaphore(sem)
+        let terminal = Terminal(delegate: delegate, options: TerminalOptions())
+
+        terminal.terminalLock.withLock {
+            send(terminal, control: "a=T,f=32,s=1,v=1,i=42,c=1,r=1,C=1,q=2", payload: [230, 50, 50, 255])
+            send(terminal, control: "a=f,f=32,s=1,v=1,i=42,z=25,X=1,q=2", payload: [50, 120, 240, 255])
+            send(terminal, control: "a=a,i=42,r=1,z=25,q=2")
+            send(terminal, control: "a=a,i=42,s=3,v=1,q=2")
+        }
+
+        // Terminal is now idle; wait for the background timer to advance a frame.
+        let result = sem.wait(timeout: .now() + .seconds(2))
+        terminal.terminalLock.withLock {
+            send(terminal, control: "a=a,i=42,s=1,q=2")
+        }
+        delegate.installSemaphore(nil)
+
+        #expect(result == .success)
+        #expect(delegate.frameChangedCount >= 1)
+        #expect(!delegate.observedTerminalLock)
+    }
+
+    @Test func animationTimerDeadlineHasMinimumInterval() {
+        let floor = Terminal.kittyAnimationMinimumTimerIntervalNanoseconds
+        let now: UInt64 = 1_000_000_000
+
+        // A 1 ms gap is armed at the floor, not at 1 ms.
+        #expect(Terminal.kittyAnimationTimerDeadline(
+            nextDeadline: now + 1_000_000, now: now) == now + floor)
+        // A deadline after the floor is not changed.
+        #expect(Terminal.kittyAnimationTimerDeadline(
+            nextDeadline: now + 300_000_000, now: now) == now + 300_000_000)
+        // A clock value near the maximum does not wrap to an early deadline.
+        #expect(Terminal.kittyAnimationTimerDeadline(
+            nextDeadline: UInt64.max, now: UInt64.max - 1) == UInt64.max)
+    }
+
+    @Test func animationTimerLimitsNotificationRateForShortGaps() throws {
+        let delegate = AnimationFrameTrackingDelegate()
+        let firstNotification = DispatchSemaphore(value: 0)
+        delegate.installSemaphore(firstNotification)
+        let terminal = Terminal(delegate: delegate, options: TerminalOptions())
+        let start = TerminalEventTime.now().uptimeNanoseconds
+        terminal.terminalLock.withLock {
+            send(terminal, control: "a=T,f=32,s=1,v=1,i=42,c=1,r=1,C=1,q=2", payload: [230, 50, 50, 255])
+            send(terminal, control: "a=f,f=32,s=1,v=1,i=42,z=1,X=1,q=2", payload: [50, 120, 240, 255])
+            send(terminal, control: "a=a,i=42,r=1,z=1,q=2")
+            send(terminal, control: "a=a,i=42,s=3,v=1,q=2")
+        }
+        // Wait for the first notification, then let the timer run. A fixed
+        // sleep alone does not make sure that the timer fired on a loaded
+        // machine.
+        let first = firstNotification.wait(timeout: .now() + .seconds(5))
+        Thread.sleep(forTimeInterval: 0.2)
+        // Measure the interval: the wait and the sleep can be much longer
+        // than 200 ms, and the timer continues to fire until the stop command.
+        let end: UInt64 = terminal.terminalLock.withLock {
+            send(terminal, control: "a=a,i=42,s=1,q=2")
+            return TerminalEventTime.now().uptimeNanoseconds
+        }
+        // A fire that passed the serial check before the stop command can
+        // call the delegate a moment later. Let it complete before the count.
+        Thread.sleep(forTimeInterval: 0.05)
+        delegate.installSemaphore(nil)
+        let count = delegate.frameChangedCount
+
+        // 1 ms gaps without the floor give about one notification for each
+        // millisecond. With the floor, the maximum is one for each interval.
+        // Timers fire late, never early. The + 2 is for rounding and for one
+        // notification that was in progress when the animation stopped.
+        let elapsed = end &- start
+        let maxExpected = Int(elapsed / Terminal.kittyAnimationMinimumTimerIntervalNanoseconds) + 2
+        #expect(first == .success)
+        #expect(count >= 1)
+        #expect(count <= maxExpected)
+    }
+
+    @Test func animationControlAndFrameMutationsMarkScreenDirty() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal()
+        send(terminal, control: "a=T,f=32,s=1,v=1,i=1,c=1,r=1,C=1", payload: [10, 20, 30, 255])
+        send(terminal, control: "a=f,f=32,s=1,v=1,i=1,z=100,X=1", payload: [40, 50, 60, 255])
+
+        // Explicit frame jump while stopped (a=a,c=2) must mark screen dirty.
+        terminal.clearUpdateRange()
+        send(terminal, control: "a=a,i=1,c=2")
+        #expect(terminal.getUpdateRange() != nil)
+
+        // Editing the currently displayed frame (a=f,r=2) must mark screen dirty.
+        terminal.clearUpdateRange()
+        send(terminal, control: "a=f,f=32,s=1,v=1,i=1,r=2,X=1", payload: [70, 80, 90, 255])
+        #expect(terminal.getUpdateRange() != nil)
+
+        // Composing onto the currently displayed frame (a=c,c=2,r=1) must mark screen dirty.
+        terminal.clearUpdateRange()
+        send(terminal, control: "a=c,i=1,c=2,r=1,C=1")
+        #expect(terminal.getUpdateRange() != nil)
+    }
 }

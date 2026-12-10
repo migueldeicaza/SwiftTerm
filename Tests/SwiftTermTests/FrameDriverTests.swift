@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import Foundation
 import Testing
 
 @testable import SwiftTerm
@@ -416,6 +417,54 @@ struct FrameDriverTests {
         #expect(view.diagnostics.mainHops == hops)
         #expect(delegate.positions == [1])
         #expect(view.caretView.style == .steadyUnderline)
+        view.frameDriver.shutdown()
+    }
+
+    /// The Kitty animation timer runs on a background queue while the
+    /// terminal is idle. When it moves an animation to a new frame, the view
+    /// must wake its frame driver, or the new frame stays invisible until an
+    /// unrelated redraw.
+    @Test func kittyAnimationTimerWakesTheFrameDriver() async throws {
+        let view = TerminalView(
+            frame: .zero,
+            font: nil,
+            options: TerminalOptions(cols: 20, rows: 4, scrollback: 20))
+        let terminal = try #require(view.terminal)
+        func kitty(_ control: String, _ payload: [UInt8] = []) -> String {
+            "\u{1b}_G\(control);\(Data(payload).base64EncodedString())\u{1b}\\"
+        }
+        // The 60 s gaps keep the real timer out of this test.
+        view.feed(text: kitty("a=T,f=32,s=1,v=1,i=1,c=1,r=1,C=1,q=2", [230, 50, 50, 255])
+            + kitty("a=f,f=32,s=1,v=1,i=1,z=60000,X=1,q=2", [50, 120, 240, 255])
+            + kitty("a=a,i=1,r=1,z=60000,q=2")
+            + kitty("a=a,i=1,s=3,v=1,q=2"))
+        await drainMainQueue()
+        view.frameDriver.resetCounters()
+
+        let serial = terminal.terminalLock.withLock { terminal.kittyAnimationTimerSerial }
+        let afterGap = TerminalEventTime.now().uptimeNanoseconds + 61_000_000_000
+        func fireOnBackgroundQueue(serial: UInt64) async {
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global().async {
+                    terminal.fireKittyAnimationTimer(serial: serial, monotonicNanoseconds: afterGap)
+                    done.resume()
+                }
+            }
+        }
+
+        // A superseded timer does not change a frame and does not wake the driver.
+        await fireOnBackgroundQueue(serial: serial &- 1)
+        await drainMainQueue()
+        #expect(view.frameDriver.currentCounters.deliveries == 0)
+
+        // The current timer moves to frame 2 and wakes the driver one time.
+        await fireOnBackgroundQueue(serial: serial)
+        await drainMainQueue()
+        #expect(view.frameDriver.currentCounters.deliveries == 1)
+
+        // Stop the animation, so that no 60 s timer item stays on the queue.
+        view.feed(text: kitty("a=a,i=1,s=1,q=2"))
+        await drainMainQueue()
         view.frameDriver.shutdown()
     }
 

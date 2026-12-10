@@ -765,6 +765,7 @@ extension Terminal {
             if index == animation.currentIndex {
                 image.contentGeneration = nextKittyGeneration()
                 animation.frameShownAtNanoseconds = nil
+                updateFullScreen()
             }
         }
         image.animation = animation
@@ -803,6 +804,7 @@ extension Terminal {
             animation.currentIndex = current - 1
             animation.frameShownAtNanoseconds = nil
             image.contentGeneration = nextKittyGeneration()
+            updateFullScreen()
         }
         if control.height > 0 {
             animation.maxLoops = UInt32(control.height - 1)
@@ -903,6 +905,7 @@ extension Terminal {
         }
         if destinationFrame - 1 == animation.currentIndex {
             image.contentGeneration = nextKittyGeneration()
+            updateFullScreen()
         }
         kittyGraphicsState.imagesById[resolved.imageId] = image
         _ = nextKittyGeneration()
@@ -2755,6 +2758,12 @@ extension Terminal {
     public func kittyGraphicsAdvanceAnimations(
         monotonicNanoseconds now: UInt64
     ) -> UInt64? {
+        advanceKittyAnimationsLocked(monotonicNanoseconds: now).nextDeadline
+    }
+
+    private func advanceKittyAnimationsLocked(
+        monotonicNanoseconds now: UInt64
+    ) -> (nextDeadline: UInt64?, changed: Bool) {
         kittyGraphicsState.activeIsAlternate = isCurrentBufferAlternate
         let store = kittyGraphicsState.active
         var nextDeadline: UInt64?
@@ -2820,29 +2829,61 @@ extension Terminal {
         if changed {
             updateFullScreen()
         }
-        return nextDeadline
+        return (nextDeadline, changed)
     }
 
-    private func scheduleKittyAnimationTimer() {
+    /// Advances the animations to `now` and arms the timer for the next
+    /// deadline. Call with ``terminalLock`` held.
+    ///
+    /// - Returns: `true` when an animation moved to a new frame.
+    @discardableResult
+    private func scheduleKittyAnimationTimer(
+        monotonicNanoseconds now: UInt64 = TerminalEventTime.now().uptimeNanoseconds
+    ) -> Bool {
         kittyAnimationTimerSerial &+= 1
         let serial = kittyAnimationTimerSerial
-        let now = TerminalEventTime.now().uptimeNanoseconds
-        guard let deadline = kittyGraphicsAdvanceAnimations(monotonicNanoseconds: now) else { return }
-        // The work item re-arms itself for as long as an animation is running,
-        // so it must not keep the terminal alive: a looping animation would
-        // otherwise pin the terminal, both buffers and every decoded image for
-        // the lifetime of the process after the view goes away.
-        let workItem = TerminalEventWorkItem { [weak self] in
-            guard let self else { return }
-            self.terminalLock.withLock {
-                guard self.kittyAnimationTimerSerial == serial else { return }
-                _ = self.kittyGraphicsAdvanceAnimations(
+        let (deadline, changed) = advanceKittyAnimationsLocked(monotonicNanoseconds: now)
+        if let deadline {
+            // The work item re-arms itself for as long as an animation is running,
+            // so it must not keep the terminal alive: a looping animation would
+            // otherwise pin the terminal, both buffers and every decoded image for
+            // the lifetime of the process after the view goes away.
+            let workItem = TerminalEventWorkItem { [weak self] in
+                guard let self else { return }
+                self.fireKittyAnimationTimer(
+                    serial: serial,
                     monotonicNanoseconds: TerminalEventTime.now().uptimeNanoseconds)
-                self.scheduleKittyAnimationTimer()
             }
+            let armed = Self.kittyAnimationTimerDeadline(nextDeadline: deadline, now: now)
+            scheduleEventTimer(.kittyAnimation,
+                deadline: .init(uptimeNanoseconds: armed), execute: workItem)
         }
-        scheduleEventTimer(.kittyAnimation,
-            deadline: .init(uptimeNanoseconds: deadline), execute: workItem)
+        return changed
+    }
+
+    /// The shortest interval between two fires of the animation timer: one
+    /// frame at 120 Hz. No display shows frames faster.
+    static let kittyAnimationMinimumTimerIntervalNanoseconds: UInt64 = 8_000_000
+
+    /// Returns the time to arm the animation timer for `nextDeadline`.
+    ///
+    /// A program can set a frame gap of 1 ms. Without a floor, the timer then
+    /// fires 1000 times a second and marks the full screen dirty each time.
+    /// The floor applies to the timer only. The stored frame gaps do not
+    /// change, so ``kittyGraphicsAdvanceAnimations(monotonicNanoseconds:)``
+    /// with a caller-supplied clock is not affected.
+    static func kittyAnimationTimerDeadline(nextDeadline: UInt64, now: UInt64) -> UInt64 {
+        let floor = now &+ kittyAnimationMinimumTimerIntervalNanoseconds
+        // On overflow of the floor, use the deadline as it is.
+        return floor < now ? nextDeadline : max(nextDeadline, floor)
+    }
+
+    func fireKittyAnimationTimer(serial: UInt64, monotonicNanoseconds now: UInt64) {
+        let delegate: TerminalDelegate? = terminalLock.withLock {
+            guard kittyAnimationTimerSerial == serial else { return nil }
+            return scheduleKittyAnimationTimer(monotonicNanoseconds: now) ? tdel : nil
+        }
+        delegate?.kittyGraphicsAnimationFrameChanged(source: self)
     }
 
     /// Invalidates the previous screen's timer and starts the active screen's
