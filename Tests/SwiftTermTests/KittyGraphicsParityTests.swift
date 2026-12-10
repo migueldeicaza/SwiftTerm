@@ -557,6 +557,8 @@ struct KittyGraphicsParityTests {
 
     @Test func animationTimerLimitsNotificationRateForShortGaps() throws {
         let delegate = AnimationFrameTrackingDelegate()
+        let firstNotification = DispatchSemaphore(value: 0)
+        delegate.installSemaphore(firstNotification)
         let terminal = Terminal(delegate: delegate, options: TerminalOptions())
         let start = TerminalEventTime.now().uptimeNanoseconds
         terminal.terminalLock.withLock {
@@ -565,9 +567,13 @@ struct KittyGraphicsParityTests {
             send(terminal, control: "a=a,i=42,r=1,z=1,q=2")
             send(terminal, control: "a=a,i=42,s=3,v=1,q=2")
         }
+        // Wait for the first notification, then let the timer run. A fixed
+        // sleep alone does not make sure that the timer fired on a loaded
+        // machine.
+        let first = firstNotification.wait(timeout: .now() + .seconds(5))
         Thread.sleep(forTimeInterval: 0.2)
-        // Measure the interval: a loaded machine can sleep much longer than
-        // 200 ms, and the timer continues to fire until the stop command.
+        // Measure the interval: the wait and the sleep can be much longer
+        // than 200 ms, and the timer continues to fire until the stop command.
         let end: UInt64 = terminal.terminalLock.withLock {
             send(terminal, control: "a=a,i=42,s=1,q=2")
             return TerminalEventTime.now().uptimeNanoseconds
@@ -575,6 +581,7 @@ struct KittyGraphicsParityTests {
         // A fire that passed the serial check before the stop command can
         // call the delegate a moment later. Let it complete before the count.
         Thread.sleep(forTimeInterval: 0.05)
+        delegate.installSemaphore(nil)
         let count = delegate.frameChangedCount
 
         // 1 ms gaps without the floor give about one notification for each
@@ -583,6 +590,7 @@ struct KittyGraphicsParityTests {
         // notification that was in progress when the animation stopped.
         let elapsed = end &- start
         let maxExpected = Int(elapsed / Terminal.kittyAnimationMinimumTimerIntervalNanoseconds) + 2
+        #expect(first == .success)
         #expect(count >= 1)
         #expect(count <= maxExpected)
     }

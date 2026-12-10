@@ -461,6 +461,10 @@ struct FrameDriverTests {
         await fireOnBackgroundQueue(serial: serial)
         await drainMainQueue()
         #expect(view.frameDriver.currentCounters.deliveries == 1)
+
+        // Stop the animation, so that no 60 s timer item stays on the queue.
+        view.feed(text: kitty("a=a,i=1,s=1,q=2"))
+        await drainMainQueue()
         view.frameDriver.shutdown()
     }
 

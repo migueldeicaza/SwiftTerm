@@ -131,6 +131,19 @@ the same conditions before you render them.
 SwiftTerm schedules Kitty animations automatically. A normal host must not add
 a second animation timer.
 
+The animation timer runs while the terminal is idle, when no program output
+causes a redraw. When the timer moves an animation to a new frame, SwiftTerm
+calls ``TerminalDelegate/kittyGraphicsAnimationFrameChanged(source:)``. A host
+that draws the terminal itself must implement this method and wake its render
+loop there. If it does not, the new frame stays invisible until a different
+event causes a redraw. `TerminalView` does this for you.
+
+SwiftTerm calls the method on a background timer queue after it releases
+``Terminal/terminalLock``. On WASI, it calls the method from the host event
+poll. Do not change UI state in the method. Schedule a redraw, then take the
+lock in your render loop and read a new snapshot. SwiftTerm calls the method no
+more than one time in each 8 ms, also when a program sets shorter frame gaps.
+
 ``Terminal/kittyGraphicsAdvanceAnimations(monotonicNanoseconds:)`` is available
 for deterministic tests and integrations that intentionally supply a monotonic
 clock. This method changes terminal state. Call it while you hold
@@ -150,6 +163,7 @@ the next deadline in that epoch, or `nil` when no animation needs a timer.
 - ``Terminal/terminalLock``
 - ``Terminal/kittyGraphicsRenderSnapshot()``
 - ``Terminal/kittyGraphicsAdvanceAnimations(monotonicNanoseconds:)``
+- ``TerminalDelegate/kittyGraphicsAnimationFrameChanged(source:)``
 
 ### Renderer Values
 
