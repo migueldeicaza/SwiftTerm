@@ -157,7 +157,6 @@ private final class TerminalRenderSession {
 private struct TerminalRenderState {
 #if canImport(MetalKit)
     var renderer: MetalTerminalRenderer?
-    var needsExternalDraw = false
 #endif
 }
 
@@ -971,7 +970,6 @@ final class TerminalRenderOwner: Sendable {
                                    needsExternalDraw: Bool,
                                    in state: inout TerminalRenderState) {
         state.renderer = renderer
-        state.needsExternalDraw = needsExternalDraw
         installedMetalRenderer.withLock {
             $0 = renderer.map {
                 InstalledMetalRenderer(renderer: $0, needsExternalDraw: needsExternalDraw)
@@ -1074,13 +1072,34 @@ final class TerminalRenderOwner: Sendable {
             withRenderState { $0.renderer?.render() }
             return
         }
+        // Do not wait for a drawable that the frame would discard: with no
+        // prepared snapshot, or with a frame still in flight, there is
+        // nothing to draw into it.
+        let ready = withRenderState { state in
+            guard let renderer = currentRenderer(installed.renderer, in: state) else {
+                return false
+            }
+            return renderer.readyForDrawable()
+        }
+        guard ready else { return }
         let acquired = surface.acquireDrawableFrame()
         withRenderState { state in
-            // A renderer replaced during the wait draws its own next frame;
-            // this drawable belongs to the old surface.
-            guard let renderer = state.renderer, renderer === installed.renderer else { return }
-            renderer.render(acquiredFrame: acquired)
+            currentRenderer(installed.renderer, in: state)?.render(acquiredFrame: acquired)
         }
+    }
+
+    /// Returns `expected` if it is still the installed renderer. If the
+    /// renderer changed while this frame was outside the render domain, the
+    /// frame is dropped (its drawable belongs to the old surface) and the new
+    /// renderer is asked for a frame, so the change that started this one is
+    /// not lost.
+    private func currentRenderer (_ expected: MetalTerminalRenderer,
+                                  in state: TerminalRenderState) -> MetalTerminalRenderer? {
+        if let renderer = state.renderer, renderer === expected {
+            return renderer
+        }
+        state.renderer?.requestRedraw?()
+        return nil
     }
 
     func discardPreparedMetalSnapshot () {

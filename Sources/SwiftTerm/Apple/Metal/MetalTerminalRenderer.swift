@@ -1380,11 +1380,33 @@ final class MetalTerminalRenderer {
         preparedSnapshot = nil
     }
 
+    /// Whether a frame drawn now would use a drawable: a snapshot is prepared
+    /// and no committed frame holds the frame permit.
+    ///
+    /// The owner calls this inside the render domain before it waits for a
+    /// drawable outside it, so a frame that cannot draw does not wait in
+    /// `nextDrawable()` for a drawable it would discard. A frame that finds
+    /// the permit held is marked for a redraw, as ``render(frame:)`` does.
+    /// The permit is not kept: the frame takes it when it draws.
+    func readyForDrawable() -> Bool {
+        guard preparedSnapshot != nil else { return false }
+        guard frameSemaphore.wait(timeout: .now()) == .success else {
+            markPendingRedraw()
+            return false
+        }
+        frameSemaphore.signal()
+        return true
+    }
+
     /// Renders one frame into the current target.
     ///
-    /// A main-actor MTKView adapter supplies `frame`. The detached layer path
-    /// acquires one from `renderSurface`. In both cases snapshot preparation,
-    /// including terminal-lock work, finishes before drawable acquisition.
+    /// A main-actor MTKView adapter supplies `frame`. With no `frame`, the
+    /// renderer acquires one from `renderSurface` itself: only the off-screen
+    /// `TerminalRenderOwner.renderMetalSnapshot` and hosts that own their
+    /// renderer do this. The render loop acquires its drawable outside the
+    /// render domain and calls ``render(acquiredFrame:)``. In all cases
+    /// snapshot preparation, including terminal-lock work, finishes before
+    /// drawable acquisition.
     func render(frame suppliedFrame: MetalDrawableFrame? = nil) {
         render(from: suppliedFrame.map { .acquired($0) } ?? .surface)
     }
