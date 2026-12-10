@@ -161,6 +161,21 @@ private struct TerminalRenderState {
 #endif
 }
 
+#if canImport(MetalKit)
+/// The installed renderer, for the uses that do not need the render domain.
+///
+/// The render domain is held for a whole frame, and on the detached path that
+/// once included the wait in `nextDrawable()`, up to a second when drawables
+/// are scarce (a full-screen window). Every use here touches only what the
+/// renderer synchronizes itself: its counters (its own lock), the cursor blink
+/// controller (main actor) and its immutable `Sendable` surface. So a
+/// keystroke's blink reset or a diagnostics read never waits for a frame.
+private struct InstalledMetalRenderer {
+    let renderer: MetalTerminalRenderer
+    let needsExternalDraw: Bool
+}
+#endif
+
 private struct PendingSynchronizedOutputWatchdogUpdate: Sendable {
     let active: Bool
     let generation: UInt64
@@ -175,12 +190,20 @@ private struct PendingSynchronizedOutputWatchdogUpdate: Sendable {
 ///
 /// `RenderLoop.frameLock -> render domain -> session lifecycle lock
 /// -> TerminalLock`.
+///
+/// The installed-renderer lock is a leaf: it is taken alone or inside the
+/// render domain, and nothing is taken while it is held. No drawable is waited
+/// for inside the render domain on the render loop (``renderMetal(frame:)``).
 final class TerminalRenderOwner: Sendable {
     let mailbox = TerminalRenderMailbox()
     let synchronizedOutputWatchdog = SynchronizedOutputWatchdog()
     private let session = Locked<TerminalRenderSession?>(nil)
     private let publishedVisibility = Locked(TerminalVisibility.potentiallyVisible)
     private let renderState = Locked(TerminalRenderState())
+#if canImport(MetalKit)
+    /// Written only inside the render domain, together with `renderState`.
+    private let installedMetalRenderer = Locked<InstalledMetalRenderer?>(nil)
+#endif
     // Geometry calls outside feed can leave an inactive update pending. If no
     // feed follows, the stale event is harmless because Terminal checks both
     // the active flag and generation before it clears the mode.
@@ -926,8 +949,7 @@ final class TerminalRenderOwner: Sendable {
         withRenderState { state in
             precondition(state.renderer == nil,
                          "Install a Metal renderer only after removing the old renderer")
-            state.renderer = renderer
-            state.needsExternalDraw = needsExternalDraw
+            setMetalRenderer(renderer, needsExternalDraw: needsExternalDraw, in: &state)
         }
     }
 
@@ -938,23 +960,41 @@ final class TerminalRenderOwner: Sendable {
                      "Metal replacement cannot wait while the terminal lock is held")
         return withRenderState { state in
             guard state.renderer?.waitForIdle() != false else { return false }
-            state.renderer = renderer
-            state.needsExternalDraw = needsExternalDraw
+            setMetalRenderer(renderer, needsExternalDraw: needsExternalDraw, in: &state)
             return true
         }
     }
 
+    /// Changes the renderer inside the render domain and publishes it to the
+    /// uses that do not take that domain.
+    private func setMetalRenderer (_ renderer: MetalTerminalRenderer?,
+                                   needsExternalDraw: Bool,
+                                   in state: inout TerminalRenderState) {
+        state.renderer = renderer
+        state.needsExternalDraw = needsExternalDraw
+        installedMetalRenderer.withLock {
+            $0 = renderer.map {
+                InstalledMetalRenderer(renderer: $0, needsExternalDraw: needsExternalDraw)
+            }
+        }
+    }
+
+    private var installed: InstalledMetalRenderer? {
+        installedMetalRenderer.withLock { $0 }
+    }
+
     var hasMetalRenderer: Bool {
-        withRenderState { $0.renderer != nil }
+        installed != nil
     }
 
     var metalNeedsExternalDraw: Bool {
-        withRenderState { $0.renderer != nil && $0.needsExternalDraw }
+        installed?.needsExternalDraw == true
     }
 
+    /// Called for every keystroke: it must never wait for a frame.
     @MainActor
     func resetMetalCursorBlinkAfterInput() {
-        withRenderState { $0.renderer?.resetCursorBlinkAfterInput() }
+        installed?.renderer.resetCursorBlinkAfterInput()
     }
 
     var metalHasPreparedSnapshot: Bool {
@@ -1021,8 +1061,26 @@ final class TerminalRenderOwner: Sendable {
             context: context)
     }
 
+    /// Draws the prepared snapshot. With no `frame`, a detached surface's
+    /// drawable is acquired first, outside the render domain: `nextDrawable()`
+    /// can block up to a second when drawables are scarce, and the main
+    /// actor's own uses of the render domain must not wait behind it.
     func renderMetal (frame: MetalDrawableFrame? = nil) {
-        withRenderState { $0.renderer?.render(frame: frame) }
+        if let frame {
+            withRenderState { $0.renderer?.render(frame: frame) }
+            return
+        }
+        guard let installed, let surface = installed.renderer.detachedSurface else {
+            withRenderState { $0.renderer?.render() }
+            return
+        }
+        let acquired = surface.acquireDrawableFrame()
+        withRenderState { state in
+            // A renderer replaced during the wait draws its own next frame;
+            // this drawable belongs to the old surface.
+            guard let renderer = state.renderer, renderer === installed.renderer else { return }
+            renderer.render(acquiredFrame: acquired)
+        }
     }
 
     func discardPreparedMetalSnapshot () {
@@ -1040,22 +1098,21 @@ final class TerminalRenderOwner: Sendable {
                      "Metal teardown cannot wait while the terminal lock is held")
         return withRenderState { state in
             guard state.renderer?.waitForIdle() != false else { return false }
-            state.renderer = nil
-            state.needsExternalDraw = false
+            setMetalRenderer(nil, needsExternalDraw: false, in: &state)
             return true
         }
     }
 
     var completedMetalRenders: Int {
-        withRenderState { $0.renderer?.completedRenders ?? 0 }
+        installed?.renderer.completedRenders ?? 0
     }
 
     var metalProfileCounters: MetalProfileCounters? {
-        withRenderState { $0.renderer?.profileCounters }
+        installed?.renderer.profileCounters
     }
 
     func resetMetalCounters () {
-        withRenderState { $0.renderer?.resetRenderCounter() }
+        installed?.renderer.resetRenderCounter()
     }
 #endif
 }
