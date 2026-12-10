@@ -2832,6 +2832,10 @@ extension Terminal {
         return (nextDeadline, changed)
     }
 
+    /// Advances the animations to `now` and arms the timer for the next
+    /// deadline. Call with ``terminalLock`` held.
+    ///
+    /// - Returns: `true` when an animation moved to a new frame.
     @discardableResult
     private func scheduleKittyAnimationTimer(
         monotonicNanoseconds now: UInt64 = TerminalEventTime.now().uptimeNanoseconds
@@ -2850,10 +2854,28 @@ extension Terminal {
                     serial: serial,
                     monotonicNanoseconds: TerminalEventTime.now().uptimeNanoseconds)
             }
+            let armed = Self.kittyAnimationTimerDeadline(nextDeadline: deadline, now: now)
             scheduleEventTimer(.kittyAnimation,
-                deadline: .init(uptimeNanoseconds: deadline), execute: workItem)
+                deadline: .init(uptimeNanoseconds: armed), execute: workItem)
         }
         return changed
+    }
+
+    /// The shortest interval between two fires of the animation timer: one
+    /// frame at 120 Hz. No display shows frames faster.
+    static let kittyAnimationMinimumTimerIntervalNanoseconds: UInt64 = 8_000_000
+
+    /// Returns the time to arm the animation timer for `nextDeadline`.
+    ///
+    /// A program can set a frame gap of 1 ms. Without a floor, the timer then
+    /// fires 1000 times a second and marks the full screen dirty each time.
+    /// The floor applies to the timer only. The stored frame gaps do not
+    /// change, so ``kittyGraphicsAdvanceAnimations(monotonicNanoseconds:)``
+    /// with a caller-supplied clock is not affected.
+    static func kittyAnimationTimerDeadline(nextDeadline: UInt64, now: UInt64) -> UInt64 {
+        let floor = now &+ kittyAnimationMinimumTimerIntervalNanoseconds
+        // On overflow of the floor, use the deadline as it is.
+        return floor < now ? nextDeadline : max(nextDeadline, floor)
     }
 
     func fireKittyAnimationTimer(serial: UInt64, monotonicNanoseconds now: UInt64) {

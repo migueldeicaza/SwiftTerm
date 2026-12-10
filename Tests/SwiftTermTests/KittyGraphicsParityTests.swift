@@ -540,6 +540,41 @@ struct KittyGraphicsParityTests {
         #expect(!delegate.observedTerminalLock)
     }
 
+    @Test func animationTimerDeadlineHasMinimumInterval() {
+        let floor = Terminal.kittyAnimationMinimumTimerIntervalNanoseconds
+        let now: UInt64 = 1_000_000_000
+
+        // A 1 ms gap is armed at the floor, not at 1 ms.
+        #expect(Terminal.kittyAnimationTimerDeadline(
+            nextDeadline: now + 1_000_000, now: now) == now + floor)
+        // A deadline after the floor is not changed.
+        #expect(Terminal.kittyAnimationTimerDeadline(
+            nextDeadline: now + 300_000_000, now: now) == now + 300_000_000)
+        // A clock value near the maximum does not wrap to an early deadline.
+        #expect(Terminal.kittyAnimationTimerDeadline(
+            nextDeadline: UInt64.max, now: UInt64.max - 1) == UInt64.max)
+    }
+
+    @Test func animationTimerLimitsNotificationRateForShortGaps() throws {
+        let delegate = AnimationFrameTrackingDelegate()
+        let terminal = Terminal(delegate: delegate, options: TerminalOptions())
+        terminal.terminalLock.withLock {
+            send(terminal, control: "a=T,f=32,s=1,v=1,i=42,c=1,r=1,C=1,q=2", payload: [230, 50, 50, 255])
+            send(terminal, control: "a=f,f=32,s=1,v=1,i=42,z=1,X=1,q=2", payload: [50, 120, 240, 255])
+            send(terminal, control: "a=a,i=42,r=1,z=1,q=2")
+            send(terminal, control: "a=a,i=42,s=3,v=1,q=2")
+        }
+        Thread.sleep(forTimeInterval: 0.2)
+        terminal.terminalLock.withLock {
+            send(terminal, control: "a=a,i=42,s=1,q=2")
+        }
+        // 1 ms gaps without the floor give about 200 notifications in 200 ms.
+        // With the 8 ms floor the maximum is 25. Timers fire late, never early.
+        let count = delegate.frameChangedCount
+        #expect(count >= 1)
+        #expect(count <= 26)
+    }
+
     @Test func animationControlAndFrameMutationsMarkScreenDirty() {
         let (terminal, _) = TerminalTestHarness.makeTerminal()
         send(terminal, control: "a=T,f=32,s=1,v=1,i=1,c=1,r=1,C=1", payload: [10, 20, 30, 255])
