@@ -62,6 +62,8 @@ public class TerminalAccessory: UIInputView, UIInputViewAudioFeedback {
         #if os(iOS)
         UIDevice.current.playInputClick()
         #endif
+        terminalView?.unmarkText()
+        terminalView?.resetInputBuffer()
         terminalView?.send (data)
     }
 
@@ -128,21 +130,29 @@ public class TerminalAccessory: UIInputView, UIInputViewAudioFeedback {
     
     @objc func up (_ sender: UIButton)
     {
+        terminalView?.unmarkText()
+        terminalView?.resetInputBuffer()
         startTimerForKeypress { self.terminalView?.sendKeyUp () }
     }
     
     @objc func down (_ sender: UIButton)
     {
+        terminalView?.unmarkText()
+        terminalView?.resetInputBuffer()
         startTimerForKeypress { self.terminalView?.sendKeyDown () }
     }
     
     @objc func left (_ sender: UIButton)
     {
+        terminalView?.unmarkText()
+        terminalView?.resetInputBuffer()
         startTimerForKeypress { self.terminalView?.sendKeyLeft() }
     }
     
     @objc func right (_ sender: UIButton)
     {
+        terminalView?.unmarkText()
+        terminalView?.resetInputBuffer()
         startTimerForKeypress { self.terminalView?.sendKeyRight() }
     }
 
