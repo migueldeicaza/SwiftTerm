@@ -3263,9 +3263,9 @@ extension TerminalView {
         case .alwaysWithModifier:
             return match.isExplicit && hasCommandModifier
         case .hover:
-            return linkHighlightRange == match.rowRanges
+            return (linkHighlightMatchRange ?? linkHighlightRange) == match.rowRanges
         case .hoverWithModifier:
-            return hasCommandModifier && linkHighlightRange == match.rowRanges
+            return hasCommandModifier && (linkHighlightMatchRange ?? linkHighlightRange) == match.rowRanges
         }
     }
 

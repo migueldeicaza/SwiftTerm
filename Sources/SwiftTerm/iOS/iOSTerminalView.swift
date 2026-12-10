@@ -319,7 +319,12 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         case stopped
     }
     private(set) var uiShutdownState = UIShutdownState.active
-    var linkHighlightRange: [Terminal.LinkMatch.RowRange]?
+    var linkHighlightRange: [Terminal.LinkMatch.RowRange]? {
+        // A highlight taken away takes its link's own ranges with it.
+        didSet { if linkHighlightRange == nil { linkHighlightMatchRange = nil } }
+    }
+    /// The ranges of the link the highlight was made for (see the macOS view).
+    var linkHighlightMatchRange: [Terminal.LinkMatch.RowRange]?
     private var lastPointerLocation: CGPoint?
     
     /**
