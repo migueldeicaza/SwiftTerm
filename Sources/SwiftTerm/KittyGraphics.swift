@@ -2758,6 +2758,12 @@ extension Terminal {
     public func kittyGraphicsAdvanceAnimations(
         monotonicNanoseconds now: UInt64
     ) -> UInt64? {
+        advanceKittyAnimationsLocked(monotonicNanoseconds: now).nextDeadline
+    }
+
+    private func advanceKittyAnimationsLocked(
+        monotonicNanoseconds now: UInt64
+    ) -> (nextDeadline: UInt64?, changed: Bool) {
         kittyGraphicsState.activeIsAlternate = isCurrentBufferAlternate
         let store = kittyGraphicsState.active
         var nextDeadline: UInt64?
@@ -2822,31 +2828,40 @@ extension Terminal {
         }
         if changed {
             updateFullScreen()
-            tdel?.kittyGraphicsAnimationFrameChanged(source: self)
         }
-        return nextDeadline
+        return (nextDeadline, changed)
     }
 
-    private func scheduleKittyAnimationTimer() {
+    @discardableResult
+    private func scheduleKittyAnimationTimer(
+        monotonicNanoseconds now: UInt64 = TerminalEventTime.now().uptimeNanoseconds
+    ) -> Bool {
         kittyAnimationTimerSerial &+= 1
         let serial = kittyAnimationTimerSerial
-        let now = TerminalEventTime.now().uptimeNanoseconds
-        guard let deadline = kittyGraphicsAdvanceAnimations(monotonicNanoseconds: now) else { return }
-        // The work item re-arms itself for as long as an animation is running,
-        // so it must not keep the terminal alive: a looping animation would
-        // otherwise pin the terminal, both buffers and every decoded image for
-        // the lifetime of the process after the view goes away.
-        let workItem = TerminalEventWorkItem { [weak self] in
-            guard let self else { return }
-            self.terminalLock.withLock {
-                guard self.kittyAnimationTimerSerial == serial else { return }
-                _ = self.kittyGraphicsAdvanceAnimations(
+        let (deadline, changed) = advanceKittyAnimationsLocked(monotonicNanoseconds: now)
+        if let deadline {
+            // The work item re-arms itself for as long as an animation is running,
+            // so it must not keep the terminal alive: a looping animation would
+            // otherwise pin the terminal, both buffers and every decoded image for
+            // the lifetime of the process after the view goes away.
+            let workItem = TerminalEventWorkItem { [weak self] in
+                guard let self else { return }
+                self.fireKittyAnimationTimer(
+                    serial: serial,
                     monotonicNanoseconds: TerminalEventTime.now().uptimeNanoseconds)
-                self.scheduleKittyAnimationTimer()
             }
+            scheduleEventTimer(.kittyAnimation,
+                deadline: .init(uptimeNanoseconds: deadline), execute: workItem)
         }
-        scheduleEventTimer(.kittyAnimation,
-            deadline: .init(uptimeNanoseconds: deadline), execute: workItem)
+        return changed
+    }
+
+    func fireKittyAnimationTimer(serial: UInt64, monotonicNanoseconds now: UInt64) {
+        let delegate: TerminalDelegate? = terminalLock.withLock {
+            guard kittyAnimationTimerSerial == serial else { return nil }
+            return scheduleKittyAnimationTimer(monotonicNanoseconds: now) ? tdel : nil
+        }
+        delegate?.kittyGraphicsAnimationFrameChanged(source: self)
     }
 
     /// Invalidates the previous screen's timer and starts the active screen's

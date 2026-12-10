@@ -301,11 +301,15 @@ public protocol TerminalDelegate: AnyObject {
         completion: @escaping @Sendable (KittyClipboardPermissionResult) -> Void
     ) -> Bool
 
-    /// Invoked when a Kitty Graphics Protocol animation advances to a new frame.
+    /// Invoked when the background Kitty Graphics Protocol animation timer
+    /// advances an animation to a new frame.
     ///
-    /// Called while `terminalLock` is held (including from the background
-    /// animation timer), so implementations must not re-enter `Terminal` or
-    /// mutate UI state directly; schedule a redraw on the UI/render loop instead.
+    /// Called after `terminalLock` is released (on a background timer queue on
+    /// non-WASI hosts), so implementations must not mutate UI state directly;
+    /// schedule a redraw on the UI/render loop instead. Direct callers of
+    /// `kittyGraphicsAdvanceAnimations(monotonicNanoseconds:)` do not trigger
+    /// this callback and should observe damage via `getUpdateRange()` or
+    /// `kittyGraphicsRenderSnapshot()`.
     ///
     /// The default implementation does nothing.
     func kittyGraphicsAnimationFrameChanged(source: Terminal)
