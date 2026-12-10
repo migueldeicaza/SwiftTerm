@@ -23,15 +23,16 @@ enum IOTimerQueue {
     /// Serial on purpose: the handlers take the terminal lock, and one at a
     /// time removes any question of ordering between them.
     ///
-    /// Runs at `.userInteractive` because handlers contend on `TerminalLock`
-    /// and `SynchronizedOutputWatchdog`'s condition with `.userInteractive`
-    /// main and render threads, and both primitives lack kernel priority
-    /// inheritance. The handlers do microsecond-scale UI-facing work (advancing
-    /// Kitty animation frames and unfreezing DECSET 2026 stalls).
+    /// Runs at `.userInitiated`, the QoS of the parse thread. `TerminalLock`
+    /// and `SynchronizedOutputWatchdog`'s condition have no kernel priority
+    /// inheritance, and `TerminalLock` is FIFO: a waiter at a lower QoS than
+    /// the parse thread can hold up the main and render threads behind it
+    /// until the scheduler runs it. No thread that takes the terminal lock
+    /// must run below the parse thread's QoS.
     ///
     /// The label matters beyond debugging — `ProfilingOwner.current` matches on
     /// it to attribute lock holds and waits to `.timer` rather than `.other`.
-    static let shared = DispatchQueue(label: "swiftterm-io-timers", qos: .userInteractive)
+    static let shared = DispatchQueue(label: "swiftterm-io-timers", qos: .userInitiated)
 }
 
 #endif // !SWIFTTERM_EMBEDDED
