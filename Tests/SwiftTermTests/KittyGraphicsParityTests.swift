@@ -558,6 +558,7 @@ struct KittyGraphicsParityTests {
     @Test func animationTimerLimitsNotificationRateForShortGaps() throws {
         let delegate = AnimationFrameTrackingDelegate()
         let terminal = Terminal(delegate: delegate, options: TerminalOptions())
+        let start = TerminalEventTime.now().uptimeNanoseconds
         terminal.terminalLock.withLock {
             send(terminal, control: "a=T,f=32,s=1,v=1,i=42,c=1,r=1,C=1,q=2", payload: [230, 50, 50, 255])
             send(terminal, control: "a=f,f=32,s=1,v=1,i=42,z=1,X=1,q=2", payload: [50, 120, 240, 255])
@@ -565,14 +566,25 @@ struct KittyGraphicsParityTests {
             send(terminal, control: "a=a,i=42,s=3,v=1,q=2")
         }
         Thread.sleep(forTimeInterval: 0.2)
-        terminal.terminalLock.withLock {
+        // Measure the interval: a loaded machine can sleep much longer than
+        // 200 ms, and the timer continues to fire until the stop command.
+        let end: UInt64 = terminal.terminalLock.withLock {
             send(terminal, control: "a=a,i=42,s=1,q=2")
+            return TerminalEventTime.now().uptimeNanoseconds
         }
-        // 1 ms gaps without the floor give about 200 notifications in 200 ms.
-        // With the 8 ms floor the maximum is 25. Timers fire late, never early.
+        // A fire that passed the serial check before the stop command can
+        // call the delegate a moment later. Let it complete before the count.
+        Thread.sleep(forTimeInterval: 0.05)
         let count = delegate.frameChangedCount
+
+        // 1 ms gaps without the floor give about one notification for each
+        // millisecond. With the floor, the maximum is one for each interval.
+        // Timers fire late, never early. The + 2 is for rounding and for one
+        // notification that was in progress when the animation stopped.
+        let elapsed = end &- start
+        let maxExpected = Int(elapsed / Terminal.kittyAnimationMinimumTimerIntervalNanoseconds) + 2
         #expect(count >= 1)
-        #expect(count <= 26)
+        #expect(count <= maxExpected)
     }
 
     @Test func animationControlAndFrameMutationsMarkScreenDirty() {
