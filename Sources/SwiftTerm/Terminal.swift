@@ -10392,34 +10392,100 @@ open class Terminal {
             targetCol -= 1
         }
 
+        let line = implicitLinkCells(rows: implicitLinkLineRows(containing: targetRow, in: buffer), in: buffer)
+        var text = line.text
+        var cells = line.cells
+        let roles = line.roles
+        let hasOneRole = line.hasOneRole
+
+        // A target after the last character of its row has no text.
+        guard let targetIndex = cells.firstIndex(where: { $0.row == targetRow && $0.col == targetCol }) else {
+            return nil
+        }
+
+        if !hasOneRole {
+            // Keep only the cells around the target that have its role.
+            let role = roles[targetIndex]
+            var first = targetIndex
+            while first > 0 && roles[first - 1] == role {
+                first -= 1
+            }
+            var end = targetIndex + 1
+            while end < roles.count && roles[end] == role {
+                end += 1
+            }
+            cells = Array(cells[first..<end])
+            text = implicitLinkText(of: cells[...], in: buffer)
+        }
+
+        return GhosttyImplicitLineMap(
+            text: text,
+            cells: cells,
+            targetRow: targetRow,
+            targetCol: targetCol
+        )
+    }
+
+    /// The rows of the logical line that contains `row`, as implicit link
+    /// lookup joins them: see `buildGhosttyImplicitLineMap`.
+    func implicitLinkLineRows(containing row: Int, in buffer: Buffer) -> ClosedRange<Int>
+    {
+        var startRow = row
+        while startRow > 0 && implicitLinkLineContinues(after: startRow - 1, in: buffer) {
+            startRow -= 1
+        }
+        var endRow = row
+        while endRow + 1 < buffer.lines.count && implicitLinkLineContinues(after: endRow, in: buffer) {
+            endRow += 1
+        }
+        return startRow...endRow
+    }
+
+    /// Whether the logical line of `row` continues on the next row. `row`
+    /// is not the last row of the buffer.
+    func implicitLinkLineContinues(after row: Int, in buffer: Buffer) -> Bool
+    {
+        guard buffer.lines[row + 1].isScreenEdgeWrapped else { return false }
         // A buffer without reflow keeps the cells after a narrower width.
         // A row that has text there is cut on the screen, so its text does
         // not continue on the next row.
-        let continues = { (row: Int) -> Bool in
-            guard buffer.lines[row + 1].isScreenEdgeWrapped else { return false }
-            let line = buffer.lines[row]
-            return line.count <= self.cols || line.getTrimmedLength() <= self.cols
-        }
-        var startRow = targetRow
-        while startRow > 0 && continues(startRow - 1) {
+        let line = buffer.lines[row]
+        return line.count <= cols || line.getTrimmedLength() <= cols
+    }
+
+    /// The rows of the logical line that contains `row`, as
+    /// `implicitLinkLineRows` gives them, or nil when the line has more than
+    /// `implicitURLMaximumCells` cells. The scan stops when the rows found
+    /// pass the limit, so its cost does not grow with the length of the
+    /// line. The result is the same for each row of a line.
+    func implicitURLLineRows(containing row: Int, in buffer: Buffer) -> ClosedRange<Int>?
+    {
+        var startRow = row
+        var endRow = row
+        let fits = { (endRow - startRow + 1) * self.cols <= Self.implicitURLMaximumCells }
+        while fits() && startRow > 0 && implicitLinkLineContinues(after: startRow - 1, in: buffer) {
             startRow -= 1
         }
-        var endRow = targetRow
-        while endRow + 1 < buffer.lines.count && continues(endRow) {
+        while fits() && endRow + 1 < buffer.lines.count && implicitLinkLineContinues(after: endRow, in: buffer) {
             endRow += 1
         }
+        return fits() ? startRow...endRow : nil
+    }
 
-        // One pass over the rows. The role of each cell is kept, so that a
-        // line with one role (the usual case) needs no second pass.
+    /// The text of `rows`, the cell of each character, and the OSC 133 role
+    /// of each cell. One pass over the rows. The role of each cell is kept,
+    /// so that a line with one role (the usual case) needs no second pass.
+    private func implicitLinkCells(rows: ClosedRange<Int>, in buffer: Buffer)
+        -> (text: String, cells: [GhosttyImplicitCellRef], roles: [UInt8], hasOneRole: Bool)
+    {
         var text = ""
         var cells: [GhosttyImplicitCellRef] = []
         var roles: [UInt8] = []
-        cells.reserveCapacity((endRow - startRow + 1) * cols)
-        roles.reserveCapacity((endRow - startRow + 1) * cols)
-        var targetIndex: Int?
+        cells.reserveCapacity(rows.count * cols)
+        roles.reserveCapacity(rows.count * cols)
         var hasOneRole = true
 
-        for row in startRow...endRow {
+        for row in rows {
             let line = buffer.lines[row]
             let limit = min(min(cols, line.count), line.getTrimmedLength())
             var col = 0
@@ -10437,9 +10503,6 @@ open class Terminal {
                 if let first = roles.first, first != role {
                     hasOneRole = false
                 }
-                if row == targetRow && col == targetCol {
-                    targetIndex = cells.count
-                }
                 text.append(character)
                 roles.append(role)
                 cells.append(
@@ -10451,40 +10514,102 @@ open class Terminal {
                 )
             }
         }
+        return (text, cells, roles, hasOneRole)
+    }
 
-        // A target after the last character of its row has no text.
-        guard let targetIndex else {
-            return nil
+    /// Reads the characters of `cells` again. An offset into the text of a
+    /// whole line is not a cell index when a combining mark joined the
+    /// character before it.
+    private func implicitLinkText(of cells: ArraySlice<GhosttyImplicitCellRef>, in buffer: Buffer) -> String
+    {
+        var text = ""
+        for cell in cells {
+            let character = buffer.lines[cell.row].packedView(at: cell.col).getCharacter()
+            text.append(character == "\u{0}" ? " " : character)
         }
+        return text
+    }
 
-        if !hasOneRole {
-            // Keep only the cells around the target that have its role.
-            let role = roles[targetIndex]
-            var first = targetIndex
-            while first > 0 && roles[first - 1] == role {
-                first -= 1
-            }
-            var end = targetIndex + 1
-            while end < roles.count && roles[end] == role {
+    /// The longest logical line, in cells, that `implicitURLRowRanges`
+    /// searches: its rows multiplied by the columns of the terminal. The
+    /// search runs again each time a row of the line changes, with the
+    /// terminal lock held, so a very long line that still receives output
+    /// (a file without line breaks) must not be searched on each frame. The
+    /// limit is in cells because the time of a search depends on the number
+    /// of cells, at each width of the terminal.
+    static let implicitURLMaximumCells = 4096
+
+    private static let ghosttyImplicitSchemeRegex = try? NSRegularExpression(pattern: ghosttyImplicitURLSchemes)
+
+    /// The columns of the URLs in the logical line `rows`, for each of its
+    /// rows. `rows` is a value from `implicitURLLineRows`.
+    ///
+    /// These are the implicit links of `linkMatch` that start with a scheme:
+    /// a cell is in a range when a lookup at that cell gives such a link.
+    /// Detected file paths are not included. The regular expression runs
+    /// once for the line, or once for each run of cells with the same
+    /// OSC 133 role.
+    func implicitURLRowRanges(inLogicalLine rows: ClosedRange<Int>, in buffer: Buffer) -> [LinkMatch.RowRange]
+    {
+        guard let regex = Self.ghosttyImplicitLinkRegex,
+              let schemeRegex = Self.ghosttyImplicitSchemeRegex else {
+            return []
+        }
+        let line = implicitLinkCells(rows: rows, in: buffer)
+        var ranges: [LinkMatch.RowRange] = []
+        var first = 0
+        while first < line.cells.count {
+            var end = first + 1
+            while end < line.cells.count && line.roles[end] == line.roles[first] {
                 end += 1
             }
-            cells = Array(cells[first..<end])
-            // Read the characters again. An offset into `text` is not a
-            // cell index when a combining mark joined the character before
-            // it.
-            text = ""
-            for cell in cells {
-                let character = buffer.lines[cell.row].packedView(at: cell.col).getCharacter()
-                text.append(character == "\u{0}" ? " " : character)
+            let cells = line.cells[first..<end]
+            first = end
+            let text = line.hasOneRole ? line.text : implicitLinkText(of: cells, in: buffer)
+            // Each URL starts with a scheme. Most lines have none, and then
+            // this one search is all the work.
+            guard schemeRegex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil else {
+                continue
+            }
+
+            // The matches are in ascending order: count characters from the
+            // end of the last match, not from the start of the text.
+            var index = text.startIndex
+            var offset = 0
+            for match in Self.ghosttyImplicitLinkMatches(in: text, using: regex) {
+                guard schemeRegex.firstMatch(in: text, options: .anchored, range: match.range) != nil,
+                      let textRange = text.scalarRange(for: match.range),
+                      !suppressGhosttyLikeMatch(textRange, in: text) else {
+                    continue
+                }
+                offset += text.distance(from: index, to: textRange.lowerBound)
+                let startOffset = offset
+                offset += text.distance(from: textRange.lowerBound, to: textRange.upperBound)
+                index = textRange.upperBound
+
+                let matchStart = ranges.count
+                for cell in cells.dropFirst(startOffset).prefix(offset - startOffset) {
+                    let cellEnd = cell.col + cell.width
+                    if ranges.count > matchStart, let last = ranges.last, last.row == cell.row {
+                        ranges[ranges.count - 1] = .init(row: cell.row, range: last.range.lowerBound..<cellEnd)
+                    } else {
+                        ranges.append(.init(row: cell.row, range: cell.col..<cellEnd))
+                    }
+                }
             }
         }
+        return ranges
+    }
 
-        return GhosttyImplicitLineMap(
-            text: text,
-            cells: cells,
-            targetRow: targetRow,
-            targetCol: targetCol
-        )
+    /// Whether `match` is a link that `implicitURLRowRanges` reports.
+    func isImplicitURL(_ match: LinkMatch, in buffer: Buffer) -> Bool
+    {
+        guard !match.isExplicit, let schemeRegex = Self.ghosttyImplicitSchemeRegex else {
+            return false
+        }
+        let range = NSRange(location: 0, length: (match.text as NSString).length)
+        return schemeRegex.firstMatch(in: match.text, options: .anchored, range: range) != nil
+            && implicitURLLineRows(containing: match.row, in: buffer) != nil
     }
 
     private func suppressGhosttyLikeMatch(_ range: Range<String.Index>, in text: String) -> Bool

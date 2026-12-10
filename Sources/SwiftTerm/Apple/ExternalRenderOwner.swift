@@ -145,6 +145,7 @@ extension FrameViewState {
             ranges.isEmpty ? nil : ranges.map { Terminal.LinkMatch.RowRange(row: $0.line, range: $0.range) }
         }
         linkHighlightMode = .hover
+        underlineDetectedLinks = false
         commandActive = false
         textBlinkVisible = true
         notifyUpdateChanges = false

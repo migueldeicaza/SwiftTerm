@@ -112,9 +112,11 @@ public enum LinkHighlightMode: Sendable {
     case hover
     /// Underline only when hovering and the modifier key is pressed.
     case hoverWithModifier
-    /// Always underline explicit links.
+    /// Always underline explicit links, and also the URLs detected in the
+    /// text when `underlineDetectedLinks` is true.
     case always
-    /// Underline explicit links only while the modifier is pressed.
+    /// Underline explicit links only while the modifier is pressed, and also
+    /// the URLs detected in the text when `underlineDetectedLinks` is true.
     case alwaysWithModifier
 }
 
@@ -610,6 +612,7 @@ struct FrameViewState: Sendable {
     // What TerminalSnapshot.refresh reads.
     let linkHighlightRange: [Terminal.LinkMatch.RowRange]?
     let linkHighlightMode: LinkHighlightMode
+    let underlineDetectedLinks: Bool
     let commandActive: Bool
     let textBlinkVisible: Bool
     let notifyUpdateChanges: Bool
@@ -654,6 +657,7 @@ struct FrameViewState: Sendable {
     init (view: TerminalView) {
         linkHighlightRange = view.linkHighlightRange
         linkHighlightMode = view.linkHighlightMode
+        underlineDetectedLinks = view.underlineDetectedLinks
         commandActive = view.commandActive
         textBlinkVisible = view.textBlinkVisible
         notifyUpdateChanges = view.notifyUpdateChanges
@@ -804,6 +808,9 @@ struct SnapshotRenderContext {
     let searchMatchFillColor: TTColor?
     /// The text color of a search match; `nil` keeps the cell's own color.
     let searchMatchForegroundColor: TTColor?
+    /// The columns of the detected URLs, by screen row from
+    /// `searchMatchFirstRow`; see `TerminalSnapshot.detectedLinkRows`.
+    let detectedLinkRows: [[Range<Int>]]
     let bidiHostPolicy: BidiHostPolicy
     let glyphFallbackProvider: (any TerminalGlyphFallbackProvider)?
     let cols: Int
@@ -820,7 +827,8 @@ struct SnapshotRenderContext {
                   nativeColors: snapshot.nativeColors(for: viewState.appearance),
                   cols: snapshot.cols, rows: snapshot.rowCount,
                   searchMatchRows: snapshot.searchMatchRows,
-                  searchMatchFirstRow: snapshot.firstRow)
+                  searchMatchFirstRow: snapshot.firstRow,
+                  detectedLinkRows: snapshot.detectedLinkRows)
     }
 
     init (viewState: FrameViewState, style: SnapshotStyle, ansiColors: [Color],
@@ -846,7 +854,8 @@ struct SnapshotRenderContext {
 
     private init (viewState: FrameViewState, style: SnapshotStyle,
                   nativeColors: SnapshotNativeColors, cols: Int, rows: Int,
-                  searchMatchRows: [[Range<Int>]] = [], searchMatchFirstRow: Int = 0) {
+                  searchMatchRows: [[Range<Int>]] = [], searchMatchFirstRow: Int = 0,
+                  detectedLinkRows: [[Range<Int>]] = []) {
         fonts = viewState.fonts
         cellDimension = viewState.cellDimension
         viewBounds = viewState.viewBounds
@@ -894,6 +903,7 @@ struct SnapshotRenderContext {
         searchMatchForegroundColor = nativeColors.searchMatchForegroundColor
         self.searchMatchRows = searchMatchFillColor == nil ? [] : searchMatchRows
         self.searchMatchFirstRow = searchMatchFirstRow
+        self.detectedLinkRows = detectedLinkRows
         bidiHostPolicy = viewState.bidiHostPolicy
         glyphFallbackProvider = viewState.glyphFallbackProvider
         self.cols = cols
@@ -947,6 +957,15 @@ struct SnapshotRenderContext {
         let index = absoluteRow - searchMatchFirstRow
         guard index >= 0, index < searchMatchRows.count else { return [] }
         return searchMatchRows[index]
+    }
+
+    /// The detected URL columns of the buffer row `absoluteRow`, in ascending
+    /// order; see `detectedLinkRows`.
+    @inline(__always)
+    func detectedLinkColumns (forRow absoluteRow: Int) -> [Range<Int>] {
+        let index = absoluteRow - searchMatchFirstRow
+        guard index >= 0, index < detectedLinkRows.count else { return [] }
+        return detectedLinkRows[index]
     }
 
     /// ``CellGeometry/baselineOffset(normalFont:cellHeight:)`` for the fonts and
@@ -3252,11 +3271,16 @@ extension TerminalView {
 
     func linkVisibleForClick(match: Terminal.LinkMatch, hasCommandModifier: Bool) -> Bool
     {
+        // The implicit links that `underlineDetectedLinks` underlines.
+        let isUnderlined = { [self] in
+            match.isExplicit ||
+                (underlineDetectedLinks && terminal.isImplicitURL(match, in: terminal.displayBuffer))
+        }
         switch linkHighlightMode {
         case .always:
-            return match.isExplicit
+            return isUnderlined()
         case .alwaysWithModifier:
-            return match.isExplicit && hasCommandModifier
+            return hasCommandModifier && isUnderlined()
         case .hover:
             return linkHighlightRange == match.rowRanges
         case .hoverWithModifier:
@@ -3272,9 +3296,11 @@ extension TerminalView {
     func implicitLinkCouldBeVisible(hasCommandModifier: Bool) -> Bool
     {
         switch linkHighlightMode {
-        case .always, .alwaysWithModifier:
-            // Both branches return `match.isExplicit`, so an implicit match never qualifies.
-            return false
+        case .always:
+            // Without `underlineDetectedLinks` only an explicit match qualifies.
+            return underlineDetectedLinks
+        case .alwaysWithModifier:
+            return underlineDetectedLinks && hasCommandModifier
         case .hover:
             return linkHighlightRange != nil
         case .hoverWithModifier:
