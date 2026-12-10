@@ -1076,6 +1076,11 @@ final class MetalTerminalRenderer {
     private static let profileEnabled = ProcessInfo.processInfo.environment["SWIFTTERM_PROFILE"] == "1"
 #endif
     private let renderSurface: (any MetalRenderSurface)?
+    /// The render-thread surface this renderer draws into, or nil for a
+    /// main-actor target. Immutable and `Sendable`: a host can acquire a
+    /// drawable from it without holding the renderer, then hand the frame to
+    /// ``render(acquiredFrame:)``.
+    var detachedSurface: (any MetalRenderSurface)? { renderSurface }
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let textPipeline: MTLRenderPipelineState
@@ -1375,12 +1380,57 @@ final class MetalTerminalRenderer {
         preparedSnapshot = nil
     }
 
+    /// Whether a frame drawn now would use a drawable: a snapshot is prepared
+    /// and no committed frame holds the frame permit.
+    ///
+    /// The owner calls this inside the render domain before it waits for a
+    /// drawable outside it, so a frame that cannot draw does not wait in
+    /// `nextDrawable()` for a drawable it would discard. A frame that finds
+    /// the permit held is marked for a redraw, as ``render(frame:)`` does.
+    /// The permit is not kept: the frame takes it when it draws.
+    func readyForDrawable() -> Bool {
+        guard preparedSnapshot != nil else { return false }
+        guard frameSemaphore.wait(timeout: .now()) == .success else {
+            markPendingRedraw()
+            return false
+        }
+        frameSemaphore.signal()
+        return true
+    }
+
     /// Renders one frame into the current target.
     ///
-    /// A main-actor MTKView adapter supplies `frame`. The detached layer path
-    /// acquires one from `renderSurface`. In both cases snapshot preparation,
-    /// including terminal-lock work, finishes before drawable acquisition.
+    /// A main-actor MTKView adapter supplies `frame`. With no `frame`, the
+    /// renderer acquires one from `renderSurface` itself: only the off-screen
+    /// `TerminalRenderOwner.renderMetalSnapshot` and hosts that own their
+    /// renderer do this. The render loop acquires its drawable outside the
+    /// render domain and calls ``render(acquiredFrame:)``. In all cases
+    /// snapshot preparation, including terminal-lock work, finishes before
+    /// drawable acquisition.
     func render(frame suppliedFrame: MetalDrawableFrame? = nil) {
+        render(from: suppliedFrame.map { .acquired($0) } ?? .surface)
+    }
+
+    /// Renders one frame into a drawable the caller already asked
+    /// ``detachedSurface`` for. A nil frame is an acquisition that failed:
+    /// the frame is skipped and drawn again later, as when the renderer's own
+    /// acquisition fails.
+    ///
+    /// This lets the owner wait for a drawable (`nextDrawable()` blocks up to
+    /// a second when drawables are scarce, as in full screen) before it takes
+    /// the render domain, so nothing else waits for that lock meanwhile.
+    func render(acquiredFrame: MetalDrawableFrame?) {
+        render(from: .acquired(acquiredFrame))
+    }
+
+    private enum FrameSource {
+        /// Acquire from `renderSurface` once the frame is known to draw.
+        case surface
+        /// A frame acquired by the caller; nil when that failed.
+        case acquired(MetalDrawableFrame?)
+    }
+
+    private func render(from source: FrameSource) {
         // Same event as the Core Graphics draw: only one renderer is active at
         // a time, and the report names which. Needed to compare the two paths
         // and to grade io-gaps.md G1.
@@ -1422,7 +1472,11 @@ final class MetalTerminalRenderer {
         }
 #endif
         let drawableInterval = Profiling.begin(.metalDrawable)
-        let drawableFrame = suppliedFrame ?? renderSurface?.acquireDrawableFrame()
+        let drawableFrame: MetalDrawableFrame?
+        switch source {
+        case .surface: drawableFrame = renderSurface?.acquireDrawableFrame()
+        case .acquired(let frame): drawableFrame = frame
+        }
         drawableInterval.end()
 #if canImport(os)
         if MetalTerminalRenderer.profileEnabled {
