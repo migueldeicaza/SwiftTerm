@@ -4067,7 +4067,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
     
-    public override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    open override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         let wasCommandActive = commandActive
         for press in presses {
             guard let key = press.key else { continue }
@@ -4119,7 +4119,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         super.pressesEnded(presses, with: event)
     }
 
-    public override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    open override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         let flags = withTerminal { $0.keyboardEnhancementFlags }
         for press in presses {
             // A press with no key is not a keyboard key. Do not reset the
