@@ -1230,31 +1230,58 @@ public final class Buffer {
         }
     }
     
-    /// The end of the cursor's line that a narrowing cut off: the line (and
-    /// which use of it, as lines are recycled), its change counter right
-    /// after the cut, the width it was cut to, a copy of it as it was before
-    /// the cut, and the cursor (and saved cursor, if on that line) then; and
-    /// the saved cursor as the resize left it, to tell a later DECSC.
+    /// The end of the cursor's line that a narrowing cut off, kept to put
+    /// back if the terminal widens again before anything writes to the line.
+    ///
+    /// Set when the copy is made (`keepCursorLineTail`): `line`, `recycled`,
+    /// `full`, `fullLength`, `marks`, `cursorColumns` and `savedColumns`.
+    /// Set by each resize that changes the columns: `width` and `copied`
+    /// (in `keepCursorLineTail` and `restoreCursorLineTail`), `generation`
+    /// (after the trim or the restore, so that only later writes move it),
+    /// and `savedXAfterCut` / `savedPendingWrapAfterCut` (at the end of
+    /// `resize`, so that a later DECSC can be seen).
     private struct CutCursorLine {
+        /// The line, and which use of it (lines are recycled).
         let line: BufferLine
         let recycled: UInt64
+        /// The line's change counter after the last resize.
         var generation: UInt64
+        /// The buffer width now: the cursor was clamped to it.
         var width: Int
+        /// The columns of `line` that hold the cells of `full`: the rest
+        /// comes from `full` when there is space again.
+        var copied: Int
+        /// A copy of the line before the cut, without images.
         let full: BufferLine
+        /// The columns of `full` to put back: the cells with text, and also
+        /// blank cells with a colour (an erase with a background colour).
         let fullLength: Int
         /// Its OSC 133 marks before the cut (the trim clamps them to the cut).
         let marks: [SemanticMark]
+        /// The cursor (and saved cursor, if on the line) before the cut.
         let cursorColumns: Int
         let savedColumns: Int?
+        /// The saved cursor as the last resize left it.
         var savedXAfterCut = -1
         var savedPendingWrapAfterCut = false
+
+        /// True when a width of `cols` cuts something off: cells, the
+        /// cursor or the saved cursor.
+        func cutsOff (_ cols: Int) -> Bool
+        {
+            fullLength > cols || cursorColumns > cols || (savedColumns ?? 0) > cols
+        }
     }
     private var cutCursorLine: CutCursorLine? = nil
 
     /// Nothing wrote to the cut line since (its counter, recorded after the
     /// cut, is the same; the line wasn't recycled for another), the cursor
-    /// is still on it where the cut left it (pending wrap included), and
-    /// the line after it isn't a continuation of it.
+    /// is on it where the cut left it (pending wrap included), and the line
+    /// after it isn't a continuation of it.
+    ///
+    /// The cursor is not followed between resizes: a cursor that goes to a
+    /// different line and comes back to the same place, with no write, does
+    /// not drop the copy.
     private func isUntouched (_ cut: CutCursorLine) -> Bool
     {
         let index = yBase + y
@@ -1278,15 +1305,29 @@ public final class Buffer {
         return cut
     }
 
+    /// The columns of `line` up to its last cell that is not the default
+    /// blank: text, and also blank cells with a colour.
+    private static func paintedLength (_ line: BufferLine) -> Int
+    {
+        let blank = PackedCell ()
+        var end = line.count
+        while end > 0 && line.packedCell (at: end - 1) == blank {
+            end -= 1
+        }
+        return end
+    }
+
     /// Before a narrowing trims the lines: if the cursor's line (on its own,
-    /// not wrapped) has text past `newCols`, a copy of it is kept. A program
-    /// that redraws its line after the resize writes to it, and the copy is
-    /// then dropped. Narrower again with nothing written since: the copy
-    /// already kept still holds the whole line.
+    /// not wrapped) has cells past `newCols`, or the cursor (or the saved
+    /// cursor on that line) is past `newCols`, a copy of the line is kept.
+    /// A program that redraws its line after the resize writes to it, and
+    /// the copy is then dropped. Narrower again with nothing written since:
+    /// the copy already kept still holds the whole line.
     private func keepCursorLineTail (newCols: Int, cursorColumns: Int, savedColumns: Int?)
     {
         if let cut = cutCursorLine {
             cutCursorLine?.width = min (cut.width, newCols)
+            cutCursorLine?.copied = min (cut.copied, newCols)
             return
         }
         let index = yBase + y
@@ -1295,31 +1336,40 @@ public final class Buffer {
         }
         let line = lines [index]
         let next = index + 1 < lines.count ? lines [index + 1] : nil
-        let length = line.getTrimmedLength ()
-        guard !line.isWrapped, next?.isWrapped != true, length > newCols else {
+        guard !line.isWrapped, next?.isWrapped != true else {
+            return
+        }
+        let length = Buffer.paintedLength (line)
+        guard length > newCols || cursorColumns > newCols || (savedColumns ?? 0) > newCols else {
             return
         }
         // Only the cells are put back: the copy holds no images.
         let full = BufferLine (from: line)
         full.images = nil
         cutCursorLine = CutCursorLine (line: line, recycled: line.recycleGeneration, generation: 0,
-                                       width: newCols, full: full, fullLength: length,
+                                       width: newCols, copied: min (length, newCols),
+                                       full: full, fullLength: length,
                                        marks: line.semanticMarks, cursorColumns: cursorColumns, savedColumns: savedColumns)
     }
 
     /// After a widening (its lines already widened): the cut line gets its
-    /// end back, as much as now fits. Returns the cursor's columns then.
+    /// end back, as much as now fits. A wide character that does not fit
+    /// whole stays out. Returns the cursor's columns then.
     private func restoreCursorLineTail (_ cut: CutCursorLine, newCols: Int) -> Int
     {
-        let end = min (cut.fullLength, newCols)
-        if end > cut.width {
-            cut.line.copyFrom (cut.full, srcCol: cut.width, dstCol: cut.width, len: end - cut.width)
-            cut.line.restoreSemanticMarks (cut.marks, width: newCols)
+        var end = min (cut.fullLength, newCols)
+        if end < cut.fullLength && end > cut.copied && cut.full [end - 1].width > 1 {
+            end -= 1
         }
-        if cut.fullLength <= newCols {
+        if end > cut.copied {
+            cut.line.copyFrom (cut.full, srcCol: cut.copied, dstCol: cut.copied, len: end - cut.copied)
+        }
+        cut.line.restoreSemanticMarks (cut.marks, width: newCols)
+        if end >= cut.fullLength && !cut.cutsOff (newCols) {
             cutCursorLine = nil
         } else {
             cutCursorLine?.width = newCols
+            cutCursorLine?.copied = max (cut.copied, end)
             cutCursorLine?.generation = cut.line.generation
         }
         return cut.cursorColumns
