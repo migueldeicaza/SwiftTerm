@@ -2250,12 +2250,11 @@ public final class Buffer {
         } else {
             _x = 0
         }
-        if _y >= _scrollBottom {
-            // Below the scroll region the cursor stays on its line, and the
-            // new line of the region does not continue it.
-            if _y != _scrollBottom { cause = .soft }
+        if _y == _scrollBottom {
             scroll(cause)
-        } else {
+        } else if _y < _rows - 1 {
+            // As a line feed, a wrap below the scroll region moves the
+            // cursor down without scrolling, and stops at the last row.
             let paragraphBidiState = _lines[_y + _yBase].bidiState
             _y += 1
             _lines.withLine(_y + _yBase) { line in
