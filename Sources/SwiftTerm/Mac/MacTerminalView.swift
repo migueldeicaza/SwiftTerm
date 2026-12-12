@@ -464,6 +464,8 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// Line 1 of the marked-text overlay, in view coordinates, for `firstRect`.
     /// It is not the caret's rect when line 1 starts on the row below the caret.
     private var markedTextFirstLineRect: NSRect?
+    /// The caret, and whether a wrap was pending, that the overlay was laid out for.
+    private var markedTextPlacement: (caret: CGRect, wrapPending: Bool)?
     private(set) var progressBarView: TerminalProgressBarView?
     private(set) var progressReportTimer: Timer?
     var schedulesProgressReportTimer = true
@@ -959,6 +961,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 #endif
         guard let prepared = prepareFrame(viewState: viewState) else { return }
         updateCursorPosition(from: prepared.cursor, rowCount: prepared.cursorRowCount)
+        moveMarkedTextToCaret()
         submitFrameDraw(prepared)
         scheduleDeferredFrameSideEffects(prepared.mainEffects)
     }
@@ -2864,6 +2867,21 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         updateMarkedTextOverlay()
     }
 
+    /// Moves the marked text, and the IME candidate window, to the caret when
+    /// a frame moved the caret or changed its pending wrap. An IME can mark
+    /// text before the program echoes the text it committed, and the echo
+    /// moves the caret.
+    func moveMarkedTextToCaret() {
+        guard markedTextStorage != nil else { return }
+        let wrapPending = withTerminal { $0.wraparound && $0.displayBuffer.pendingWrap }
+        if let placed = markedTextPlacement, placed.caret == caretFrame,
+           placed.wrapPending == wrapPending {
+            return
+        }
+        updateMarkedTextOverlay()
+        inputContext?.invalidateCharacterCoordinates()
+    }
+
     /// Shows or hides a floating overlay that previews in-progress marked text
     /// (e.g. dictation hypotheses or IME composition) at the current cursor position.
     private func updateMarkedTextOverlay() {
@@ -2872,6 +2890,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             markedTextOverlay = nil
             markedTextAdvanceCache = nil
             markedTextFirstLineRect = nil
+            markedTextPlacement = nil
             return
         }
 
@@ -2946,6 +2965,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         // column with a wrap pending, and with autowrap set any character goes
         // to the next row.
         let wrapPending = withTerminal { $0.wraparound && $0.displayBuffer.pendingWrap }
+        markedTextPlacement = (caret, wrapPending)
         let startsOnNextRow = firstColumns > 0 && (wrapPending || (caretX > 0
             && CGFloat(firstColumns) * cellDimension.width > overlayWidth - caretX + 0.25))
         let firstLineIndent = startsOnNextRow ? 0 : caretX

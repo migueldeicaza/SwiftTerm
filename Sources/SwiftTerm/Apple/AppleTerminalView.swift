@@ -4450,6 +4450,9 @@ extension TerminalView {
         guard let prepared = prepareFrame(viewState: viewState) else { return }
         applyFrameSideEffects(prepared.mainEffects)
         updateCursorPosition(from: prepared.cursor, rowCount: prepared.cursorRowCount)
+#if os(macOS)
+        moveMarkedTextToCaret()
+#endif
         submitFrameDraw(prepared)
     }
 
@@ -4674,6 +4677,9 @@ extension TerminalView {
                 }
             }
             self.applyFrameSideEffects(effects)
+#if os(macOS)
+            self.moveMarkedTextToCaret()
+#endif
         }
         let loop = RenderLoop {
             guard let effects = owner.renderPublishedFrame() else { return }
@@ -4819,6 +4825,9 @@ extension TerminalView {
         renderOwner.withUpdatedCursor(viewState: viewState) { [weak self] cursor, rowCount in
             self?.updateCursorPosition(from: cursor, rowCount: rowCount)
         }
+#if os(macOS)
+        moveMarkedTextToCaret()
+#endif
     }
 
     func updateCursorPosition (from cursor: SnapshotCursor?, rowCount: Int)
