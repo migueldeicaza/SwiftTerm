@@ -196,6 +196,33 @@ final class CursorLineTailTests {
         #expect(t.buffer.x != 1)
     }
 
+    // The copy is kept only because the saved cursor (col 50) is past the
+    // new width. A DECSC after the narrowing replaces that saved cursor:
+    // later resizes must not put the old one back.
+    @Test func aCursorSavedAfterTheNarrowingStaysAfterTwoWidenings() {
+        let t = make(cols: 80)
+        t.feed(text: "\u{1b}[51G\u{1b}7\rPassword:")
+        t.resize(cols: 20, rows: 6)
+        t.feed(text: "\u{1b}7")
+        t.resize(cols: 30, rows: 6)
+        t.resize(cols: 80, rows: 6)
+        t.feed(text: "\u{1b}8X")
+        #expect(text(t, 0) == "Password:X")
+        TerminalTestHarness.assertCursor(t.buffer, col: 10, row: 0)
+    }
+
+    @Test func aCursorSavedAfterTheNarrowingStaysAfterNarrowingAgain() {
+        let t = make(cols: 80)
+        t.feed(text: "\u{1b}[51G\u{1b}7\rPassword:")
+        t.resize(cols: 20, rows: 6)
+        t.feed(text: "\u{1b}7")
+        t.resize(cols: 15, rows: 6)
+        t.resize(cols: 80, rows: 6)
+        t.feed(text: "\u{1b}8X")
+        #expect(text(t, 0) == "Password:X")
+        TerminalTestHarness.assertCursor(t.buffer, col: 10, row: 0)
+    }
+
     @Test func clearingTheScrollbackDropsWhatWasKept() {
         let t = make(cols: 80)
         t.feed(text: "user@example.com's password: ")

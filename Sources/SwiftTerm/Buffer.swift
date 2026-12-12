@@ -1074,10 +1074,17 @@ public final class Buffer {
         // Before any line is resized: is the cut-off end of the cursor's
         // line (see keepCursorLineTail) still good to put back? Its saved
         // cursor comes back too only if nothing saved the cursor since.
+        // A DECSC since the last resize replaced the saved cursor: the cut
+        // forgets the old one, so that no later resize puts it back and it
+        // no longer keeps the copy alive (see cutsOff).
+        if changesCut, let cut = cutCursorLine, cut.savedColumns != nil,
+           !savedOnCursorLine || cut.savedXAfterCut != savedX
+            || cut.savedPendingWrapAfterCut != savedPendingWrap {
+            cutCursorLine?.savedColumns = nil
+        }
         let restorable = cols < newCols ? restorableCut () : nil
         let restoresSaved = restorable.map {
             savedOnCursorLine && $0.savedColumns != nil
-                && $0.savedXAfterCut == savedX && $0.savedPendingWrapAfterCut == savedPendingWrap
         } ?? false
         if cols > newCols, let cut = cutCursorLine, !isUntouched (cut) {
             cutCursorLine = nil
@@ -1260,7 +1267,8 @@ public final class Buffer {
         let marks: [SemanticMark]
         /// The cursor (and saved cursor, if on the line) before the cut.
         let cursorColumns: Int
-        let savedColumns: Int?
+        /// Set to nil by a resize after a DECSC replaced the saved cursor.
+        var savedColumns: Int?
         /// The saved cursor as the last resize left it.
         var savedXAfterCut = -1
         var savedPendingWrapAfterCut = false
