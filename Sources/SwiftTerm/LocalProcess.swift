@@ -88,6 +88,7 @@ public class LocalProcess {
 
     private let usesMainQueue: Bool
     private let pendingChunkFlushThreshold = 32
+    private let pendingCoalesceBytes = 64 * 1024
     private let pendingTimeSliceNs: UInt64 = 4_000_000
     private var pendingChunks: [[UInt8]] = []
     private var pendingChunkIndex: Int = 0
@@ -133,7 +134,16 @@ public class LocalProcess {
     // must then skip re-arming the PTY read (drainReceivedData resumes it).
     private func enqueueReceivedData(_ bytes: [UInt8]) -> Bool {
         pendingLock.lock()
-        pendingChunks.append(bytes)
+        // Small reads join the newest chunk while it waits to be drained. A
+        // program writing a line at a time (`yes | head`, `seq`) gives reads
+        // of a few dozen bytes: one array per read makes a 4 MB backlog about
+        // 100K arrays, and removeFirst(32) in drainReceivedData then moves the
+        // whole backlog every 32 chunks.
+        if pendingChunks.count > pendingChunkIndex, pendingChunks[pendingChunks.count - 1].count < pendingCoalesceBytes {
+            pendingChunks[pendingChunks.count - 1].append(contentsOf: bytes)
+        } else {
+            pendingChunks.append(bytes)
+        }
         pendingBytes += bytes.count
         let keepReading = pendingBytes < pendingHighWaterBytes
         if !keepReading {
