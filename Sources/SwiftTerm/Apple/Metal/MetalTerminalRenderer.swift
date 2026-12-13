@@ -4752,8 +4752,10 @@ final class MetalTerminalRenderer {
         let dotLength = max(thickness, patternScale)
 
         func emitSegment(start: CGFloat, end: CGFloat, centerY: CGFloat) {
-            let y0 = centerY - half
-            let y1 = centerY + half
+            emitRect(start: start, end: end, y0: centerY - half, y1: centerY + half)
+        }
+
+        func emitRect(start: CGFloat, end: CGFloat, y0: CGFloat, y1: CGFloat) {
             let rects = transformUnderlineRect(x0: start, x1: end, y0: y0, y1: y1, renderMode: renderMode, pivotY: pivotY)
             if let clipped = self.clipRect(rects.0, rects.1, rects.2, rects.3, clipRect) {
                 output.append(makeColorCell(x0: clipped.0,
@@ -4768,13 +4770,21 @@ final class MetalTerminalRenderer {
         case .curly:
             let amplitude = max(thickness, patternScale)
             let wavelength = max(thickness * 4, patternScale * 4)
-            let step = max(thickness, patternScale)
+            // Half-size steps (at least a pixel, so each covers a pixel centre), each
+            // piece reaching from the previous sample's height to its own, so the pieces
+            // join into one wave, as the Core Graphics renderer's stroked path does,
+            // rather than sitting apart at different heights.
+            let step = max(max(thickness, patternScale) / 2, 1)
+            func height(_ x: CGFloat) -> CGFloat {
+                baseY + amplitude * CGFloat(sin(Double((x - x0) / wavelength * (CGFloat.pi * 2))))
+            }
             var x = x0
+            var previous = height(x0)
             while x < x1 {
-                let phase = Double((x - x0) / wavelength * (CGFloat.pi * 2))
-                let y = baseY + amplitude * CGFloat(sin(phase))
                 let end = min(x + step, x1)
-                emitSegment(start: x, end: end, centerY: y)
+                let next = height(end)
+                emitRect(start: x, end: end, y0: min(previous, next) - half, y1: max(previous, next) + half)
+                previous = next
                 x = end
             }
         case .dotted, .dashed:
