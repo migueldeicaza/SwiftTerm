@@ -4770,20 +4770,22 @@ final class MetalTerminalRenderer {
         case .curly:
             let amplitude = max(thickness, patternScale)
             let wavelength = max(thickness * 4, patternScale * 4)
-            // Half-size steps (at least a pixel, so each covers a pixel centre), each
-            // piece reaching from the previous sample's height to its own, so the pieces
-            // join into one wave, as the Core Graphics renderer's stroked path does,
-            // rather than sitting apart at different heights.
+            // Each piece reaches from the previous sample's height to its own, so the
+            // pieces join rather than sit apart at different heights. Spans are one
+            // cell wide: the phase is taken from the line, not the span, so the wave
+            // runs on across cells whatever the cell width. Pieces are at least a pixel
+            // tall, so neighbours share a pixel row even when the underline is thinner.
             let step = max(max(thickness, patternScale) / 2, 1)
+            let pad = max(half, 0.5)
             func height(_ x: CGFloat) -> CGFloat {
-                baseY + amplitude * CGFloat(sin(Double((x - x0) / wavelength * (CGFloat.pi * 2))))
+                baseY + amplitude * CGFloat(sin(Double(x / wavelength * (CGFloat.pi * 2))))
             }
             var x = x0
             var previous = height(x0)
             while x < x1 {
                 let end = min(x + step, x1)
                 let next = height(end)
-                emitRect(start: x, end: end, y0: min(previous, next) - half, y1: max(previous, next) + half)
+                emitRect(start: x, end: end, y0: min(previous, next) - pad, y1: max(previous, next) + pad)
                 previous = next
                 x = end
             }

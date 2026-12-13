@@ -8,6 +8,7 @@
 //
 
 #if os(macOS) && canImport(MetalKit) && DEBUG
+import AppKit
 import Metal
 import Testing
 @testable import SwiftTerm
@@ -15,16 +16,32 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct CurlyUnderlineTests {
-    /// The underline's pixels, joined edge to edge, form one shape at each scale.
+    /// Each row's underline pixels, joined edge to edge, form one shape for each font
+    /// and scale: across cell boundaries, whatever the cell width, and when the font's
+    /// underline is thinner than a pixel.
     @Test(.enabled(if: MetalRowCacheTests.metalIsUsable)) func curlyUnderlineIsOneConnectedWave() async throws {
-        for scale: CGFloat in [1, 2, 3] {
-            let harness = try #require(MetalRowCacheTests.Harness(scale: scale))
-            // A red underline under letters without descenders: only the wave is red.
-            harness.view.feed(text: "\u{1b}[4:3;58;2;255;0;0m" + String(repeating: "x", count: 24) + "\u{1b}[0m")
-            let frame = try #require(await harness.frame())
-            let width = Int(harness.target.renderDrawableSize.width)
-            let pieces = Self.pieces(frame.pixels, width: width)
-            #expect(pieces == 1, "at scale \(scale) the curly underline is \(pieces) separate pieces")
+        // Cell widths that are and are not whole wavelengths, and underlines under half
+        // a point (half a pixel at scale 1) at different heights within a pixel.
+        let faces: [(String, [CGFloat])] = [("Menlo", [9, 10, 11, 12, 13, 15]),
+                                            ("Courier New", [8, 9, 12]), ("Andale Mono", [8, 9])]
+        let fonts: [NSFont?] = [nil, NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)]
+            + faces.flatMap { name, sizes in sizes.map { NSFont(name: name, size: $0) } }
+        for font in fonts {
+            for scale: CGFloat in [1, 1.5, 2, 3] {
+                let harness = try #require(MetalRowCacheTests.Harness(scale: scale))
+                if let font { harness.view.font = font }
+                // A red underline under letters without descenders, so only the wave is
+                // red, on several rows: a fractional line height puts each row's baseline
+                // at a different offset within a pixel.
+                let rows = 4
+                let line = "\u{1b}[4:3;58;2;255;0;0m" + String(repeating: "x", count: 24) + "\u{1b}[0m"
+                harness.view.feed(text: Array(repeating: line, count: rows).joined(separator: "\r\n"))
+                let frame = try #require(await harness.frame())
+                let width = Int(harness.target.renderDrawableSize.width)
+                let pieces = Self.pieces(frame.pixels, width: width)
+                let name = font.map { "\($0.fontName) \($0.pointSize)" } ?? "the default font"
+                #expect(pieces == rows, "\(name) at scale \(scale): \(rows) curly underlines are \(pieces) separate pieces")
+            }
         }
     }
 
