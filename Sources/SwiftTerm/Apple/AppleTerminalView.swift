@@ -5599,20 +5599,28 @@ extension TerminalView {
              ? EscapeSequences.moveEndApp : EscapeSequences.moveEndNormal)
     }
 
-    private func sendHorizontalKey(left: Bool) {
-        let sequence = withTerminal { terminal in
+    /// Resolves a visual horizontal arrow direction against the current row's
+    /// BiDi direction and cursor-key mode, returning both the escape sequence
+    /// and the logical caret offset delta (`-1` for logical left, `+1` for
+    /// logical right).
+    func resolvedHorizontalKey(visualLeft: Bool) -> (sequence: [UInt8], logicalDelta: Int) {
+        withTerminal { terminal in
             let buffer = terminal.displayBuffer
             let row = buffer.yBase + buffer.y
             let baseDirection = TerminalBidi.resolvedBaseDirection(
                 row: row, buffer: buffer, cols: terminal.cols, terminal: terminal,
                 font: fontSet.normal, hostPolicy: bidiHostPolicy)
             let swap = terminal.bidiArrowKeySwap && baseDirection == .rightToLeft
-            let sendLeft = swap ? !left : left
-            return sendLeft
+            let logicalLeft = swap ? !visualLeft : visualLeft
+            let sequence = logicalLeft
                 ? (terminal.applicationCursor ? EscapeSequences.moveLeftApp : EscapeSequences.moveLeftNormal)
                 : (terminal.applicationCursor ? EscapeSequences.moveRightApp : EscapeSequences.moveRightNormal)
+            return (sequence, logicalLeft ? -1 : 1)
         }
-        send(sequence)
+    }
+
+    private func sendHorizontalKey(left: Bool) {
+        send(resolvedHorizontalKey(visualLeft: left).sequence)
     }
     
     /// Sends the Left key with the active terminal modes.

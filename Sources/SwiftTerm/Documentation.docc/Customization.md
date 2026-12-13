@@ -160,6 +160,12 @@ events natively (selection only):
 terminalView.allowMouseReporting = false
 ```
 
+On iOS and iPadOS, add `UIApplicationSupportsIndirectInputEvents` (`YES`) to
+your app's `Info.plist` so UIKit delivers mouse and trackpad clicks as indirect
+pointer events rather than emulated touch events. Without that key, primary-button
+pointer drags cannot be distinguished from direct finger drags and will not send
+held-button drag tracking (modes 1000/1002/1003).
+
 ### Backspace Behavior
 
 Some systems expect Backspace to send `Control-H` (0x08) rather than DEL (0x7f).

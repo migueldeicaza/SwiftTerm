@@ -512,56 +512,70 @@ extension TerminalView: UITextInput {
     public func beginFloatingCursor(at point: CGPoint)
     {
         lastFloatingCursorLocation = point
+        floatingCursorTracker.begin(x: Double(point.x), y: Double(point.y))
     }
 
     public func updateFloatingCursor(at point: CGPoint)
     {
         //uitiLog("updateFloatingCursor(at: \(point)) lastFloatingCursorLocation: \(lastFloatingCursorLocation)")
-        guard let lastPosition = lastFloatingCursorLocation else {
+        guard floatingCursorTracker.isActive else {
             return
         }
-        let deltax = lastPosition.x - point.x
-        
-        // Defines how sensitive the cursor is to "trackpad" movements. 
-        // 5 is a happy medium between fast moving and precise enough.
-        if abs(deltax) > 5 {
-            var data: [UInt8]
-            if deltax > 0 {
-                data = terminal.applicationCursor ? EscapeSequences.moveLeftApp : EscapeSequences.moveLeftNormal
-                // Update the carret to the new position so that deleteBackward will delete the correct character
-                let newOffset = textInputStorage.textInputOffset(_selectedTextRange.startPosition.offset, advancedByUTF16Distance: -1)
-                selectedTextRange = TextRange(from: TextPosition(offset: newOffset), 
-                    to: TextPosition(offset: newOffset))
-            } else {
-                data = terminal.applicationCursor ? EscapeSequences.moveRightApp : EscapeSequences.moveRightNormal
-                // Update the carret to the new position so that deleteForward will delete the correct character
-                let newOffset = textInputStorage.textInputOffset(_selectedTextRange.startPosition.offset, advancedByUTF16Distance: 1)
-                selectedTextRange = TextRange(from: TextPosition(offset: newOffset), 
-                    to: TextPosition(offset: newOffset))
+        lastFloatingCursorLocation = point
+
+        let horizontalStep = cellDimension.width.isFinite && cellDimension.width > 0
+            ? max(5.0, min(Double(cellDimension.width), 10.0))
+            : FloatingCursorTracker.defaultHorizontalStep
+        let verticalStep = cellDimension.height.isFinite && cellDimension.height > 0
+            ? max(12.0, min(Double(cellDimension.height), 20.0))
+            : FloatingCursorTracker.defaultVerticalStep
+
+        let isAlternateBuffer = withTerminal { $0.isCurrentBufferAlternate }
+        let steps = floatingCursorTracker.update(
+            x: Double(point.x),
+            y: Double(point.y),
+            horizontalStep: horizontalStep,
+            verticalStep: verticalStep,
+            requireVerticalDominance: !isAlternateBuffer)
+
+        if steps.horizontal != 0 {
+            let count = abs(steps.horizontal)
+            let movingLeft = steps.horizontal < 0
+            for _ in 0..<count {
+                let resolved = resolvedHorizontalKey(visualLeft: movingLeft)
+                if !floatingCursorTracker.movedVertically {
+                    let newOffset = textInputStorage.textInputOffset(
+                        _selectedTextRange.startPosition.offset,
+                        advancedByUTF16Distance: resolved.logicalDelta)
+                    selectedTextRange = TextRange(
+                        from: TextPosition(offset: newOffset),
+                        to: TextPosition(offset: newOffset))
+                }
+                send(resolved.sequence)
             }
-            send (data)
-            lastFloatingCursorLocation = point
         }
 
-        if terminal.isCurrentBufferAlternate {
-            let deltay = lastPosition.y - point.y
-
-            var data: [UInt8]
-            if abs (deltay) > 2 {
-                if deltay > 0 {
-                    data = terminal.applicationCursor ? EscapeSequences.moveUpApp : EscapeSequences.moveUpNormal
+        if steps.vertical != 0 {
+            let count = abs(steps.vertical)
+            let movingUp = steps.vertical < 0
+            for _ in 0..<count {
+                if movingUp {
+                    sendKeyUp()
                 } else {
-                    data = terminal.applicationCursor ? EscapeSequences.moveDownApp : EscapeSequences.moveDownNormal
+                    sendKeyDown()
                 }
-                send (data)
-                lastFloatingCursorLocation = point
             }
         }
     }
     
     public func endFloatingCursor()
     {
+        let shouldResetInputBuffer = floatingCursorTracker.movedVertically
+        floatingCursorTracker.end()
         lastFloatingCursorLocation = nil
+        if shouldResetInputBuffer {
+            resetInputBuffer()
+        }
     }
 }
 

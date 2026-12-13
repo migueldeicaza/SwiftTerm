@@ -213,7 +213,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
      * the local scrollback. On an alternate screen that does not track the mouse, Alternate
      * Scroll Mode turns the same one-finger drag into cursor keys.
      * An attached mouse or trackpad reports wheel movement through the same routes.
-     * Pointer hover reports require Any Event Tracking (mode 1003).
+     * Pointer hover reports require Any Event Tracking (mode 1003), and primary-button
+     * pointer drags (modes 1000/1002/1003) require the host app to set
+     * `UIApplicationSupportsIndirectInputEvents` to `true` in `Info.plist`.
      *
      * While this is false the terminal never reports the mouse. Taps select, and one-finger
      * drags return to UIKit, which scrolls the local scrollback as for any scroll view. No
@@ -1751,6 +1753,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
         let gesture = UIPanGestureRecognizer (target: self, action: #selector(panMouseHandler))
         gesture.maximumNumberOfTouches = 1
+        if let pointerDragGesture {
+            gesture.require(toFail: pointerDragGesture)
+        }
         addGestureRecognizer(gesture)
         panMouseGesture = gesture
         panGestureRecognizer.minimumNumberOfTouches = 2
@@ -1792,6 +1797,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         let longPress = UILongPressGestureRecognizer (target: self, action: #selector(longPress(_:)))
         longPress.minimumPressDuration = 0.7
         addGestureRecognizer(longPress)
+        longPressGesture = longPress
         
         let singleTap = TerminalTapGestureRecognizer (target: self, action: #selector(singleTap(_:)))
         addGestureRecognizer(singleTap)
@@ -1825,6 +1831,19 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             // The application gets pointer scrolls first. Rejected gestures scroll locally.
             panGestureRecognizer.require(toFail: scroll)
         }
+
+        let dragDelegate = PointerDragGestureDelegate(terminalView: self)
+        pointerDragDelegate = dragDelegate
+        let pointerDrag = TerminalPointerDragGestureRecognizer(target: self, action: #selector(handlePointerDrag(_:)))
+        pointerDrag.delegate = dragDelegate
+        pointerDrag.shouldTrackPress = { [weak self] point, modifiers in
+            self?.shouldCapturePointerDrag(at: point, modifiers: modifiers) ?? false
+        }
+        addGestureRecognizer(pointerDrag)
+        pointerDragGesture = pointerDrag
+        panGestureRecognizer.require(toFail: pointerDrag)
+        panMouseGesture?.require(toFail: pointerDrag)
+        longPressGesture?.require(toFail: pointerDrag)
 
         if #available(iOS 13.4, visionOS 1.0, *) {
             let interaction = UIPointerInteraction(delegate: self)
@@ -1977,7 +1996,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
     /// Hover has no pressed button. Only Any Event Tracking (1003) requests these reports.
     func forwardPointerHover(at point: CGPoint, modifiers: UIKeyModifierFlags) {
-        guard allowMouseReporting, bounds.contains(point) else { return }
+        guard !pointerDragActive, allowMouseReporting, bounds.contains(point) else { return }
         withTerminal { terminal in
             guard terminal.mouseMode.sendMotionEvent(),
                   !modifiers.contains(.shift) || terminal.mouseShiftCapture else { return }
@@ -1992,6 +2011,181 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 control: modifiers.contains(.control))
             terminal.sendMotion(buttonFlags: flags, x: grid.col, y: grid.row,
                                 pixelX: hit.pixels.col, pixelY: hit.pixels.row)
+        }
+    }
+
+    func shouldCapturePointerDrag(at point: CGPoint? = nil, modifiers: UIKeyModifierFlags) -> Bool {
+        guard terminal != nil, allowMouseReporting else { return false }
+        if modifiers.contains(.command) || commandActive {
+            return false
+        }
+        return withTerminal { terminal in
+            let shiftBypasses = modifiers.contains(.shift) && !terminal.mouseShiftCapture
+            guard !shiftBypasses,
+                  !selection.active,
+                  terminal.mouseMode.sendButtonPress() else {
+                return false
+            }
+            if let point, bounds.contains(point) {
+                let hit = calculateTapHitLocked(point: point).grid
+                if linkForClickLocked(at: hit, hasCommandModifier: false) != nil {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    func shouldCapturePointerDrag(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if let drag = gestureRecognizer as? TerminalPointerDragGestureRecognizer {
+            return shouldCapturePointerDrag(at: drag.pressLocation, modifiers: drag.currentModifiers)
+        }
+        return shouldCapturePointerDrag(at: gestureRecognizer.location(in: self), modifiers: gestureRecognizer.modifierFlags)
+    }
+
+    @objc func handlePointerDrag(_ gestureRecognizer: TerminalPointerDragGestureRecognizer) {
+        switch gestureRecognizer.state {
+        case .began:
+            beginPointerDrag(
+                at: gestureRecognizer.pressLocation,
+                currentPoint: gestureRecognizer.currentLocation,
+                modifiers: gestureRecognizer.currentModifiers)
+        case .changed:
+            updatePointerDrag(
+                at: gestureRecognizer.currentLocation,
+                modifiers: gestureRecognizer.currentModifiers)
+        case .ended, .cancelled:
+            endPointerDrag(
+                at: gestureRecognizer.currentLocation,
+                modifiers: gestureRecognizer.currentModifiers)
+        default:
+            break
+        }
+    }
+
+    private func clampedPointToBounds(_ point: CGPoint) -> CGPoint {
+        let minX = bounds.minX
+        let maxX = max(minX, bounds.maxX)
+        let minY = max(0, bounds.minY)
+        let maxY = max(minY, bounds.maxY)
+        return CGPoint(
+            x: min(max(point.x, minX), maxX),
+            y: min(max(point.y, minY), maxY))
+    }
+
+    private func clampedScreenCoordinateLocked(for hit: Position, in terminal: Terminal) -> Position {
+        terminal.terminalLock.preconditionLocked()
+        let buffer = terminal.displayBuffer
+        let row = max(0, min(buffer.rows - 1, hit.row - buffer.yDisp))
+        let col = max(0, min(terminal.cols - 1, hit.col))
+        return Position(col: col, row: row)
+    }
+
+    func beginPointerDrag(at pressPoint: CGPoint, currentPoint: CGPoint, modifiers: UIKeyModifierFlags) {
+        guard allowMouseReporting, bounds.contains(pressPoint) else { return }
+        guard !modifiers.contains(.command), !commandActive else { return }
+        let latchedControl = terminalAccessory?.controlModifier ?? controlModifier
+        let started: Bool = withTerminal { terminal in
+            let shiftBypasses = modifiers.contains(.shift) && !terminal.mouseShiftCapture
+            guard !shiftBypasses, !selection.active, terminal.mouseMode.sendButtonPress() else {
+                return false
+            }
+            let hit = calculateTapHitLocked(point: pressPoint)
+            guard linkForClickLocked(at: hit.grid, hasCommandModifier: false) == nil else {
+                return false
+            }
+            guard let grid = hit.grid.toScreenCoordinate(from: terminal.displayBuffer),
+                  grid.row < terminal.rows else {
+                return false
+            }
+            let flags = terminal.encodeButton(
+                button: 0,
+                release: false,
+                shift: modifiers.contains(.shift),
+                meta: modifiers.contains(.alternate),
+                control: modifiers.contains(.control) || latchedControl)
+            terminal.sendEvent(
+                buttonFlags: flags,
+                x: grid.col,
+                y: grid.row,
+                pixelX: hit.pixels.col,
+                pixelY: hit.pixels.row)
+            pointerDragMotionFilter.recordPress(cell: grid, pixels: hit.pixels)
+            return true
+        }
+        guard started else { return }
+        pointerDragActive = true
+        terminalAccessory?.controlModifier = false
+        controlModifier = false
+        if currentPoint != pressPoint {
+            updatePointerDrag(at: currentPoint, modifiers: modifiers)
+        }
+    }
+
+    func updatePointerDrag(at point: CGPoint, modifiers: UIKeyModifierFlags) {
+        guard pointerDragActive, allowMouseReporting else { return }
+        guard point.x.isFinite, point.y.isFinite else { return }
+        let clampedPoint = clampedPointToBounds(point)
+        withTerminal { terminal in
+            let shiftBypasses = modifiers.contains(.shift) && !terminal.mouseShiftCapture
+            guard !shiftBypasses, terminal.mouseMode.sendButtonTracking() else { return }
+            let hit = calculateTapHitLocked(point: clampedPoint)
+            let grid = clampedScreenCoordinateLocked(for: hit.grid, in: terminal)
+            guard pointerDragMotionFilter.shouldReportMove(
+                cell: grid,
+                pixels: hit.pixels,
+                isPixelProtocol: terminal.isPixelMouseProtocol) else {
+                return
+            }
+            let flags = terminal.encodeButton(
+                button: 0,
+                release: false,
+                shift: modifiers.contains(.shift),
+                meta: modifiers.contains(.alternate),
+                control: modifiers.contains(.control))
+            terminal.sendMotion(
+                buttonFlags: flags,
+                x: grid.col,
+                y: grid.row,
+                pixelX: hit.pixels.col,
+                pixelY: hit.pixels.row)
+        }
+    }
+
+    func endPointerDrag(at point: CGPoint, modifiers: UIKeyModifierFlags) {
+        guard pointerDragActive else { return }
+        let fallbackCell = pointerDragMotionFilter.lastCell
+        let fallbackPixels = pointerDragMotionFilter.lastPixels
+        pointerDragActive = false
+        pointerDragMotionFilter.reset()
+        guard allowMouseReporting else { return }
+        let clampedPoint = (point.x.isFinite && point.y.isFinite) ? clampedPointToBounds(point) : nil
+        withTerminal { terminal in
+            guard terminal.mouseMode.sendButtonRelease() else { return }
+            let grid: Position
+            let pixels: Position
+            if let clampedPoint {
+                let hit = calculateTapHitLocked(point: clampedPoint)
+                grid = clampedScreenCoordinateLocked(for: hit.grid, in: terminal)
+                pixels = hit.pixels
+            } else if let fallbackCell, let fallbackPixels {
+                grid = fallbackCell
+                pixels = fallbackPixels
+            } else {
+                return
+            }
+            let flags = terminal.encodeButton(
+                button: 0,
+                release: true,
+                shift: modifiers.contains(.shift),
+                meta: modifiers.contains(.alternate),
+                control: modifiers.contains(.control))
+            terminal.sendEvent(
+                buttonFlags: flags,
+                x: grid.col,
+                y: grid.row,
+                pixelX: pixels.col,
+                pixelY: pixels.row)
         }
     }
 
@@ -4526,6 +4720,12 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     private var singleTapDelegate: SingleTapGestureDelegate?
     /// First tap's buffer position before its focus action can resize the terminal.
     private var focusTap: FocusTap?
+    var floatingCursorTracker = FloatingCursorTracker()
+    private var longPressGesture: UILongPressGestureRecognizer?
+    var pointerDragGesture: TerminalPointerDragGestureRecognizer?
+    private var pointerDragDelegate: PointerDragGestureDelegate?
+    private var pointerDragActive = false
+    private var pointerDragMotionFilter = PointerDragMotionFilter()
 
     private struct FocusTap {
         let timestamp: TimeInterval
@@ -4533,6 +4733,19 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         let columns: Int
         weak var line: BufferLine?
         let recycleGeneration: UInt64
+    }
+}
+
+@MainActor
+private final class PointerDragGestureDelegate: NSObject, UIGestureRecognizerDelegate {
+    private weak var terminalView: TerminalView?
+
+    init(terminalView: TerminalView) {
+        self.terminalView = terminalView
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        terminalView?.shouldCapturePointerDrag(gestureRecognizer) ?? false
     }
 }
 

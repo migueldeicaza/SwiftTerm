@@ -1026,6 +1026,10 @@ open class Terminal {
     // The protocol encoding for the terminal
     private var mouseProtocol: MouseProtocolEncoding = .x10
 
+    var isPixelMouseProtocol: Bool {
+        mouseProtocol == .sgrPixel
+    }
+
     // This is used to track if we are setting the colors, to prevent a
     // recursive invocation (nativeForegroundColor sets the terminal
     // color, which in turn broadcasts the request for a change)

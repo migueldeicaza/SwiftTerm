@@ -284,5 +284,208 @@ struct IOSPointerInputTests {
         await drainCallbacks()
         #expect(strings(delegate) == ["\u{1b}[<35;\(hit.pixels.col + 1);\(hit.pixels.row + 1)M"])
     }
+
+    private final class DirectTouch: UITouch {
+        override var type: UITouch.TouchType { .direct }
+    }
+
+    private final class ObservedPointerDrag: TerminalPointerDragGestureRecognizer {
+        var recordedStates: [UIGestureRecognizer.State] = []
+        override var state: UIGestureRecognizer.State {
+            get { super.state }
+            set {
+                recordedStates.append(newValue)
+                super.state = newValue
+            }
+        }
+    }
+
+    @Test func pointerDragRecognizerConfiguredAndFailsImmediatelyOnDirectTouch() async {
+        let (view, _, _) = await fixture("\u{1b}[?1002h\u{1b}[?1006h")
+        let pointerDrags = (view.gestureRecognizers ?? []).compactMap { $0 as? TerminalPointerDragGestureRecognizer }
+        #expect(pointerDrags.count == 1)
+        let pointerDrag = try! #require(pointerDrags.first)
+        // Direct touches must enter touchesBegan and fail immediately so
+        // UIScrollView.panGestureRecognizer is never stalled waiting on it.
+        #expect(pointerDrag.allowedTouchTypes.contains(NSNumber(value: UITouch.TouchType.direct.rawValue)))
+        #expect(pointerDrag.allowedTouchTypes.contains(NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)))
+
+        let probe = ObservedPointerDrag(target: nil, action: nil)
+        probe.touchesBegan([DirectTouch()], with: UIEvent())
+        #expect(probe.recordedStates == [.failed])
+
+        let panMouse = view.panMouseGesture
+        #expect(panMouse != nil)
+        #expect(panMouse?.allowedTouchTypes.contains(NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)) == true)
+    }
+
+    @Test func pointerDragReportsPressMotionAndReleaseIn1002() async {
+        let (view, delegate, _) = await fixture("\u{1b}[?1002h\u{1b}[?1006h")
+        let w = view.cellDimension.width
+        let h = view.cellDimension.height
+        let p0 = CGPoint(x: w * 1.5, y: h * 1.5)
+        let pSameCell = CGPoint(x: w * 1.6, y: h * 1.6)
+        let pDown = CGPoint(x: w * 1.5, y: h * 2.5)
+        let pUp = CGPoint(x: w * 1.5, y: h * 0.5)
+
+        view.beginPointerDrag(at: p0, currentPoint: p0, modifiers: [])
+        view.updatePointerDrag(at: pSameCell, modifiers: [])
+        view.updatePointerDrag(at: pDown, modifiers: [])
+        view.updatePointerDrag(at: pUp, modifiers: [])
+        view.endPointerDrag(at: pUp, modifiers: [])
+        await drainCallbacks()
+
+        #expect(strings(delegate) == [
+            "\u{1b}[<0;2;2M",
+            "\u{1b}[<32;2;3M",
+            "\u{1b}[<32;2;1M",
+            "\u{1b}[<0;2;1m"
+        ])
+    }
+
+    @Test func pointerDragAboveTopPreservesColumn() async {
+        let (view, delegate, _) = await fixture("\u{1b}[?1002h\u{1b}[?1006h")
+        let w = view.cellDimension.width
+        let h = view.cellDimension.height
+        let start = CGPoint(x: w * 5.5, y: h * 2.5)
+        let aboveTop = CGPoint(x: w * 5.5, y: -20)
+
+        view.beginPointerDrag(at: start, currentPoint: start, modifiers: [])
+        view.updatePointerDrag(at: aboveTop, modifiers: [])
+        view.endPointerDrag(at: aboveTop, modifiers: [])
+        await drainCallbacks()
+
+        #expect(strings(delegate) == [
+            "\u{1b}[<0;6;3M",
+            "\u{1b}[<32;6;1M",
+            "\u{1b}[<0;6;1m"
+        ])
+    }
+
+    @Test func pointerDragIn1000ReportsPressAndReleaseWithoutMotion() async {
+        let (view, delegate, _) = await fixture("\u{1b}[?1000h\u{1b}[?1006h")
+        let w = view.cellDimension.width
+        let h = view.cellDimension.height
+        let start = CGPoint(x: w * 0.5, y: h * 0.5)
+        let end = CGPoint(x: w * 2.5, y: h * 3.5)
+
+        view.beginPointerDrag(at: start, currentPoint: start, modifiers: [])
+        view.updatePointerDrag(at: end, modifiers: [])
+        view.endPointerDrag(at: end, modifiers: [])
+        await drainCallbacks()
+
+        #expect(strings(delegate) == [
+            "\u{1b}[<0;1;1M",
+            "\u{1b}[<0;3;4m"
+        ])
+    }
+
+    @Test func pointerDragYieldsToLinkClicksAndCommandModifier() async {
+        let (view, delegate, _) = await fixture("\u{1b}[?1002h\u{1b}[?1006h")
+        view.linkHighlightMode = .always
+        view.feed(text: "\u{1b}]8;;https://example.com\u{1b}\\link\u{1b}]8;;\u{1b}\\ plain")
+        await drainCallbacks()
+
+        let w = view.cellDimension.width
+        let h = view.cellDimension.height
+        let linkPoint = CGPoint(x: w * 1.5, y: h * 0.5)
+        let plainPoint = CGPoint(x: w * 7.5, y: h * 0.5)
+
+        #expect(!view.shouldCapturePointerDrag(at: linkPoint, modifiers: []))
+        #expect(view.shouldCapturePointerDrag(at: plainPoint, modifiers: []))
+        #expect(!view.shouldCapturePointerDrag(at: plainPoint, modifiers: [.command]))
+
+        view.commandActive = true
+        #expect(!view.shouldCapturePointerDrag(at: plainPoint, modifiers: []))
+        view.commandActive = false
+
+        view.beginPointerDrag(at: linkPoint, currentPoint: linkPoint, modifiers: [])
+        view.beginPointerDrag(at: plainPoint, currentPoint: plainPoint, modifiers: [.command])
+        await drainCallbacks()
+        #expect(delegate.writes.isEmpty)
+    }
+
+    @Test func pointerDragRespectsShiftBypassSelectionAndAllowMouseReporting() async {
+        let (view, delegate, _) = await fixture("\u{1b}[?1002h\u{1b}[?1006h")
+        #expect(view.shouldCapturePointerDrag(modifiers: []))
+        #expect(!view.shouldCapturePointerDrag(modifiers: [.shift]))
+
+        view.feed(text: "\u{1b}[>1s")
+        #expect(view.shouldCapturePointerDrag(modifiers: [.shift]))
+
+        view.allowMouseReporting = false
+        #expect(!view.shouldCapturePointerDrag(modifiers: []))
+        view.allowMouseReporting = true
+
+        view.withTerminal { _ in
+            view.selection.selectAll()
+        }
+        #expect(!view.shouldCapturePointerDrag(modifiers: []))
+        view.beginPointerDrag(at: CGPoint(x: 10, y: 10), currentPoint: CGPoint(x: 10, y: 10), modifiers: [])
+        await drainCallbacks()
+        #expect(delegate.writes.isEmpty)
+    }
+
+    @Test func floatingCursorNavigatesUpAndDownInNormalAndAlternateBuffers() async {
+        let (view, delegate, _) = await fixture("")
+        let verticalStep = max(12.0, min(Double(view.cellDimension.height), 20.0))
+        view.insertText("hello")
+        delegate.writes = []
+
+        view.beginFloatingCursor(at: CGPoint(x: 100, y: 100))
+        view.updateFloatingCursor(at: CGPoint(x: 100, y: 100 - verticalStep))
+        view.updateFloatingCursor(at: CGPoint(x: 100, y: 100))
+        view.endFloatingCursor()
+        await drainCallbacks()
+
+        #expect(delegate.writes == [
+            Array(EscapeSequences.moveUpNormal),
+            Array(EscapeSequences.moveDownNormal)
+        ])
+        #expect(view.textInputStorage.isEmpty)
+
+        // Application cursor mode + alternate buffer
+        delegate.writes = []
+        view.feed(text: "\u{1b}[?1049h\u{1b}[?1h")
+        view.beginFloatingCursor(at: CGPoint(x: 100, y: 100))
+        view.updateFloatingCursor(at: CGPoint(x: 100, y: 100 - verticalStep))
+        view.updateFloatingCursor(at: CGPoint(x: 100, y: 100))
+        view.endFloatingCursor()
+        await drainCallbacks()
+
+        #expect(delegate.writes == [
+            Array(EscapeSequences.moveUpApp),
+            Array(EscapeSequences.moveDownApp)
+        ])
+    }
+
+    @Test func floatingCursorBidiRTLKeepsKeyAndCaretAligned() async {
+        let (view, delegate, _) = await fixture("")
+        let rtlText = "שלום"
+        view.withTerminal { $0.bidiArrowKeySwap = true }
+        view.feed(text: rtlText)
+        view.insertText(rtlText)
+        delegate.writes = []
+
+        let horizontalStep = max(5.0, min(Double(view.cellDimension.width), 10.0)) + 1.0
+        let initialOffset = view._selectedTextRange.startPosition.offset
+        #expect(initialOffset == rtlText.textInputUTF16Count)
+
+        // On an RTL line with bidiArrowKeySwap, dragging visually right sends
+        // logical Left and moves the caret backward (-1).
+        view.beginFloatingCursor(at: CGPoint(x: 100, y: 100))
+        view.updateFloatingCursor(at: CGPoint(x: 100 + horizontalStep, y: 100))
+        await drainCallbacks()
+        #expect(delegate.writes == [Array(EscapeSequences.moveLeftNormal)])
+        #expect(view._selectedTextRange.startPosition.offset == initialOffset - 1)
+
+        // Dragging visually left sends logical Right and moves the caret forward (+1).
+        delegate.writes = []
+        view.updateFloatingCursor(at: CGPoint(x: 100, y: 100))
+        view.endFloatingCursor()
+        await drainCallbacks()
+        #expect(delegate.writes == [Array(EscapeSequences.moveRightNormal)])
+        #expect(view._selectedTextRange.startPosition.offset == initialOffset)
+    }
 }
 #endif
