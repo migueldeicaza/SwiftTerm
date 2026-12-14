@@ -282,6 +282,30 @@ struct DetectedLinkUnderlineTests {
         #expect(expectUnderlinedCellsOpen(view, cols: cols) == 14)
     }
 
+#if DEBUG
+    /// The pointer looks up the link under it on each move. On a line over
+    /// the cell limit, that lookup must not search the line.
+    @Test func aLookupOnALineOverTheCellLimitDoesNotSearchIt() throws {
+        let cols = 80
+        let view = makeView(cols: cols)
+        var text = ""
+        while text.count <= Terminal.implicitURLMaximumCells * 2 {
+            text += "https://example.com/a "
+        }
+        view.feed(text: text)
+        let row = view.withTerminal { $0.buffer.yDisp } + 2
+        let before = view.withTerminal { $0.testingImplicitLinkCandidates }
+        #expect(view.linkForClick(at: Position(col: 2, row: row), hasCommandModifier: false) == nil)
+        #expect(view.withTerminal { $0.testingImplicitLinkCandidates } == before)
+
+        // A line under the limit is still searched.
+        let shortView = makeView(cols: cols)
+        shortView.feed(text: "https://example.com/a ")
+        #expect(shortView.linkForClick(at: Position(col: 2, row: 0), hasCommandModifier: false)?.link
+            == "https://example.com/a")
+    }
+#endif
+
     @Test func urlAfterAPrependingScalarIsUnderlined() throws {
         let view = makeView(cols: 40)
         view.feed(text: "\u{0600}https://a.io/x")

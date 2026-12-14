@@ -3315,9 +3315,14 @@ extension TerminalView {
     func linkForClickLocked(at position: Position, hasCommandModifier: Bool) -> (link: String, params: [String:String], isExplicit: Bool)?
     {
         terminal.terminalLock.preconditionLocked()
-        let mode: Terminal.LinkLookupMode = implicitLinkCouldBeVisible(hasCommandModifier: hasCommandModifier)
-            ? .explicitAndImplicit
-            : .explicitOnly
+        var implicitAllowed = implicitLinkCouldBeVisible(hasCommandModifier: hasCommandModifier)
+        if implicitAllowed, linkHighlightMode == .always || linkHighlightMode == .alwaysWithModifier {
+            // In these modes only an underlined URL qualifies, and a line over
+            // the cell limit has none. Test the limit before the search: the
+            // pointer calls this on each move, and the search reads the full line.
+            implicitAllowed = terminal.implicitURLLineRows(containing: position.row, in: terminal.displayBuffer) != nil
+        }
+        let mode: Terminal.LinkLookupMode = implicitAllowed ? .explicitAndImplicit : .explicitOnly
         guard let match = terminal.linkMatch(at: .buffer(position), mode: mode) else {
             return nil
         }
