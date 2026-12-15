@@ -150,6 +150,11 @@ var targets: [Target] = [
             .copy("Fixtures/GhosttyFuzzCorpus"),
             .copy("KittyGraphics/Fixtures")
         ]
+    ),
+    .testTarget(
+        name: "TermcastTests",
+        dependencies: ["Termcast"],
+        path: "Tests/TermcastTests"
     )
 ] + buildInfoTargets
 #endif
