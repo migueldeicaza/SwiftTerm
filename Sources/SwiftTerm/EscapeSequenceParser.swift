@@ -512,6 +512,13 @@ final class EscapeSequenceParser {
     var _parsColonMask: UInt64
     var _collect: cstring
     var _parameterLimitExceeded: Bool
+    // REP (CSI Ps b) repeats a graphic character only when its sequence comes
+    // right after that character in the data stream, as xterm. The parse loop
+    // keeps these in locals; they carry the state from one call to the next.
+    var _lastInputWasGraphic = false
+    var _sequenceFollowsGraphic = false
+    /// Whether the REP being dispatched follows a graphic character.
+    var repeatFollowsGraphic = false
     let maximumOscBytes: Int
     private var didResetDuringParse = false
     private var resetSerial = 0
@@ -697,7 +704,11 @@ final class EscapeSequenceParser {
         case 0x5a: terminal.cmdCursorBackwardTab(pars, collect) // Z
         case 0x60: terminal.cmdCharPosAbsolute(pars, collect)   // `
         case 0x61: terminal.cmdHPositionRelative(pars, collect) // a
-        case 0x62: terminal.cmdRepeatPrecedingCharacter(pars, collect) // b
+        case 0x62: // b
+            // After a control or another sequence there is nothing to repeat.
+            if repeatFollowsGraphic {
+                terminal.cmdRepeatPrecedingCharacter(pars, collect)
+            }
         case 0x63: terminal.cmdSendDeviceAttributes(pars, collect) // c
         case 0x64: terminal.cmdLinePosAbsolute(pars, collect)   // d
         case 0x65: terminal.cmdVPositionRelative(pars, collect) // e
@@ -923,6 +934,8 @@ final class EscapeSequenceParser {
         _parsColonMask = 0
         _collect = []
         _parameterLimitExceeded = false
+        _lastInputWasGraphic = false
+        _sequenceFollowsGraphic = false
         activeDcsHandler = nil
         terminal.printStateReset()
     }
@@ -1340,6 +1353,8 @@ final class EscapeSequenceParser {
         var parsColonMask = self._parsColonMask
         self._parsColonMask = 0
         var parameterLimitExceeded = self._parameterLimitExceeded
+        let lastInputWasGraphic = self._lastInputWasGraphic
+        var sequenceFollowsGraphic = self._sequenceFollowsGraphic
         let tableData = table.table
         var dcsHandler = activeDcsHandler
 
@@ -1497,6 +1512,7 @@ final class EscapeSequenceParser {
                 }
             case .csiDispatch:
                 if !parameterLimitExceeded {
+                    if code == 0x62 { repeatFollowsGraphic = sequenceFollowsGraphic }
                     // cmdCharAttributes is the only reader of separator type.
                     if code == 0x6d { _parsColonMask = parsColonMask }
                     pars.withView { view in
@@ -1529,9 +1545,15 @@ final class EscapeSequenceParser {
             case .collect:
                 collect.append (code)
             case .clear:
+                // A sequence that starts in the ground state follows a graphic
+                // character when text is pending, or when it starts this call
+                // and the last call ended with text.
                 if ~print != 0 {
                     terminal.handlePrintBorrowed(data.extracting(print..<i), activeBuffer: &activeBuffer)
                     print = -1
+                    sequenceFollowsGraphic = true
+                } else if currentState == ParserState.ground.rawValue {
+                    sequenceFollowsGraphic = i == 0 && lastInputWasGraphic
                 }
                 EscapeSequenceParser.resetOsc (&osc, &oscLimitExceeded)
                 oscIgnoredPrefixBytes = false
@@ -1555,6 +1577,7 @@ final class EscapeSequenceParser {
                 if code == 0x1b {
                     let length = EscapeSequenceParser.simpleCsiLength(data, at: i)
                     if length > 0 {
+                        if data[i + length - 1] == 0x62 { repeatFollowsGraphic = sequenceFollowsGraphic }
                         dispatchWholeCsi(data, at: i, length: length, pars: &pars,
                                          parsColonMask: &parsColonMask, collect: &collect, terminal)
                         transition = (transition & 0xf0) | ParserState.ground.rawValue
@@ -1694,6 +1717,12 @@ final class EscapeSequenceParser {
         } else if currentState == ParserState.dcsPassthrough.rawValue && (~dcs != 0) && dcsHandler != nil {
             dcsHandler!.put(data: ownedSlice(dcs..<end))
         }
+        // Text that ends this call can be repeated by a REP at the start of
+        // the next, also after a reset earlier in this call.
+        if end > 0 {
+            _lastInputWasGraphic = currentState == ParserState.ground.rawValue && ~print != 0
+        }
+        _sequenceFollowsGraphic = sequenceFollowsGraphic
         if didResetDuringParse && resetSerial != resetSerialAtStart {
             if parseDepth == 1 {
                 didResetDuringParse = false
