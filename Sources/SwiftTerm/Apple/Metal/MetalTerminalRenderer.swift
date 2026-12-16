@@ -4768,26 +4768,32 @@ final class MetalTerminalRenderer {
 
         switch style {
         case .curly:
+            let span = x1 - x0
+            guard span > 0 else { break }
             let amplitude = max(thickness, patternScale)
             let wavelength = max(thickness * 4, patternScale * 4)
             // Each piece reaches from the previous sample's height to its own, so the
             // pieces join rather than sit apart at different heights. Spans are one
             // cell wide: the phase is taken from the line, not the span, so the wave
-            // runs on across cells whatever the cell width. Pieces are at least a pixel
-            // tall, so neighbours share a pixel row even when the underline is thinner.
-            let step = max(max(thickness, patternScale) / 2, 1)
+            // runs on across cells whatever the cell width. Splitting the span evenly
+            // into pieces at least `step` wide (and at least a pixel tall) avoids a
+            // sub-pixel tail piece that could fall between pixel centres and break
+            // the wave at cell boundaries on fractional scales.
+            let step = max(amplitude / 2, 1)
             let pad = max(half, 0.5)
+            let pieces = max(1, Int(floor(span / step)))
+            let pieceWidth = span / CGFloat(pieces)
             func height(_ x: CGFloat) -> CGFloat {
                 baseY + amplitude * CGFloat(sin(Double(x / wavelength * (CGFloat.pi * 2))))
             }
-            var x = x0
+            var start = x0
             var previous = height(x0)
-            while x < x1 {
-                let end = min(x + step, x1)
+            for index in 1...pieces {
+                let end = index == pieces ? x1 : x0 + pieceWidth * CGFloat(index)
                 let next = height(end)
-                emitRect(start: x, end: end, y0: min(previous, next) - pad, y1: max(previous, next) + pad)
+                emitRect(start: start, end: end, y0: min(previous, next) - pad, y1: max(previous, next) + pad)
+                start = end
                 previous = next
-                x = end
             }
         case .dotted, .dashed:
             let segmentLength = style == .dotted ? dotLength : dashLength
