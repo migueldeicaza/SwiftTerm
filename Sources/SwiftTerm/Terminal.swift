@@ -1506,6 +1506,7 @@ open class Terminal {
         _rows = max (options.rows, MINIMUM_ROWS)
         
         if isReset {
+            clearRepeatGraphic()
             clearProgramStatus()
             resetMousePointerShapes()
             resetNormalBuffer()
@@ -2006,6 +2007,16 @@ open class Terminal {
     //
     private struct ReadingBuffer: Sendable {
         var putbackBuffer: [UInt8] = []
+        var repeatGraphic: RepeatGraphic?
+
+        // Only a character with multiple scalars needs this storage. Keep
+        // reference counting out of the ASCII and cursor movement paths.
+        var repeatCluster: [UInt32] = []
+
+        mutating func rememberCluster(_ scalars: [UInt32], width: Int8) {
+            repeatCluster = scalars
+            repeatGraphic = .cluster(width)
+        }
         
         mutating func reset ()
         {
@@ -2026,6 +2037,19 @@ open class Terminal {
         }
     }
     
+    // REP uses the graphic that preceded the sequence. A control inside
+    // CSI can move the cursor or scroll the original cell off the screen.
+    // Keep only the text and width. Style and link IDs belong to the arena.
+    private enum RepeatGraphic: Sendable {
+        case scalar(UInt32, Int8)
+        case cluster(Int8)
+    }
+
+    @inline(__always)
+    final func clearRepeatGraphic() {
+        readingBuffer.repeatGraphic = nil
+    }
+
     // TODO: was this unused
     var lastBufferCol: Int = 0
 
@@ -2117,6 +2141,7 @@ open class Terminal {
                 // active; the per-character path picks up the rest.
                 pending = pending[(pending.startIndex + consumed)...]
                 if pending.isEmpty {
+                    readingBuffer.repeatGraphic = .scalar(UInt32(data[data.endIndex - 1]), 1)
                     return
                 }
             }
@@ -2162,6 +2187,7 @@ open class Terminal {
                 }
                 pendingStart += consumed
                 if pendingStart == data.count {
+                    readingBuffer.repeatGraphic = .scalar(UInt32(data[pendingStart - 1]), 1)
                     return
                 }
             }
@@ -2231,6 +2257,7 @@ open class Terminal {
         buffer.insertCharacter(makePackedCell(styleID: curStyleID, scalar: scalar, width: Int8(width),
                                               payloadCode: resolveActiveHyperlinkPayloadCode()))
         updateRange(borrowing: buffer, buffer.y)
+        readingBuffer.repeatGraphic = .scalar(value, Int8(width))
         return true
     }
 
@@ -2510,6 +2537,9 @@ open class Terminal {
                             inputIndex = batchStart + consumedBytes
                             cursorStartsNewGrapheme = false
                             previousScalar = scalars[inserted - 1]
+                            if !hasNext() {
+                                readingBuffer.repeatGraphic = .scalar(scalars[inserted - 1], Int8(widths[inserted - 1]))
+                            }
                         }
                         if inserted < count {
                             // The scalar path must process the suffix. This
@@ -2531,6 +2561,9 @@ open class Terminal {
             readingBuffer.putbackBuffer = pending
         }
 
+        // Only the final graphic of a run can precede REP. Leave this
+        // empty if the last input is incomplete or a discarded format code.
+        readingBuffer.repeatGraphic = nil
         updateRange(borrowing: buffer, buffer.y)
         while hasNext() {
             if insertScalarBatch() {
@@ -2564,6 +2597,9 @@ open class Terminal {
                                                               character: ch,
                                                               width: Int8(chWidth),
                                                               payloadCode: hyperlinkPayloadCode))
+                        if !hasNext() {
+                            readingBuffer.rememberCluster(ch.unicodeScalars.map { $0.value }, width: 1)
+                        }
                         previousScalar = ch.unicodeScalars.last?.value ?? 0
                         cursorStartsNewGrapheme = false
                         continue
@@ -2577,6 +2613,7 @@ open class Terminal {
                                                           scalar: rune,
                                                           width: Int8(chWidth),
                                                           payloadCode: hyperlinkPayloadCode))
+                    if !hasNext() { readingBuffer.repeatGraphic = .scalar(UInt32(code), Int8(chWidth)) }
                     previousScalar = UInt32(code)
                     cursorStartsNewGrapheme = false
                 }
@@ -2610,6 +2647,7 @@ open class Terminal {
                                                               scalar: rune,
                                                               width: Int8(chWidth),
                                                               payloadCode: hyperlinkPayloadCode))
+                        if !hasNext() { readingBuffer.repeatGraphic = .scalar(UInt32(code), Int8(chWidth)) }
                         previousScalar = UInt32(code)
                         cursorStartsNewGrapheme = false
                     }
@@ -2769,6 +2807,10 @@ open class Terminal {
                             of: cell.packed, with: newScalars, widthState: state)!
                         existingLine.setPackedCell(updated, at: lastx)
                     }
+                    if !hasNext(), let end = combiningTarget(in: buffer) {
+                        let width = buffer.lines[end.y].packedView(at: end.x).width
+                        readingBuffer.rememberCluster(newScalars, width: width)
+                    }
                     previousScalar = newScalars.last ?? 0
                     updateRange(borrowing: buffer, target.y)
                     continue
@@ -2785,6 +2827,7 @@ open class Terminal {
                                                       scalar: firstScalar,
                                                       width: Int8(chWidth),
                                                       payloadCode: hyperlinkPayloadCode))
+                if !hasNext() { readingBuffer.repeatGraphic = .scalar(firstScalarValue, Int8(chWidth)) }
                 previousScalar = firstScalarValue
             }
         }
@@ -7676,22 +7719,19 @@ open class Terminal {
     //
     func cmdRepeatPrecedingCharacter (_ pars: CsiParameters, _ collect: cstring)
     {
-        // Maximum repeat, to avoid a denial of service
-        let maxRepeat = cols*rows*2
-        let p = min (maxRepeat, max (pars.count == 0 ? 1 : pars [0], 1))
-        let line = buffer.lines [buffer.yBase + buffer.y]
-        // With a pending wrap, the cell under the cursor is the last one
-        // written. A wide glyph repeats from its lead cell.
-        var column = buffer.pendingWrap ? buffer.x : buffer.x - 1
-        while column > 0 && line.packedWidth(at: column) == 0 {
-            column -= 1
+        guard let repeatGraphic = readingBuffer.repeatGraphic else { return }
+        let payload = resolveActiveHyperlinkPayloadCode()
+        let cell: PackedCell
+        switch repeatGraphic {
+        case let .scalar(value, width):
+            cell = cellArena.pack(styleID: curStyleID, scalar: value,
+                                  widthState: width == 2 ? .wide : .narrow, payloadCode: payload)!
+        case let .cluster(width):
+            cell = cellArena.pack(styleID: curStyleID, scalars: readingBuffer.repeatCluster,
+                                  widthState: width == 2 ? .wide : .narrow, payloadCode: payload)!
         }
-        let cell = column >= 0 ? line.packedCell(at: column) : PackedCell()
-        // As xterm: only a character with a width repeats.
-        if column >= 0 && line.packedWidth(at: column) == 0 {
-            return
-        }
-        
+        // Limit the work for a single REP.
+        let p = min(cols * rows * 2, max(pars.count == 0 ? 1 : pars[0], 1))
         for _ in 0..<p {
             buffer.insertCharacter(cell)
         }
