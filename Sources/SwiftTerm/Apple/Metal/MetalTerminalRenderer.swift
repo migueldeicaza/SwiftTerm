@@ -4752,8 +4752,10 @@ final class MetalTerminalRenderer {
         let dotLength = max(thickness, patternScale)
 
         func emitSegment(start: CGFloat, end: CGFloat, centerY: CGFloat) {
-            let y0 = centerY - half
-            let y1 = centerY + half
+            emitRect(start: start, end: end, y0: centerY - half, y1: centerY + half)
+        }
+
+        func emitRect(start: CGFloat, end: CGFloat, y0: CGFloat, y1: CGFloat) {
             let rects = transformUnderlineRect(x0: start, x1: end, y0: y0, y1: y1, renderMode: renderMode, pivotY: pivotY)
             if let clipped = self.clipRect(rects.0, rects.1, rects.2, rects.3, clipRect) {
                 output.append(makeColorCell(x0: clipped.0,
@@ -4766,16 +4768,32 @@ final class MetalTerminalRenderer {
 
         switch style {
         case .curly:
+            let span = x1 - x0
+            guard span > 0 else { break }
             let amplitude = max(thickness, patternScale)
             let wavelength = max(thickness * 4, patternScale * 4)
-            let step = max(thickness, patternScale)
-            var x = x0
-            while x < x1 {
-                let phase = Double((x - x0) / wavelength * (CGFloat.pi * 2))
-                let y = baseY + amplitude * CGFloat(sin(phase))
-                let end = min(x + step, x1)
-                emitSegment(start: x, end: end, centerY: y)
-                x = end
+            // Each piece reaches from the previous sample's height to its own, so the
+            // pieces join rather than sit apart at different heights. Spans are one
+            // cell wide: the phase is taken from the line, not the span, so the wave
+            // runs on across cells whatever the cell width. Splitting the span evenly
+            // into pieces at least `step` wide (and at least a pixel tall) avoids a
+            // sub-pixel tail piece that could fall between pixel centres and break
+            // the wave at cell boundaries on fractional scales.
+            let step = max(amplitude / 2, 1)
+            let pad = max(half, 0.5)
+            let pieces = max(1, Int(floor(span / step)))
+            let pieceWidth = span / CGFloat(pieces)
+            func height(_ x: CGFloat) -> CGFloat {
+                baseY + amplitude * CGFloat(sin(Double(x / wavelength * (CGFloat.pi * 2))))
+            }
+            var start = x0
+            var previous = height(x0)
+            for index in 1...pieces {
+                let end = index == pieces ? x1 : x0 + pieceWidth * CGFloat(index)
+                let next = height(end)
+                emitRect(start: start, end: end, y0: min(previous, next) - pad, y1: max(previous, next) + pad)
+                start = end
+                previous = next
             }
         case .dotted, .dashed:
             let segmentLength = style == .dotted ? dotLength : dashLength
