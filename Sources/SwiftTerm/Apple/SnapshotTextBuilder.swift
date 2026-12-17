@@ -490,6 +490,7 @@ final class SnapshotTextBuilder {
         let cols = context.cols
         let selectionColumns = context.selection.columns(forRow: absoluteRow)
         var searchMatches = SearchMatchCursor(context.searchMatchColumns(forRow: absoluteRow))
+        var detectedLinks = SearchMatchCursor(context.detectedLinkColumns(forRow: absoluteRow))
         var col = 0
         var builder: TerminalView.ViewLineSegmentBuilder?
 
@@ -551,8 +552,9 @@ final class SnapshotTextBuilder {
                 decodedStyleKey = styleKey
                 decodedAttribute = attr
             }
-            let hasUrl = shouldUnderlineLink(row: absoluteRow, column: col, width: width,
-                                             cell: ch, context: context)
+            let hasUrl = shouldUnderlineLink(
+                row: absoluteRow, column: col, width: width, cell: ch,
+                isDetectedLink: detectedLinks.contains(column: col, width: width), context: context)
             let attributes: SnapshotTextAttributes?
             if baseAttributesStyleKey == styleKey && baseAttributesHasUrl == hasUrl {
                 attributes = baseAttributes
@@ -819,6 +821,7 @@ final class SnapshotTextBuilder {
         let cols = context.cols
         let selectionColumns = context.selection.columns(forRow: absoluteRow)
         var searchMatches = SearchMatchCursor(context.searchMatchColumns(forRow: absoluteRow))
+        var detectedLinks = SearchMatchCursor(context.detectedLinkColumns(forRow: absoluteRow))
         var codes: [UInt8] = []
         codes.reserveCapacity(cols)
         var runs: [PlainRun] = []
@@ -842,8 +845,9 @@ final class SnapshotTextBuilder {
                 decodedStyleKey = styleKey
                 decodedAttribute = attribute
             }
-            let hasUrl = shouldUnderlineLink(row: absoluteRow, column: col, width: 1,
-                                             cell: cell, context: context)
+            let hasUrl = shouldUnderlineLink(
+                row: absoluteRow, column: col, width: 1, cell: cell,
+                isDetectedLink: detectedLinks.contains(column: col, width: 1), context: context)
             let highlight: CellHighlight =
                 isColumnSelected(selectionColumns, column: col, width: 1) ? .selection
                 : searchMatches.contains(column: col, width: 1) ? .searchMatch : .none
@@ -1092,14 +1096,17 @@ final class SnapshotTextBuilder {
         }
     }
 
+    /// - Parameter isDetectedLink: the cell is in a URL that
+    ///   `underlineDetectedLinks` shows; see `detectedLinkColumns(forRow:)`.
     func shouldUnderlineLink(row: Int, column: Int, width: Int, cell: PackedCellView,
-                             context: SnapshotRenderContext) -> Bool
+                             isDetectedLink: Bool, context: SnapshotRenderContext) -> Bool
     {
         switch context.linkHighlightMode {
         case .always:
-            return context.enableOsc8Hyperlinks && cell.hasPayload
+            return isDetectedLink || (context.enableOsc8Hyperlinks && cell.hasPayload)
         case .alwaysWithModifier:
-            return context.enableOsc8Hyperlinks && context.commandActive && cell.hasPayload
+            return isDetectedLink ||
+                (context.enableOsc8Hyperlinks && context.commandActive && cell.hasPayload)
         case .hover:
             guard let ranges = context.linkHighlightRange else {
                 return false

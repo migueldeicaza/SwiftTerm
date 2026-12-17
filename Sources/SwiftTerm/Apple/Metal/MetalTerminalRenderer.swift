@@ -501,7 +501,8 @@ struct PreparedRow {
 struct RowCacheInputs {
     /// The selected columns, from the row's buffer position.
     var selection: Range<Int>?
-    /// The hovered link's columns, in the hover highlight modes.
+    /// The hovered link's columns, in the hover highlight modes. In the
+    /// other modes, the columns of the detected URLs.
     var link: [Range<Int>]
     /// The columns of the search matches, for "highlight all matches".
     var searchMatches: [Range<Int>]
@@ -523,9 +524,10 @@ struct RowCacheInputs {
         searchMatches = context.searchMatchColumns(forRow: absoluteRow)
         switch context.linkHighlightMode {
         case .always, .alwaysWithModifier:
-            // Decided by the cells' own link payloads and the modifier, which
-            // is part of the signature.
-            link = []
+            // Explicit links are decided by the cells' own link payloads and
+            // the modifier, which is part of the signature. The detected
+            // URLs of a row can change with no change to its cells.
+            link = context.detectedLinkColumns(forRow: absoluteRow)
         case .hover:
             link = Self.linkRanges(forRow: absoluteRow, in: context.linkHighlightRange)
         case .hoverWithModifier:

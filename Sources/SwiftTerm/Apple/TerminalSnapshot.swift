@@ -47,6 +47,7 @@ struct SnapshotStyle {
     var commandActive: Bool
     var textBlinkVisible: Bool
     var enableOsc8Hyperlinks: Bool = true
+    var underlineDetectedLinks: Bool = false
 
     static let empty = SnapshotStyle(selectionActive: false,
                                      selectionStart: Position(col: 0, row: 0),
@@ -63,7 +64,8 @@ struct SnapshotStyle {
             linkHighlightRange == other.linkHighlightRange &&
             linkHighlightMode.tag == other.linkHighlightMode.tag &&
             commandActive == other.commandActive && textBlinkVisible == other.textBlinkVisible &&
-            enableOsc8Hyperlinks == other.enableOsc8Hyperlinks
+            enableOsc8Hyperlinks == other.enableOsc8Hyperlinks &&
+            underlineDetectedLinks == other.underlineDetectedLinks
     }
 }
 
@@ -379,6 +381,90 @@ final class TerminalSnapshot {
         }
     }
 
+    /// Computes the columns of the detected URLs of the visible rows, for
+    /// `underlineDetectedLinks`.
+    ///
+    /// The search works on logical lines, because a URL can continue on the
+    /// next row. The result for a line is kept while the line has the same
+    /// rows with the same contents and the terminal has the same width, so
+    /// only a line with a changed row is searched again. A change of one row
+    /// can thus change the ranges of the other rows of its line: these rows
+    /// go in `detectedLinkChangedRows` and get a new revision. When the
+    /// highlight mode does not show detected links, this is one test.
+    private func refreshDetectedLinks (terminal: Terminal, buffer: Buffer, visibleCount: Int) {
+        detectedLinkChangedRows = nil
+#if DEBUG
+        detectedLinkLinesSearched = 0
+#endif
+        let active: Bool
+        switch style.linkHighlightMode {
+        case .always:
+            active = style.underlineDetectedLinks
+        case .alwaysWithModifier:
+            active = style.underlineDetectedLinks && style.commandActive
+        case .hover, .hoverWithModifier:
+            active = false
+        }
+        guard active else {
+            guard !detectedLinkLines.isEmpty || !detectedLinkRows.isEmpty else { return }
+            detectedLinkLines.removeAll()
+            applyDetectedLinkRows([])
+            return
+        }
+
+        var newLines: [ObjectIdentifier: DetectedLinkLine] = [:]
+        var newRows = [[Range<Int>]](repeating: [], count: visibleCount)
+        var row = firstRow
+        while row < firstRow + visibleCount {
+            guard let lineRows = terminal.implicitURLLineRows(containing: row, in: buffer) else {
+                // A line this long has no underlined URLs. Pass over its
+                // visible rows with one test for each, not one scan for each.
+                repeat {
+                    row += 1
+                } while row < firstRow + visibleCount && terminal.implicitLinkLineContinues(after: row - 1, in: buffer)
+                continue
+            }
+            let identity = ObjectIdentifier(buffer.lines[lineRows.lowerBound].renderIdentity)
+            let line: DetectedLinkLine
+            if let known = detectedLinkLines[identity], known.matches(lineRows, in: buffer, cols: cols) {
+                line = known
+            } else {
+                line = DetectedLinkLine(
+                    rows: lineRows.map { (buffer.lines[$0].renderIdentity, buffer.lines[$0].generation) },
+                    cols: cols,
+                    ranges: terminal.implicitURLRowRanges(inLogicalLine: lineRows, in: buffer).map {
+                        .init(row: $0.row - lineRows.lowerBound, range: $0.range)
+                    })
+#if DEBUG
+                detectedLinkLinesSearched += 1
+#endif
+            }
+            for item in line.ranges {
+                let index = lineRows.lowerBound + item.row - firstRow
+                if index >= 0 && index < visibleCount {
+                    newRows[index].append(item.range)
+                }
+            }
+            newLines[identity] = line
+            row = lineRows.upperBound + 1
+        }
+        detectedLinkLines = newLines
+        applyDetectedLinkRows(newRows)
+    }
+
+    private func applyDetectedLinkRows (_ newRows: [[Range<Int>]]) {
+        let oldRows = detectedLinkRows
+        detectedLinkRows = newRows
+        for index in rows.indices {
+            let old = index < oldRows.count ? oldRows[index] : []
+            let new = index < newRows.count ? newRows[index] : []
+            if old != new {
+                rows[index].revision &+= 1
+                detectedLinkChangedRows = (detectedLinkChangedRows?.lowerBound ?? index)...index
+            }
+        }
+    }
+
     private var previousStyle: SnapshotStyle?
     private var previousAnsiColors: [Color] = []
     private var previousBidiHostPolicy: BidiHostPolicy?
@@ -397,6 +483,31 @@ final class TerminalSnapshot {
         let hiddenRowsGeneration: Int?
     }
     private var searchMatchKey: SearchMatchKey?
+
+    /// The detected URLs of one logical line, and what they were computed
+    /// from: the rows of the line, the content generation of each row, and
+    /// the width of the terminal.
+    private struct DetectedLinkLine {
+        /// The identity tokens are retained to prevent ABA address reuse.
+        let rows: [(identity: BufferLine.RenderIdentity, generation: UInt64)]
+        let cols: Int
+        /// The rows count from the first row of the line: the number of a
+        /// row in the buffer changes when the scrollback drops lines.
+        let ranges: [Terminal.LinkMatch.RowRange]
+
+        func matches (_ lineRows: ClosedRange<Int>, in buffer: Buffer, cols: Int) -> Bool {
+            guard self.cols == cols, rows.count == lineRows.count else { return false }
+            for (offset, row) in rows.enumerated() {
+                let source = buffer.lines[lineRows.lowerBound + offset]
+                if row.identity !== source.renderIdentity || row.generation != source.generation {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    /// The lines of the last refresh, by the identity of their first row.
+    private var detectedLinkLines: [ObjectIdentifier: DetectedLinkLine] = [:]
     /// After a search that used too much time, no search starts before this
     /// time (uptime nanoseconds). This keeps a slow pattern from using the
     /// full time limit, with the terminal lock held, on each frame.
@@ -448,6 +559,20 @@ final class TerminalSnapshot {
     /// The screen rows whose search match columns changed in the last
     /// refresh, or nil. Core Graphics draws these rows again.
     private(set) var searchMatchChangedRows: ClosedRange<Int>?
+    /// The columns of the detected URLs, by screen row from `firstRow`, for
+    /// `underlineDetectedLinks`. Empty when the highlight mode does not show
+    /// them.
+    private(set) var detectedLinkRows: [[Range<Int>]] = []
+    /// The screen rows whose detected URL columns changed in the last
+    /// refresh, or nil. Core Graphics draws these rows again.
+    private(set) var detectedLinkChangedRows: ClosedRange<Int>?
+    /// The screen rows whose search match or detected URL columns changed in
+    /// the last refresh, or nil.
+    var highlightChangedRows: ClosedRange<Int>? {
+        guard let search = searchMatchChangedRows else { return detectedLinkChangedRows }
+        guard let links = detectedLinkChangedRows else { return search }
+        return min(search.lowerBound, links.lowerBound)...max(search.upperBound, links.upperBound)
+    }
     /// True when view-dependent appearance changed without a cell-content
     /// change. Core Graphics uses this to invalidate the visible surface.
     private(set) var appearanceChanged = false
@@ -458,6 +583,8 @@ final class TerminalSnapshot {
 #if DEBUG
     private(set) var rowsCopied = 0
     private(set) var rowsSkipped = 0
+    /// The logical lines that the last refresh searched for URLs.
+    private(set) var detectedLinkLinesSearched = 0
 #endif
 
     func row (atAbsolute absoluteRow: Int) -> Row? {
@@ -529,7 +656,8 @@ final class TerminalSnapshot {
             linkHighlightMode: viewState.linkHighlightMode,
             commandActive: viewState.commandActive,
             textBlinkVisible: viewState.textBlinkVisible,
-            enableOsc8Hyperlinks: terminal.enableOsc8Hyperlinks)
+            enableOsc8Hyperlinks: terminal.enableOsc8Hyperlinks,
+            underlineDetectedLinks: viewState.underlineDetectedLinks)
         let styleChanged = previousStyle?.hasSameValue(as: newStyle) != true ||
             previousAnsiColors != terminal.ansiColors
         appearanceChanged = styleChanged
@@ -658,6 +786,7 @@ final class TerminalSnapshot {
         refreshSearchMatches(search: viewState.highlightsAllSearchMatches ? search : nil,
                              visibleCount: visibleCount, contentChanged: anyContentChanged,
                              lineCrossesEdge: lineCrossesEdge)
+        refreshDetectedLinks(terminal: terminal, buffer: buffer, visibleCount: visibleCount)
 
         kitty = SnapshotKitty(renderSnapshot: terminal.kittyGraphicsRenderSnapshot())
 

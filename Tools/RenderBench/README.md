@@ -19,6 +19,16 @@ Run one of the original synthetic scenarios:
 Add `--metal` to use the Metal renderer. Without it, RenderBench uses Core
 Graphics.
 
+Add `--underline-links` to set `linkHighlightMode` to `.always` and
+`underlineDetectedLinks` to `true`. Each frame then searches the changed lines
+for URLs. Compare a run with and without the option to measure this cost. The
+`dense` scenario has no URLs. The `links` scenario fills every row with URLs
+that change on each frame, which is the worst case:
+
+```bash
+.build/release/RenderBench --scenario links --seconds 10 --underline-links
+```
+
 ## Shared vtebench workloads
 
 List the available workloads:
