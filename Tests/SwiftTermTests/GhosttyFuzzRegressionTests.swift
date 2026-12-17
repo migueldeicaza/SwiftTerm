@@ -134,7 +134,8 @@ struct GhosttyFuzzRegressionTests {
         let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 70, rows: 23)
         terminal.feed(text: "\(esc)[?69h0\(esc)[2;70s")
         terminal.resize(cols: 70, rows: 23)
-        terminal.feed(text: "\(esc)[1850b")
+        // REP repeats only a character that comes right before it.
+        terminal.feed(text: "0\(esc)[1850b")
         terminal.resize(cols: 70, rows: 23)
 
         #expect(terminal.buffer.x >= 0 && terminal.buffer.x < terminal.cols)

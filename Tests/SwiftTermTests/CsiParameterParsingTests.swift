@@ -193,6 +193,79 @@ final class CsiParameterParsingTests {
         TerminalTestHarness.assertLineText(terminal.buffer, row: 0, equals: "ZZZZZ")
     }
 
+    // As xterm, REP repeats only a graphic character that comes right before
+    // it in the data stream. After a control or another sequence it does nothing.
+
+    @Test func testRepeatCharAfterCarriageReturnDoesNothing() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 1)
+        terminal.feed(text: "AB\r\(esc)[3b")
+        TerminalTestHarness.assertLineText(terminal.buffer, row: 0, equals: "AB")
+        TerminalTestHarness.assertCursor(terminal.buffer, col: 0, row: 0)
+    }
+
+    @Test func testRepeatCharAfterCursorMoveDoesNothing() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 1)
+        terminal.feed(text: "AB\(esc)[D\(esc)[b")
+        TerminalTestHarness.assertLineText(terminal.buffer, row: 0, equals: "AB")
+        TerminalTestHarness.assertCursor(terminal.buffer, col: 1, row: 0)
+    }
+
+    @Test func testRepeatCharAfterSgrDoesNothing() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 1)
+        terminal.feed(text: "\(esc)[31mA\(esc)[0m\(esc)[2b")
+        TerminalTestHarness.assertLineText(terminal.buffer, row: 0, equals: "A")
+        TerminalTestHarness.assertCursor(terminal.buffer, col: 1, row: 0)
+    }
+
+    @Test func testRepeatCharWithNothingPrintedDoesNothing() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 1)
+        terminal.feed(text: "\(esc)[5b")
+        TerminalTestHarness.assertCursor(terminal.buffer, col: 0, row: 0)
+    }
+
+    @Test func testRepeatCharAcrossFeeds() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 1)
+        terminal.feed(text: "Q")
+        terminal.feed(text: "\(esc)[2b")
+        TerminalTestHarness.assertLineText(terminal.buffer, row: 0, equals: "QQQ")
+    }
+
+    @Test func testRepeatCharSplitAtEveryByte() {
+        let bytes = Array("Q\(esc)[2b".utf8)
+        for split in 1..<bytes.count {
+            let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 1)
+            terminal.feed(byteArray: Array(bytes[..<split]))
+            terminal.feed(byteArray: Array(bytes[split...]))
+            TerminalTestHarness.assertLineText(terminal.buffer, row: 0, equals: "QQQ")
+        }
+    }
+
+    @Test func testRepeatCharAfterControlSplitAtEveryByte() {
+        let bytes = Array("Q\r\(esc)[2b".utf8)
+        for split in 1..<bytes.count {
+            let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 1)
+            terminal.feed(byteArray: Array(bytes[..<split]))
+            terminal.feed(byteArray: Array(bytes[split...]))
+            TerminalTestHarness.assertLineText(terminal.buffer, row: 0, equals: "Q")
+            TerminalTestHarness.assertCursor(terminal.buffer, col: 0, row: 0)
+        }
+    }
+
+    @Test func testRepeatCharAfterResetInTheSameFeed() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 1)
+        terminal.feed(text: "\(esc)cQ")
+        terminal.feed(text: "\(esc)[2b")
+        TerminalTestHarness.assertLineText(terminal.buffer, row: 0, equals: "QQQ")
+    }
+
+    @Test func testRepeatCharAfterControlInNextFeedDoesNothing() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 1)
+        terminal.feed(text: "Q")
+        terminal.feed(text: "\r\(esc)[2b")
+        TerminalTestHarness.assertLineText(terminal.buffer, row: 0, equals: "Q")
+        TerminalTestHarness.assertCursor(terminal.buffer, col: 0, row: 0)
+    }
+
     // MARK: - DECSTBM (Set Scroll Region) — ESC [ Ps ; Ps r
 
     @Test func testSetScrollRegionBothParams() {

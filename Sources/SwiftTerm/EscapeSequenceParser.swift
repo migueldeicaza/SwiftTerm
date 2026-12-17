@@ -924,6 +924,7 @@ final class EscapeSequenceParser {
         _collect = []
         _parameterLimitExceeded = false
         activeDcsHandler = nil
+        terminal.clearRepeatGraphic()
         terminal.printStateReset()
     }
 
@@ -1686,6 +1687,13 @@ final class EscapeSequenceParser {
                 break
             }
             currentState = transition & 15
+            // As in xterm, a completed control or sequence ends the lifetime
+            // of the graphic for REP. CR and BS inside CSI move the cursor
+            // but leave the sequence in progress. Print runs skip this loop
+            // tail and record their own last graphic.
+            if currentState == ParserState.ground.rawValue {
+                terminal.clearRepeatGraphic()
+            }
             i += consumed
         }
         // push leftover pushable buffers to terminal
