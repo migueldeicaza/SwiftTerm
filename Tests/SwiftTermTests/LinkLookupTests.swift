@@ -535,13 +535,15 @@ final class LinkLookupTests: TerminalDelegate {
     }
 
     @Test func testMarkedRowBelowTheScrollRegionIsNotANewLine() {
-        // The cursor is below the region. The wrap scrolls the region and
-        // the cursor stays on its row.
+        // The cursor is below the region. The wrap moves the cursor to the
+        // next row without scrolling the region, and that row continues
+        // the link.
         let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 8, rows: 6))
         terminal.feed(text: "\u{1b}[1;3r\u{1b}[5;1H" + "https://a.b/c")
         for row in 0..<6 {
-            #expect(terminal.displayBuffer.lines[row].isScreenEdgeWrapped == false)
+            #expect(terminal.displayBuffer.lines[row].isScreenEdgeWrapped == (row == 5))
         }
+        #expect(implicitLink(terminal, col: 0, row: 5) == "https://a.b/c")
     }
 
     @Test func testEraseAndResetClearTheMark() {
