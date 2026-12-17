@@ -3780,12 +3780,12 @@ open class Terminal {
                         let ch = cd.code == 0 ? " " : getCharacter (for: cd)
                         
                         for scalar in ch.unicodeScalars {
-                            checksum += scalar.value
+                            checksum &+= scalar.value
                         }
                     }
                 }
             }
-            result = String(format: "%04x", checksum)
+            result = String(format: "%04x", checksum & 0xffff)
         }
         sendResponse (cc.DCS, "\(rid)!~\(result)", cc.ST)
     }
