@@ -1405,9 +1405,12 @@ final class EscapeSequenceParser {
                     guard i < end else { break }
                     code = data[i]
                 }
-                // LF, VT and FF stay in ground. Inside a CSI, the same
-                // controls move the cursor but must preserve the REP source.
-                if code >= 10 && code <= 12 {
+                // ESC in ground always clears the sequence and enters escape.
+                // Leave ESC in other states to the table, including string ends.
+                if code == 0x1b {
+                    transition = (ParserAction.clear.rawValue << 4) | ParserState.escape.rawValue
+                } else if code >= 10 && code <= 12 {
+                    // LF, VT and FF in ground clear the saved graphic for REP.
                     if print != -1 {
                         terminal.handlePrintBorrowed(data.extracting(print..<i), activeBuffer: &activeBuffer)
                         print = -1
@@ -1416,21 +1419,19 @@ final class EscapeSequenceParser {
                     terminal.clearRepeatGraphic()
                     i += 1
                     continue
+                } else {
+                    transition = tableData[Int(code)]
                 }
-            }
-
-            // shortcut for CSI params
-            if currentState == ParserState.csiParam.rawValue && (code > 0x2f && code < 0x3a) {
+            } else if currentState == ParserState.csiParam.rawValue && (code > 0x2f && code < 0x3a) {
                 if !parameterLimitExceeded {
                     pars.accumulateDigit(code)
                 }
                 i += 1
                 continue
+            } else {
+                transition = tableData [(Int(currentState) << 8) | Int (UInt8 ((code < 0xa0 ? code : EscapeSequenceParser.NonAsciiPrintable)))]
             }
-            
-            // Normal transition and action loop
-            transition = tableData [(Int(currentState) << 8) | Int (UInt8 ((code < 0xa0 ? code : EscapeSequenceParser.NonAsciiPrintable)))]
-            let action = ParserAction.decode (transition >> 4)
+            let action = ParserAction.decode(transition >> 4)
             var consumed = 1
             switch action {
             case .print:
