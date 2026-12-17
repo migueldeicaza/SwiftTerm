@@ -75,8 +75,10 @@ public final class Buffer {
     /// Monotonic count of lines that have been trimmed off the top of the
     /// scrollback since this buffer was created or reset. Increments by one
     /// each time output pushes a line out of a full scrollback buffer
-    /// (`Terminal.scroll`); resets to zero on hard reset (RIS) and buffer
-    /// (re)construction. Embedders can use this to anchor a scrolled-up
+    /// (`Terminal.scroll`), and by the number of lines removed when the
+    /// scrollback is erased (`CSI 3 J`), cleared or made smaller, or when a
+    /// resize leaves less room for it; resets to zero on hard reset (RIS) and
+    /// buffer (re)construction. Embedders can use this to anchor a scrolled-up
     /// viewport by absolute buffer line rather than pixel offset: at the
     /// scrollback cap the content height stays constant while rows shift,
     /// so a pixel-based anchor drifts by one row per trimmed line.
@@ -1155,6 +1157,7 @@ public final class Buffer {
                 let amountToTrim = lines.count - newMaxLength
                 if amountToTrim > 0 {
                     lines.trimStart(count: amountToTrim)
+                    if hasScrollback { linesTop += amountToTrim }
                     yBase = max (yBase - amountToTrim, 0)
                     yDisp = max (yDisp - amountToTrim, 0)
                     savedY = max (savedY - amountToTrim, 0)
@@ -1393,6 +1396,7 @@ public final class Buffer {
         }
         let amountToTrim = yBase
         lines.trimStart (count: amountToTrim)
+        linesTop += amountToTrim
         yBase = 0
         yDisp = 0
         // savedY is relative to the screen, which doesn't move here.
@@ -1416,6 +1420,7 @@ public final class Buffer {
                 let amountToTrim = lines.count - newMaxLength
                 if amountToTrim > 0 {
                     lines.trimStart(count: amountToTrim)
+                    linesTop += amountToTrim
                     yBase = max(yBase - amountToTrim, 0)
                     yDisp = max(yDisp - amountToTrim, 0)
                     savedY = max(savedY - amountToTrim, 0)
@@ -2096,6 +2101,8 @@ public final class Buffer {
             }
 
             let originalLinesLength = lines.count
+            // The rows that do not fit leave the top of the buffer.
+            linesTop += max (0, originalLinesLength + countToInsert - lines.maxLength)
 
             var originalLineIndex = originalLinesLength - 1
             var nextToInsertIndex = 0
