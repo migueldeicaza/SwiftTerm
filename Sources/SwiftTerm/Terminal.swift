@@ -5536,12 +5536,12 @@ open class Terminal {
                         let text = cell.code == 0 ? " " : cell.getText()
                         
                         for scalar in text.unicodeScalars {
-                            checksum += scalar.value
+                            checksum &+= scalar.value
                         }
                     }
                 }
             }
-            result = String(checksum, radix: 16).leftPadding(toLength: 4, withPad: "0")
+            result = String(checksum & 0xffff, radix: 16).leftPadding(toLength: 4, withPad: "0")
         }
         sendResponse (cc.DCS, "\(rid)!~\(result)", cc.ST)
     }
