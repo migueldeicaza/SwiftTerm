@@ -1397,30 +1397,41 @@ final class EscapeSequenceParser {
         while i < end {
             code = data[i]
 
-            // 1f..80 are printable ascii characters
-            // c2..f3 are valid utf8 beginning of sequence elements, and most importantly,
-            // does not cover 0x90 which is the DCS initiator in 8 bit mode.
-            
-            // The nice code is commented out, because this ends up consuming valid utf8 code when
-            // we are in the middle of things (force a small reading buffer to see more easily)
-            if currentState == ParserState.ground.rawValue && code > 0x1f  { // }(code > 0x1f && code < 0x80 || (code > 0xc2 && code < 0xf3)) {
-                print = (~print != 0) ? print : i
-                i = ByteRunScanner.firstC0Byte(in: data, from: i + 1)
-                continue;
-            }
-            
-            // shortcut for CSI params
-            if currentState == ParserState.csiParam.rawValue && (code > 0x2f && code < 0x3a) {
+            if currentState == ParserState.ground.rawValue {
+                // Stop at a C0 control. Bytes above 0x7f can be part of UTF-8.
+                if code > 0x1f {
+                    if print == -1 { print = i }
+                    i = ByteRunScanner.firstC0Byte(in: data, from: i + 1)
+                    guard i < end else { break }
+                    code = data[i]
+                }
+                // ESC in ground always clears the sequence and enters escape.
+                // Leave ESC in other states to the table, including string ends.
+                if code == 0x1b {
+                    transition = (ParserAction.clear.rawValue << 4) | ParserState.escape.rawValue
+                } else if code >= 10 && code <= 12 {
+                    // LF, VT and FF in ground clear the saved graphic for REP.
+                    if print != -1 {
+                        terminal.handlePrintBorrowed(data.extracting(print..<i), activeBuffer: &activeBuffer)
+                        print = -1
+                    }
+                    terminal.cmdLineFeedBasic(activeBuffer: &activeBuffer)
+                    terminal.clearRepeatGraphic()
+                    i += 1
+                    continue
+                } else {
+                    transition = tableData[Int(code)]
+                }
+            } else if currentState == ParserState.csiParam.rawValue && (code > 0x2f && code < 0x3a) {
                 if !parameterLimitExceeded {
                     pars.accumulateDigit(code)
                 }
                 i += 1
                 continue
+            } else {
+                transition = tableData [(Int(currentState) << 8) | Int (UInt8 ((code < 0xa0 ? code : EscapeSequenceParser.NonAsciiPrintable)))]
             }
-            
-            // Normal transition and action loop
-            transition = tableData [(Int(currentState) << 8) | Int (UInt8 ((code < 0xa0 ? code : EscapeSequenceParser.NonAsciiPrintable)))]
-            let action = ParserAction.decode (transition >> 4)
+            let action = ParserAction.decode(transition >> 4)
             var consumed = 1
             switch action {
             case .print:
@@ -1430,12 +1441,7 @@ final class EscapeSequenceParser {
                     terminal.handlePrintBorrowed(data.extracting(print..<i), activeBuffer: &activeBuffer)
                     print = -1
                 }
-                if code >= 10 && code <= 12 {
-                    // LF, VT, and FF are all a basic line feed.
-                    terminal.cmdLineFeedBasic(activeBuffer: &activeBuffer)
-                } else {
-                    dispatchExecute(code: code, terminal)
-                }
+                dispatchExecute(code: code, terminal)
             case .ignore:
                 if currentState == ParserState.oscString.rawValue {
                     // Keep these bytes and count them towards the strict OSC

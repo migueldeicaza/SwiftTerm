@@ -203,6 +203,16 @@ final class EscapeSequenceParserHardeningTests {
         #expect(first.table === second.table)
     }
 
+    @Test func controlsAfterTextFollowGroundTransitions() {
+        for code in UInt8(0)...0x1f {
+            let (parser, terminal) = makeParser(cols: 10, rows: 2)
+            let index = (Int(ParserState.ground.rawValue) << 8) | Int(code)
+            let nextState = parser.table[index] & 0x0f
+            feed(parser, terminal, [0x41, code])
+            #expect(parser.currentState.rawValue == nextState, "Control byte \(code)")
+        }
+    }
+
     @Test func everyByteIsSafeInEveryParserState() {
         for rawState in ParserState.ground.rawValue...ParserState.strictOscEscape.rawValue {
             let state = ParserState(rawValue: rawState)!
