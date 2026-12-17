@@ -262,29 +262,29 @@ private final class LocalProcessTerminalViewProcessAdapter:
     }
 
     func dataReceived(slice: ArraySlice<UInt8>) {
-        frameSignal.markDirty()
-        let parse = Profiling.begin(.ioParse, "bytes=%d", slice.count)
-        _ = renderOwner.feed(bytes: slice)
-        parse.end()
-        diagnosticsState.withLock { diagnostics in
-            diagnostics.bytesFed += slice.count
-            diagnostics.batches += 1
+        frameSignal.withDirtyHold {
+            let parse = Profiling.begin(.ioParse, "bytes=%d", slice.count)
+            _ = renderOwner.feed(bytes: slice)
+            parse.end()
+            diagnosticsState.withLock { diagnostics in
+                diagnostics.bytesFed += slice.count
+                diagnostics.batches += 1
+            }
+            outputHandler.call()
         }
-        outputHandler.call()
-        frameSignal.markDirty()
     }
 
     func dataReceivedBorrowed(_ bytes: Span<UInt8>) {
-        frameSignal.markDirty()
-        let parse = Profiling.begin(.ioParse, "bytes=%d", bytes.count)
-        _ = renderOwner.feed(borrowedBytes: bytes)
-        parse.end()
-        diagnosticsState.withLock { diagnostics in
-            diagnostics.bytesFed += bytes.count
-            diagnostics.batches += 1
+        frameSignal.withDirtyHold {
+            let parse = Profiling.begin(.ioParse, "bytes=%d", bytes.count)
+            _ = renderOwner.feed(borrowedBytes: bytes)
+            parse.end()
+            diagnosticsState.withLock { diagnostics in
+                diagnostics.bytesFed += bytes.count
+                diagnostics.batches += 1
+            }
+            outputHandler.call()
         }
-        outputHandler.call()
-        frameSignal.markDirty()
     }
 
     func getWindowSize() -> winsize {

@@ -758,6 +758,175 @@ struct FrameDriverTests {
         #expect(!source.isRunning)
     }
 
+    /// The feed path wraps the parse of a chunk in a hold. What the parse
+    /// marks on the way reaches a paused driver once, with the chunk's own
+    /// mark: one resume, one frame, and nothing left for the link's first
+    /// tick. Before the hold, the first mark resumed the driver and drew at
+    /// once, and a mark that followed drew the same content a tick later.
+    @Test func marksDuringAHoldReachThePausedDriverOnce() async {
+        let source = ManualTickSource()
+        let driver = FrameDriver(tickSource: source)
+        let signal = driver.signal
+        var frames = 0
+        driver.onTick = { frames += 1 }
+
+        signal.beginHold()
+        signal.markDirty()          // a scroll
+        signal.requestViewUpdate()  // the end of a synchronized update
+        await drainMainQueue()
+        #expect(frames == 0)
+        #expect(!source.isRunning)
+
+        signal.endHoldAndMarkDirty()
+        await drainMainQueue()
+        #expect(frames == 1)
+        #expect(source.isRunning)
+
+        source.tick()
+        #expect(frames == 1)
+        driver.shutdown()
+    }
+
+    /// A hold does not keep back an immediate tick, and marks made while the
+    /// link runs still wait for its tick.
+    @Test func holdKeepsBackOnlyWhatCanWait() async {
+        let source = ManualTickSource()
+        let driver = FrameDriver(tickSource: source)
+        let signal = driver.signal
+        var frames = 0
+        driver.onTick = { frames += 1 }
+
+        signal.beginHold()
+        signal.requestImmediateTick()
+        await drainMainQueue()
+        #expect(frames == 1)
+
+        signal.markDirty()
+        signal.endHoldAndMarkDirty()
+        await drainMainQueue()
+        #expect(frames == 1)
+        source.tick()
+        #expect(frames == 2)
+        driver.shutdown()
+    }
+
+    /// A view whose frames come from a manual tick source, and their count.
+    private func manuallyTickedView() -> (TerminalView, ManualTickSource, FrameDriver, Locked<Int>) {
+        let view = TerminalView(
+            frame: .zero,
+            font: nil,
+            options: TerminalOptions(cols: 20, rows: 4, scrollback: 20))
+        view.frameDriver.invalidate()
+        let source = ManualTickSource()
+        let driver = FrameDriver(tickSource: source)
+        let frames = Locked(0)
+        driver.onTick = { [weak view] in
+            frames.withLock { $0 += 1 }
+            view?.frameTick()
+        }
+        driver.onViewUpdate = { [weak view] in
+            view?.applyPendingViewUpdates()
+        }
+        view.frameDriver = driver
+        return (view, source, driver, frames)
+    }
+
+    /// Feeds `text`, marks the driver as the feed path marks the view's own,
+    /// and runs the display link for a few ticks.
+    private func feedAndTick(_ text: String, _ view: TerminalView, _ source: ManualTickSource,
+                             _ driver: FrameDriver) async {
+        view.feed(text: text)
+        driver.markDirty()
+        await drainMainQueue()
+        for _ in 0..<4 {
+            source.tick()
+            await drainMainQueue()
+        }
+    }
+
+    /// The view's `NSScroller` subview.
+    private func scroller(in view: TerminalView) throws -> NSScroller {
+        try #require(view.subviews.compactMap { $0 as? NSScroller }.first)
+    }
+
+    /// Output that scrolls draws once. The frame that drew the scroll used to
+    /// call `updateScroller()` from its side effects, which marks the driver
+    /// dirty: a second frame, with nothing new on it, for every scroll.
+    @Test func scrolledOutputDrawsOneFrame() async throws {
+        let (view, source, driver, frames) = manuallyTickedView()
+        let scroller = try scroller(in: view)
+        await feedAndTick("one\r\ntwo\r\nthree\r\nfour", view, source, driver)
+        #expect(!scroller.isEnabled)
+        frames.withLock { $0 = 0 }
+
+        await feedAndTick("\r\nfive", view, source, driver)
+
+        #expect(frames.withLock { $0 } == 1)
+        #expect(scroller.isEnabled)
+        driver.invalidate()
+    }
+
+    /// A synchronized update draws once. Its end used to call
+    /// `updateScroller()` from the view update, with the same second frame.
+    @Test func synchronizedUpdateDrawsOneFrame() async throws {
+        let (view, source, driver, frames) = manuallyTickedView()
+        let scroller = try scroller(in: view)
+        await feedAndTick("one\r\ntwo\r\nthree\r\nfour", view, source, driver)
+        #expect(!scroller.isEnabled)
+        frames.withLock { $0 = 0 }
+
+        view.feed(text: "\u{1b}[?2026h\r\nfive\u{1b}[?2026l")
+        driver.signal.requestViewUpdate()
+        await drainMainQueue()
+        for _ in 0..<4 {
+            source.tick()
+            await drainMainQueue()
+        }
+
+        #expect(frames.withLock { $0 } == 1)
+        #expect(scroller.isEnabled)
+        driver.invalidate()
+    }
+
+    /// A live-resize queued size change draws once and updates the scroller
+    /// on that frame rather than triggering a follow-up frame via `updateScroller()`.
+    @Test func queuedResizeDrawsOneFrame() async throws {
+        let (view, source, driver, frames) = manuallyTickedView()
+        let scroller = try scroller(in: view)
+        await feedAndTick("one\r\ntwo\r\nthree\r\nfour\r\nfive", view, source, driver)
+        frames.withLock { $0 = 0 }
+
+        let targetSize = CGSize(
+            width: view.cellDimension.width * 24,
+            height: view.cellDimension.height * 6)
+        view.queueSizeChange(newSize: targetSize)
+        await drainMainQueue()
+        for _ in 0..<4 {
+            source.tick()
+            await drainMainQueue()
+        }
+
+        #expect(frames.withLock { $0 } == 1)
+        #expect(!scroller.isEnabled)
+        driver.invalidate()
+    }
+
+    /// Switching to the alternate buffer updates the scroller on the frame
+    /// that draws the buffer switch instead of scheduling a second frame.
+    @Test func alternateBufferSwitchDrawsOneFrame() async throws {
+        let (view, source, driver, frames) = manuallyTickedView()
+        let scroller = try scroller(in: view)
+        await feedAndTick("one\r\ntwo\r\nthree\r\nfour\r\nfive", view, source, driver)
+        #expect(scroller.isEnabled)
+        frames.withLock { $0 = 0 }
+
+        await feedAndTick("\u{1b}[?1049h", view, source, driver)
+
+        #expect(frames.withLock { $0 } == 1)
+        #expect(!scroller.isEnabled)
+        driver.invalidate()
+    }
+
     @Test func synchronizedOutputTickLeavesSnapshotUntouched() async throws {
         let view = TerminalView(
             frame: .zero,

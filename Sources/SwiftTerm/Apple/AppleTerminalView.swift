@@ -1690,26 +1690,26 @@ extension TerminalView {
         let outputGeneration = outputGeneration
         feedSender.configure(
             feedBytes: { bytes in
-                signal.markDirty()
-                let parse = Profiling.begin(.ioParse, "bytes=%d", bytes.count)
-                _ = owner.feed(bytes: bytes[...])
-                parse.end()
-                diagnosticsState.withLock { diagnostics in
-                    diagnostics.bytesFed += bytes.count
-                    diagnostics.batches += 1
+                signal.withDirtyHold {
+                    let parse = Profiling.begin(.ioParse, "bytes=%d", bytes.count)
+                    _ = owner.feed(bytes: bytes[...])
+                    parse.end()
+                    diagnosticsState.withLock { diagnostics in
+                        diagnostics.bytesFed += bytes.count
+                        diagnostics.batches += 1
+                    }
+                    outputGeneration.withLock { $0 &+= 1 }
                 }
-                outputGeneration.withLock { $0 &+= 1 }
-                signal.markDirty()
             },
             feedText: { text in
-                signal.markDirty()
-                _ = owner.feed(text: text)
-                diagnosticsState.withLock { diagnostics in
-                    diagnostics.bytesFed += text.utf8.count
-                    diagnostics.batches += 1
+                signal.withDirtyHold {
+                    _ = owner.feed(text: text)
+                    diagnosticsState.withLock { diagnostics in
+                        diagnostics.bytesFed += text.utf8.count
+                        diagnostics.batches += 1
+                    }
+                    outputGeneration.withLock { $0 &+= 1 }
                 }
-                outputGeneration.withLock { $0 &+= 1 }
-                signal.markDirty()
             })
     }
 
@@ -1888,8 +1888,12 @@ extension TerminalView {
                 options: terminalOptions,
                 synchronizedOutputWatchdogHandler:
                     renderOwner.synchronizedOutputWatchdogHandler()
-            ) { [weak self] _ in
+            ) { [weak self, mailbox = renderOwner.mailbox] _ in
                 self?.markScrolledDirty()
+#if os(macOS)
+                // The frame that draws this scroll reads the scroller's state.
+                mailbox.requestScrollerUpdate()
+#endif
                 self?.frameSignal.markDirty()
             }
         } else if !zeroSizedView {
@@ -2855,7 +2859,16 @@ extension TerminalView {
             break
         }
         if let position {
+#if os(macOS)
+            // A view update comes with a dirty mark, so a frame follows and
+            // reads the scroller's state. `updateScroller()` would mark the
+            // driver dirty again, for one more frame with nothing new.
+            if terminal != nil {
+                renderOwner.mailbox.requestScrollerUpdate()
+            }
+#else
             updateScroller()
+#endif
             terminalDelegate?.scrolled(source: self, position: position)
         }
     }
@@ -4499,7 +4512,15 @@ extension TerminalView {
             accessibility.invalidate()
             terminalDelegate?.sizeChanged(source: self, newCols: resized.cols,
                                           newRows: resized.rows)
+#if os(macOS)
+            // `prepareFrame` already captured `effects.scroller` after applying
+            // the pending resize, applied immediately below.
+            if effects.scroller == nil {
+                updateScroller()
+            }
+#else
             updateScroller()
+#endif
         }
 #if os(macOS)
         if let scroller = effects.scroller {
@@ -4538,7 +4559,17 @@ extension TerminalView {
 #endif
 
         if consumeScrolledDirty() {
+#if os(macOS)
+            // The frame that drew the scroll has read the scroller's state
+            // already. Only a frame that took its request before the scroll
+            // asks for another: `updateScroller()` marks the driver dirty,
+            // and that frame draws the whole view again with nothing new.
+            if effects.scroller == nil {
+                updateScroller()
+            }
+#else
             updateScroller()
+#endif
             terminalDelegate?.scrolled(source: self, position: effects.scrollPosition)
         }
         updateDebugDisplay()
@@ -5379,38 +5410,6 @@ extension TerminalView {
         scrollTo (row: newPosition)
     }
       
-    /// Asks for a frame before the batch is parsed rather than after it.
-    ///
-    /// Ghostty calls `queueRender()` before parsing, and the reason is the
-    /// wakeup, not the frame: when the display link is paused, marking dirty
-    /// posts a main-queue block that starts the link. Doing it first overlaps
-    /// that hop with the parse instead of queuing it behind one (io-gaps.md
-    /// G4, WO-C5).
-    ///
-    /// A frame that arrives before the batch has landed costs almost nothing:
-    /// `refresh` skips unchanged rows and `prepareFrame` returns early when
-    /// there is no update range.
-    nonisolated func markDirtyBeforeParsing()
-    {
-        frameSignal.markDirty()
-    }
-
-    func feedPrepareLocked()
-    {
-        terminal.terminalLock.preconditionLocked()
-        search.invalidate()
-    }
-    
-    func feedFinish (synchronizedOutputActive: Bool)
-    {
-        // No special case for recent user input any more. WO-C5 asks for the
-        // frame before the parse rather than after it, and WO-C6 makes the
-        // first frame after idle skip the vsync wait — which is what the
-        // 150 ms window existed to hide, and it only ever hid it for input
-        // (io-gaps.md G4, WO-C7).
-        frameDriver.markDirty()
-    }
-
     /// Sends data to the terminal emulator for interpretation, this can be invoked from a background thread
     public nonisolated func feed (byteArray: ArraySlice<UInt8>)
     {

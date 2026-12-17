@@ -46,6 +46,8 @@ final class FrameDriverSignal: Sendable {
         /// consumes `pending` on the main actor.
         var linkRunning = false
         var shutdownRequested = false
+        /// Chunks of output being parsed now: see `beginHold()`.
+        var holds = 0
         var sinkConfigured = false
         var sink: Sink?
     }
@@ -60,7 +62,8 @@ final class FrameDriverSignal: Sendable {
             precondition(!state.sinkConfigured, "FrameDriverSignal sink configured twice")
             state.sinkConfigured = true
             state.sink = sink
-            if !state.pending.isEmpty && !state.deliveryScheduled {
+            if !state.pending.isEmpty && !state.deliveryScheduled &&
+                (state.holds == 0 || !Events.deferrable.isSuperset(of: state.pending)) {
                 state.deliveryScheduled = true
                 mustDeliver = true
             }
@@ -84,6 +87,43 @@ final class FrameDriverSignal: Sendable {
     /// main thread asleep, a hop is a Mach message to wake its run loop.
     func requestViewUpdate() {
         publish([.dirty, .viewUpdate])
+    }
+
+    /// Holds back the delivery of dirty marks and view updates until the
+    /// matching `endHoldAndMarkDirty()`. Safe on any thread.
+    ///
+    /// The feed path wraps the parse of one chunk of output in a hold. What
+    /// the parse marks on the way (a scroll, a cursor style, the end of a
+    /// synchronized update) then reaches the driver once, together with the
+    /// chunk's own mark, so a paused driver resumes once and its first frame
+    /// has the whole chunk. Without the hold the first mark resumed the
+    /// driver and drew at once, and whatever was marked after the main actor
+    /// had consumed it drew the same content again at the link's first tick.
+    func beginHold() {
+        state.withLock { $0.holds += 1 }
+    }
+
+    /// Ends a hold and marks the frame dirty. Safe on any thread.
+    func endHoldAndMarkDirty() {
+        var sink: Sink?
+        state.withLock { state in
+            state.holds = max(0, state.holds - 1)
+            guard !state.shutdownRequested else { return }
+            state.pending.formUnion([.dirty])
+            if state.linkRunning || state.holds > 0 { return }
+            guard !state.deliveryScheduled, let configuredSink = state.sink else { return }
+            state.deliveryScheduled = true
+            sink = configuredSink
+        }
+        schedule(sink)
+    }
+
+    /// Runs `body` inside a dirty hold, releasing the hold and marking the
+    /// frame dirty when `body` returns. Safe on any thread.
+    func withDirtyHold<Result>(_ body: () throws -> Result) rethrows -> Result {
+        beginHold()
+        defer { endHoldAndMarkDirty() }
+        return try body()
     }
 
     /// Requests one coalesced tick without waiting for display cadence.
@@ -124,7 +164,8 @@ final class FrameDriverSignal: Sendable {
         var sink: Sink?
         state.withLock { state in
             state.linkRunning = running
-            guard !running, !state.pending.isEmpty, !state.deliveryScheduled,
+            // During a hold, the end of the hold delivers.
+            guard !running, state.holds == 0, !state.pending.isEmpty, !state.deliveryScheduled,
                   let configuredSink = state.sink else { return }
             state.deliveryScheduled = true
             sink = configuredSink
@@ -158,9 +199,9 @@ final class FrameDriverSignal: Sendable {
             guard !state.shutdownRequested else { return }
             state.pending.formUnion(events)
             // The running source's next tick consumes a dirty mark and a view
-            // update. An immediate tick, a Core Video tick and shutdown
-            // cannot wait.
-            if state.linkRunning && Events.deferrable.isSuperset(of: events) { return }
+            // update, and the end of a hold delivers them. An immediate tick,
+            // a Core Video tick and shutdown cannot wait.
+            if (state.linkRunning || state.holds > 0) && Events.deferrable.isSuperset(of: events) { return }
             guard !state.deliveryScheduled, let configuredSink = state.sink else { return }
             state.deliveryScheduled = true
             sink = configuredSink

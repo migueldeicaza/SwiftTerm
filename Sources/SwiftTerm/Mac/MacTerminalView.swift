@@ -1638,7 +1638,11 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     }
     
     nonisolated open func bufferActivated(source: Terminal) {
-        eventQueue.post(.bufferActivated)
+        // The frame that draws this buffer switch reads the scroller's state
+        // directly; routing through `eventQueue` would call `updateScroller()`
+        // asynchronously after the frame and trigger a second redraw.
+        renderOwner.mailbox.requestScrollerUpdate()
+        frameSignal.markDirty()
     }
     
     nonisolated open func send(source: Terminal, data: ArraySlice<UInt8>) {

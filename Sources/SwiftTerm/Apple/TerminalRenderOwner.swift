@@ -22,11 +22,15 @@ private struct FramePreparationRequest: Sendable {
 #endif
 }
 
-/// Publishes main-actor frame inputs to the render thread.
+/// Publishes main-actor and parser frame inputs to the render thread.
 ///
 /// This type stores values only. The render thread takes one value request,
-/// releases this lock, and only then enters the render owner and terminal
-/// locks. This makes the lock order explicit and prevents mailbox inversion.
+/// releases `state`, and only then enters the render owner and terminal
+/// locks. Callbacks running under `TerminalLock` (such as scroll and buffer
+/// switches on macOS) may call `requestScrollerUpdate()`, so `state` must
+/// never acquire `TerminalLock`, `session`, `renderState`, or
+/// `RenderLoop.frameLock` — it nests only the leaf `sizeGeneration` lock,
+/// keeping the lock order acyclic.
 ///
 /// The size generation has a lock of its own. The frame reads it while it
 /// holds the terminal lock, and nothing holds that lock while it takes
@@ -290,8 +294,8 @@ final class TerminalRenderOwner: Sendable {
     }
 
     /// Feeds one parser batch while this owner retains all mutable terminal
-    /// services. The caller can wake the frame driver before and after this
-    /// transaction without retaining a view.
+    /// services. The caller wraps this transaction in a frame-signal dirty
+    /// hold without retaining a view.
     func feed (bytes: ArraySlice<UInt8>) -> Bool? {
         feedTransaction { terminal in
             terminal.feed(buffer: bytes)
@@ -631,7 +635,7 @@ final class TerminalRenderOwner: Sendable {
                 selection: session.selection, search: session.search)
             let capturedScrollPosition = Self.scrollPosition(terminal)
 #if os(macOS)
-            let scrollerState = request.updateScroller
+            let scrollerState = (request.updateScroller || resizedTo != nil)
                 ? Self.scrollerState(terminal)
                 : nil
 #endif
