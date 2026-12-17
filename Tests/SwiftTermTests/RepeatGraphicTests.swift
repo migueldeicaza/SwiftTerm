@@ -36,6 +36,22 @@ struct RepeatGraphicTests {
         }
     }
 
+    @Test(arguments: ["\n", "\u{b}", "\u{c}"])
+    func lineFeedEndsRepeatOnlyInGround(control: String) {
+        for insideCSI in [false, true] {
+            let input = insideCSI ? "ab\u{1b}[2\(control)b" : "ab\(control)\u{1b}[2b"
+            let bytes = Array(input.utf8)
+            for split in bytes.indices {
+                let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 2)
+                if split > 0 { terminal.feed(buffer: bytes[..<split]) }
+                terminal.feed(buffer: bytes[split...])
+                TerminalTestHarness.assertLineText(terminal.buffer, row: 0, equals: "ab")
+                TerminalTestHarness.assertLineText(terminal.buffer, row: 1, equals: insideCSI ? "  bb" : "")
+                TerminalTestHarness.assertCursor(terminal.buffer, col: insideCSI ? 4 : 2, row: 1)
+            }
+        }
+    }
+
     @Test func repeatAfterScrollUsesTheOriginalGraphic() {
         let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 1)
         terminal.feed(text: "Q\u{1b}[2\n")

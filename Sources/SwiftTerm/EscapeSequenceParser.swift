@@ -1397,18 +1397,28 @@ final class EscapeSequenceParser {
         while i < end {
             code = data[i]
 
-            // 1f..80 are printable ascii characters
-            // c2..f3 are valid utf8 beginning of sequence elements, and most importantly,
-            // does not cover 0x90 which is the DCS initiator in 8 bit mode.
-            
-            // The nice code is commented out, because this ends up consuming valid utf8 code when
-            // we are in the middle of things (force a small reading buffer to see more easily)
-            if currentState == ParserState.ground.rawValue && code > 0x1f  { // }(code > 0x1f && code < 0x80 || (code > 0xc2 && code < 0xf3)) {
-                print = (~print != 0) ? print : i
-                i = ByteRunScanner.firstC0Byte(in: data, from: i + 1)
-                continue;
+            if currentState == ParserState.ground.rawValue {
+                // Stop at a C0 control. Bytes above 0x7f can be part of UTF-8.
+                if code > 0x1f {
+                    if print == -1 { print = i }
+                    i = ByteRunScanner.firstC0Byte(in: data, from: i + 1)
+                    guard i < end else { break }
+                    code = data[i]
+                }
+                // LF, VT and FF stay in ground. Inside a CSI, the same
+                // controls move the cursor but must preserve the REP source.
+                if code >= 10 && code <= 12 {
+                    if print != -1 {
+                        terminal.handlePrintBorrowed(data.extracting(print..<i), activeBuffer: &activeBuffer)
+                        print = -1
+                    }
+                    terminal.cmdLineFeedBasic(activeBuffer: &activeBuffer)
+                    terminal.clearRepeatGraphic()
+                    i += 1
+                    continue
+                }
             }
-            
+
             // shortcut for CSI params
             if currentState == ParserState.csiParam.rawValue && (code > 0x2f && code < 0x3a) {
                 if !parameterLimitExceeded {
@@ -1430,12 +1440,7 @@ final class EscapeSequenceParser {
                     terminal.handlePrintBorrowed(data.extracting(print..<i), activeBuffer: &activeBuffer)
                     print = -1
                 }
-                if code >= 10 && code <= 12 {
-                    // LF, VT, and FF are all a basic line feed.
-                    terminal.cmdLineFeedBasic(activeBuffer: &activeBuffer)
-                } else {
-                    dispatchExecute(code: code, terminal)
-                }
+                dispatchExecute(code: code, terminal)
             case .ignore:
                 if currentState == ParserState.oscString.rawValue {
                     // Keep these bytes and count them towards the strict OSC
