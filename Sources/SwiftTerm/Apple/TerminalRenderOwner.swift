@@ -829,7 +829,7 @@ final class TerminalRenderOwner: Sendable {
     }
 
 #if os(macOS)
-    private static func scrollerState (_ terminal: Terminal)
+    static func scrollerState (_ terminal: Terminal)
         -> TerminalView.ScrollerState
     {
         let buffer = terminal.displayBuffer

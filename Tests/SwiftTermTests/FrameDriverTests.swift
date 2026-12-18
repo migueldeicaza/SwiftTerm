@@ -994,6 +994,39 @@ struct FrameDriverTests {
         driver.invalidate()
     }
 
+    /// When `drawFrameOnUnhide` defers side effects for a resize and a newer
+    /// `frameTick` resizes again before that task runs, the deferred task must
+    /// not overwrite the scroller with the superseded size's state.
+    @Test func deferredUnhideSideEffectsKeepCurrentScrollerState() async throws {
+        let (view, source, driver, _) = manuallyTickedView()
+        let scroller = try scroller(in: view)
+        await feedAndTick("one\r\ntwo\r\nthree\r\nfour\r\nfive", view, source, driver)
+        #expect(scroller.isEnabled)
+
+        // Step 1: Unhiding applies queued size A (3 rows, scroller enabled)
+        // and schedules its side effects on a later main-actor turn.
+        let sizeA = CGSize(
+            width: view.cellDimension.width * 20,
+            height: view.cellDimension.height * 3)
+        view.queueSizeChange(newSize: sizeA)
+        view.drawFrameOnUnhide()
+
+        // Step 2: Before that deferred Task runs, a newer frame applies size B
+        // (6 rows, all 5 lines fit so scroller is disabled) immediately.
+        let sizeB = CGSize(
+            width: view.cellDimension.width * 20,
+            height: view.cellDimension.height * 6)
+        view.queueSizeChange(newSize: sizeB)
+        view.frameTick()
+        #expect(!scroller.isEnabled)
+
+        // Step 3: Let the deferred unhide Task run; it must keep size B's
+        // scroller state rather than restoring size A's enabled scroller.
+        await drainMainQueue()
+        #expect(!scroller.isEnabled)
+        driver.invalidate()
+    }
+
     @Test func synchronizedOutputTickLeavesSnapshotUntouched() async throws {
         let view = TerminalView(
             frame: .zero,

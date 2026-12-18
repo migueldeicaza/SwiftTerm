@@ -4583,11 +4583,22 @@ extension TerminalView {
             guard let self, self.uiShutdownState == .active else { return }
             var effects = effects
             // Output can arrive, and a display-link frame can run, before this
-            // Task: report the current scroll position, and drop a size that a
-            // newer frame has already reported.
+            // Task: report the current scroll position and scroller state, and
+            // drop a size that a newer frame has already reported.
+#if os(macOS)
+            let (current, scrollPosition, scrollerState) = self.withTerminal { terminal in
+                (
+                    FrameTerminalSize(cols: terminal.cols, rows: terminal.rows),
+                    self.scrollPositionLocked(),
+                    effects.scroller != nil ? TerminalRenderOwner.scrollerState(terminal) : nil
+                )
+            }
+            effects.scroller = scrollerState
+#else
             let (current, scrollPosition) = self.withTerminal {
                 (FrameTerminalSize(cols: $0.cols, rows: $0.rows), self.scrollPositionLocked())
             }
+#endif
             effects.scrollPosition = scrollPosition
             // Use the blink rows from the latest frame. The captured rows can
             // stop a timer that a newer frame started, or start an old timer.
@@ -4697,12 +4708,26 @@ extension TerminalView {
             // resized the terminal, and it has reported the newer size.
             // Do not report the older one after it.
             if let resized = effects.resizedTo {
+#if os(macOS)
+                let (current, scrollerState) = self.withTerminal { terminal in
+                    let current = FrameTerminalSize(cols: terminal.cols, rows: terminal.rows)
+                    let refreshedScroller = (resized != current && effects.scroller != nil)
+                        ? TerminalRenderOwner.scrollerState(terminal)
+                        : effects.scroller
+                    return (current, refreshedScroller)
+                }
+                if resized != current {
+                    effects.resizedTo = nil
+                    effects.scroller = scrollerState
+                }
+#else
                 let current = self.withTerminal {
                     FrameTerminalSize(cols: $0.cols, rows: $0.rows)
                 }
                 if resized != current {
                     effects.resizedTo = nil
                 }
+#endif
             }
             self.applyFrameSideEffects(effects)
         }
