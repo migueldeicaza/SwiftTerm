@@ -2517,9 +2517,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
-    var _selectedTextForegroundColor = UIColor.black
-    /// The foreground color used to render selected text.
-    public var selectedTextForegroundColor: UIColor {
+    var _selectedTextForegroundColor: UIColor? = UIColor.black
+    /// The foreground color used to render selected text, or `nil` to keep
+    /// the color of each cell, so selected colored output keeps its colors.
+    /// The default is black.
+    public var selectedTextForegroundColor: UIColor? {
         get {
             return _selectedTextForegroundColor
         }
