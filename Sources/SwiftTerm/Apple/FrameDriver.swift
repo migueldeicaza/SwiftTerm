@@ -32,6 +32,10 @@ final class FrameDriverSignal: Sendable {
         static let displayLink = Events(rawValue: 1 << 2)
         static let shutdown = Events(rawValue: 1 << 3)
         static let viewUpdate = Events(rawValue: 1 << 4)
+        /// Wakes a paused driver before a parse finishes so the main-actor
+        /// hop and tick-source start overlap with parsing without drawing
+        /// prematurely.
+        static let prepareResume = Events(rawValue: 1 << 5)
 
         /// Events that a running source's next tick can consume.
         static let deferrable: Events = [.dirty, .viewUpdate]
@@ -40,12 +44,23 @@ final class FrameDriverSignal: Sendable {
     typealias Sink = @MainActor @Sendable () -> Void
 
     private struct State: Sendable {
+        /// Events ready for the main actor to consume now.
         var pending: Events = []
+        /// Deferrable events recorded while a hold is active; promoted into
+        /// `pending` when a hold ends.
+        var heldPending: Events = []
         var deliveryScheduled = false
         /// The driver's tick source is running, so a tick is coming that
         /// consumes `pending` on the main actor.
         var linkRunning = false
+        /// The tick source was started early by `.prepareResume` and has not
+        /// yet drawn its first post-resume frame. While true, ready dirty
+        /// work still schedules a delivery so the first frame runs via
+        /// `tickAfterResumeIfDue()` instead of waiting for the next tick.
+        var awaitingResumeFrame = false
         var shutdownRequested = false
+        /// Chunks of output being parsed now: see `beginHold()`.
+        var holds = 0
         var sinkConfigured = false
         var sink: Sink?
     }
@@ -86,6 +101,62 @@ final class FrameDriverSignal: Sendable {
         publish([.dirty, .viewUpdate])
     }
 
+    /// Holds back the delivery of dirty marks and view updates until the
+    /// matching `endHoldAndMarkDirty()`, while waking a paused driver early so
+    /// the main-actor hop and display-link start overlap with parsing. Safe on
+    /// any thread.
+    ///
+    /// The feed path wraps the parse of one chunk of output in a hold. What
+    /// the parse marks on the way (a scroll, a cursor style, the end of a
+    /// synchronized update) stays in `heldPending` until `endHoldAndMarkDirty()`,
+    /// so an early wake can start the tick source without drawing prematurely.
+    /// If the parse finishes before the early wake runs on the main actor, the
+    /// dirty mark coalesces into that same delivery and draws immediately.
+    func beginHold() {
+        var sink: Sink?
+        state.withLock { state in
+            state.holds += 1
+            guard !state.shutdownRequested else { return }
+            guard !state.linkRunning else { return }
+            state.pending.formUnion([.prepareResume])
+            guard !state.deliveryScheduled, let configuredSink = state.sink else { return }
+            state.deliveryScheduled = true
+            sink = configuredSink
+        }
+        schedule(sink)
+    }
+
+    /// Ends a hold, promotes held deferrable marks, and marks the frame dirty.
+    /// Safe on any thread.
+    ///
+    /// When the link is paused (or started early and still awaiting its first
+    /// post-resume frame), this always schedules a delivery even if another
+    /// producer thread currently holds `holds > 0`, preventing two concurrent
+    /// feed threads from starving the renderer.
+    func endHoldAndMarkDirty() {
+        var sink: Sink?
+        state.withLock { state in
+            state.holds = max(0, state.holds - 1)
+            guard !state.shutdownRequested else { return }
+            state.pending.formUnion(state.heldPending)
+            state.heldPending = []
+            state.pending.formUnion([.dirty])
+            if state.linkRunning && !state.awaitingResumeFrame { return }
+            guard !state.deliveryScheduled, let configuredSink = state.sink else { return }
+            state.deliveryScheduled = true
+            sink = configuredSink
+        }
+        schedule(sink)
+    }
+
+    /// Runs `body` inside a dirty hold, releasing the hold and marking the
+    /// frame dirty when `body` returns. Safe on any thread.
+    func withDirtyHold<Result>(_ body: () throws -> Result) rethrows -> Result {
+        beginHold()
+        defer { endHoldAndMarkDirty() }
+        return try body()
+    }
+
     /// Requests one coalesced tick without waiting for display cadence.
     func requestImmediateTick() {
         publish([.dirty, .immediate])
@@ -98,6 +169,7 @@ final class FrameDriverSignal: Sendable {
             guard !state.shutdownRequested else { return }
             state.shutdownRequested = true
             state.pending = [.shutdown]
+            state.heldPending = []
             guard !state.deliveryScheduled, let configuredSink = state.sink else { return }
             state.deliveryScheduled = true
             sink = configuredSink
@@ -120,11 +192,13 @@ final class FrameDriverSignal: Sendable {
     /// racing mark either before the stop, where this sees it, or after, where
     /// the mark sees the source stopped and schedules its own.
     @MainActor
-    func setLinkRunning(_ running: Bool) {
+    func setLinkRunning(_ running: Bool, awaitingResumeFrame: Bool = false) {
         var sink: Sink?
         state.withLock { state in
             state.linkRunning = running
-            guard !running, !state.pending.isEmpty, !state.deliveryScheduled,
+            state.awaitingResumeFrame = running && awaitingResumeFrame
+            let needsDelivery = !running || state.awaitingResumeFrame
+            guard needsDelivery, !state.pending.isEmpty, !state.deliveryScheduled,
                   let configuredSink = state.sink else { return }
             state.deliveryScheduled = true
             sink = configuredSink
@@ -147,8 +221,10 @@ final class FrameDriverSignal: Sendable {
         state.withLock { state in
             state.sink = nil
             state.pending = []
+            state.heldPending = []
             state.deliveryScheduled = false
             state.linkRunning = false
+            state.awaitingResumeFrame = false
         }
     }
 
@@ -156,11 +232,18 @@ final class FrameDriverSignal: Sendable {
         var sink: Sink?
         state.withLock { state in
             guard !state.shutdownRequested else { return }
+            if state.holds > 0 && Events.deferrable.isSuperset(of: events) {
+                state.heldPending.formUnion(events)
+                return
+            }
             state.pending.formUnion(events)
             // The running source's next tick consumes a dirty mark and a view
-            // update. An immediate tick, a Core Video tick and shutdown
-            // cannot wait.
-            if state.linkRunning && Events.deferrable.isSuperset(of: events) { return }
+            // update once the first post-resume frame is no longer pending.
+            // An immediate tick, a Core Video tick and shutdown cannot wait.
+            if state.linkRunning && !state.awaitingResumeFrame &&
+                Events.deferrable.isSuperset(of: events) {
+                return
+            }
             guard !state.deliveryScheduled, let configuredSink = state.sink else { return }
             state.deliveryScheduled = true
             sink = configuredSink
@@ -313,12 +396,16 @@ final class FrameDriver {
     var onVisibilityChanged: ((Bool) -> Void)?
 
     private var dirty = false
+    private var awaitingResumeFrame = false
     private var running = false {
         didSet {
             // Every write goes through here, so the signal can never believe a
             // stopped source will consume its marks.
             if running != oldValue {
-                signal.setLinkRunning(running)
+                if !running {
+                    awaitingResumeFrame = false
+                }
+                signal.setLinkRunning(running, awaitingResumeFrame: awaitingResumeFrame)
             }
         }
     }
@@ -382,7 +469,7 @@ final class FrameDriver {
         }
     }
 
-    private func consumeSignalOnMain() {
+    private func consumeSignalOnMain(allowResumeTick: Bool = true) {
         let events = signal.takePendingEvents()
         guard !events.isEmpty else { return }
         if events.contains(.shutdown) {
@@ -396,9 +483,13 @@ final class FrameDriver {
         }
         if events.contains(.dirty) {
             dirty = true
-            if resumeOnMainIfNeeded() {
+            let resumed = resumeOnMainIfNeeded()
+            let wasAwaitingResume = consumeAwaitingResumeFrame()
+            if allowResumeTick && (resumed || wasAwaitingResume) {
                 tickAfterResumeIfDue()
             }
+        } else if events.contains(.prepareResume) {
+            prepareResumeOnMainIfNeeded()
         }
         if events.contains(.immediate) {
             sourceDidTick(isImmediate: true)
@@ -568,7 +659,7 @@ final class FrameDriver {
         // callback runs. Consume that pending value signal first, so this
         // cadence tick sees the change even if its queued main-actor delivery
         // has not run yet. A running backend still does not draw until here.
-        consumeSignalOnMain()
+        consumeSignalOnMain(allowResumeTick: false)
         sourceDidTick(isImmediate: false)
     }
 
@@ -624,6 +715,23 @@ final class FrameDriver {
             return true
         }
         return false
+    }
+
+    private func prepareResumeOnMainIfNeeded() {
+        guard !invalidated, !running, canRunBackendOnMain() else { return }
+        startBackendOnMain()
+        if !invalidated {
+            awaitingResumeFrame = true
+            running = true
+            idleTickCount = 0
+        }
+    }
+
+    private func consumeAwaitingResumeFrame() -> Bool {
+        guard awaitingResumeFrame else { return false }
+        awaitingResumeFrame = false
+        signal.setLinkRunning(running, awaitingResumeFrame: false)
+        return true
     }
 
     private func canRunBackendOnMain() -> Bool {
