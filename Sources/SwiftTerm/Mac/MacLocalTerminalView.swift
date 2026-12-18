@@ -270,8 +270,8 @@ private final class LocalProcessTerminalViewProcessAdapter:
                 diagnostics.bytesFed += slice.count
                 diagnostics.batches += 1
             }
-            outputHandler.call()
         }
+        outputHandler.call()
     }
 
     func dataReceivedBorrowed(_ bytes: Span<UInt8>) {
@@ -283,8 +283,8 @@ private final class LocalProcessTerminalViewProcessAdapter:
                 diagnostics.bytesFed += bytes.count
                 diagnostics.batches += 1
             }
-            outputHandler.call()
         }
+        outputHandler.call()
     }
 
     func getWindowSize() -> winsize {

@@ -758,32 +758,99 @@ struct FrameDriverTests {
         #expect(!source.isRunning)
     }
 
-    /// The feed path wraps the parse of a chunk in a hold. What the parse
-    /// marks on the way reaches a paused driver once, with the chunk's own
-    /// mark: one resume, one frame, and nothing left for the link's first
-    /// tick. Before the hold, the first mark resumed the driver and drew at
-    /// once, and a mark that followed drew the same content a tick later.
+    /// The feed path wraps the parse of a chunk in a hold. Starting the hold
+    /// wakes a paused driver early so the tick source starts while parsing runs,
+    /// without drawing prematurely. What the parse marks on the way then reaches
+    /// the driver once at `endHoldAndMarkDirty()`: one immediate frame, and
+    /// nothing left for the link's first tick.
     @Test func marksDuringAHoldReachThePausedDriverOnce() async {
         let source = ManualTickSource()
         let driver = FrameDriver(tickSource: source)
         let signal = driver.signal
         var frames = 0
+        var viewUpdates = 0
         driver.onTick = { frames += 1 }
+        driver.onViewUpdate = { viewUpdates += 1 }
 
         signal.beginHold()
         signal.markDirty()          // a scroll
         signal.requestViewUpdate()  // the end of a synchronized update
         await drainMainQueue()
         #expect(frames == 0)
-        #expect(!source.isRunning)
+        #expect(viewUpdates == 0)
+        #expect(source.isRunning)
+
+        // A tick that arrives before the parse finishes does not draw early.
+        source.tick()
+        #expect(frames == 0)
 
         signal.endHoldAndMarkDirty()
         await drainMainQueue()
         #expect(frames == 1)
+        #expect(viewUpdates == 1)
         #expect(source.isRunning)
 
         source.tick()
         #expect(frames == 1)
+        driver.shutdown()
+    }
+
+    /// When a short parse (such as a keystroke echo) finishes before the
+    /// early-resume task reaches the main actor, the dirty mark coalesces into
+    /// that single delivery and draws immediately.
+    @Test func fastParseCoalescesIntoEarlyResumeDelivery() async {
+        let source = ManualTickSource()
+        let driver = FrameDriver(tickSource: source)
+        let signal = driver.signal
+        var frames = 0
+        var viewUpdates = 0
+        driver.onTick = { frames += 1 }
+        driver.onViewUpdate = { viewUpdates += 1 }
+
+        signal.withDirtyHold {
+            signal.markDirty()
+            signal.requestViewUpdate()
+        }
+        await drainMainQueue()
+
+        #expect(driver.currentCounters.deliveries == 1)
+        #expect(frames == 1)
+        #expect(viewUpdates == 1)
+        #expect(source.isRunning)
+
+        source.tick()
+        #expect(frames == 1)
+        driver.shutdown()
+    }
+
+    /// Two concurrent feed threads whose holds always overlap must still wake
+    /// a paused driver as soon as any hold finishes, instead of waiting for
+    /// `holds` to reach zero.
+    @Test func overlappingHoldsStillWakePausedDriver() async {
+        let source = ManualTickSource()
+        let driver = FrameDriver(tickSource: source)
+        let signal = driver.signal
+        var frames = 0
+        driver.onTick = { frames += 1 }
+
+        // Thread A and Thread B both enter holds while paused.
+        signal.beginHold()
+        signal.beginHold()
+        await drainMainQueue()
+        #expect(frames == 0)
+        #expect(source.isRunning)
+
+        // Thread A finishes while Thread B is still parsing (`holds` drops 2 -> 1).
+        signal.endHoldAndMarkDirty()
+        await drainMainQueue()
+        #expect(frames == 1)
+
+        // Thread B finishes; the running link draws on its next tick.
+        signal.endHoldAndMarkDirty()
+        await drainMainQueue()
+        #expect(frames == 1)
+        source.tick()
+        #expect(frames == 2)
         driver.shutdown()
     }
 
