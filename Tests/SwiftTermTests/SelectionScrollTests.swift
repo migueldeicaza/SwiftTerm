@@ -107,11 +107,11 @@ final class SelectionScrollTests: XCTestCase {
         XCTAssertEqual (selectedText (fixedSelection), "LINE_10")
     }
 
-    /// Full-screen scrolls push lines into the scrollback and advance yDisp, so
-    /// absolute rows stay valid and no translation should happen.
+    /// Full-screen scrolls on the normal screen push lines into the scrollback and
+    /// advance yDisp, so absolute rows stay valid and no translation should happen.
+    /// (The alternate screen has no scrollback.)
     func testFullScreenScrollLeavesSelectionAlone () {
         let terminal = makeTerminal ()
-        terminal.feed (text: "\u{1b}[?1049h")
         paintLines (terminal, count: 9)
 
         let selection = SelectionService (terminal: terminal)

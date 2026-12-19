@@ -1092,7 +1092,9 @@ public final class Buffer {
         marginLeft = 0
         marginRight = newCols - 1
         let newMaxLength = getCorrectBufferLength(newRows)
-        if newMaxLength > lines.maxLength {
+        // An empty buffer (the alternate buffer while it is not shown) takes the new
+        // length now: the shrink below only runs for a buffer that has lines.
+        if newMaxLength > lines.maxLength || lines.count == 0 {
             lines.maxLength = newMaxLength
         }
         if lines.count > 0 {
