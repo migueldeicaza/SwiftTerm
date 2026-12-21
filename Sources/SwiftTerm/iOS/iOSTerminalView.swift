@@ -274,6 +274,14 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
+    /// Allows an indirect pointer click to activate a link before a hover event arrives.
+    ///
+    /// The default is false. This affects the two hover modes only. With
+    /// `.hoverWithModifier`, the click itself must carry Command. An active
+    /// selection takes precedence. The host must enable
+    /// `UIApplicationSupportsIndirectInputEvents` to distinguish pointer clicks.
+    public var allowsLinkClicksWithoutHover = false
+
     /// Controls how a touch on a link activates it.
     ///
     /// A finger cannot hover, so the ``linkHighlightMode`` rules that apply to
@@ -1237,20 +1245,17 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
-    // A pointer can click a different cell before the next hover update.
-    // Resolve the click without moving a newer highlight back to that cell.
     func linkRequestForTap(_ gesture: UIGestureRecognizer) -> TerminalLinkRequest? {
         let point = gesture.location(in: self)
         let type = (gesture as? TerminalTapGestureRecognizer)?.touchType
-        if type == .indirectPointer, lastPointerLocation != nil,
-           linkHighlightMode == .hover || linkHighlightMode == .hoverWithModifier,
-           !shouldCapturePointerDrag(modifiers: gesture.modifierFlags) {
-            guard linkHighlightMode == .hover || commandActive || gesture.modifierFlags.contains(.command) else {
-                return nil
-            }
-            return linkRequest(at: point)
+        guard type == .indirectPointer, usesHoverForLinks else {
+            return linkRequestForTap(at: point, touchType: type)
         }
-        return linkRequestForTap(at: point, touchType: type)
+        if lastPointerLocation == nil && allowsLinkClicksWithoutHover {
+            guard !hasActiveSelection, tapAction(tapCount: 1, gestureRecognizer: gesture) == .localSingleTap else { return nil }
+            return pointerLink(at: point, command: gesture.modifierFlags.contains(.command))
+        }
+        return hoverLink(at: point, gesture: gesture, hovering: lastPointerLocation != nil)
     }
 
     @objc func singleTap (_ gestureRecognizer: UITapGestureRecognizer)

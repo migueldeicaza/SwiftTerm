@@ -67,10 +67,13 @@ struct IOSLinkTapTests {
 
     private final class Delegate: TerminalViewDelegate {
         var links: [String] = []
+        var writes: [UInt8] = []
         func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
             links.append(link)
         }
-        func send(source: TerminalView, data: ArraySlice<UInt8>) {}
+        func send(source: TerminalView, data: ArraySlice<UInt8>) {
+            writes.append(contentsOf: data)
+        }
         func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
         func setTerminalTitle(source: TerminalView, title: String) {}
         func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
@@ -171,6 +174,79 @@ struct IOSLinkTapTests {
         click.keys = .shift
         #expect(view.linkRequestForTap(click)?.link == "https://b.example/")
         view.feed(text: "\u{1b}[>1s")
+        #expect(view.linkRequestForTap(click) == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func firstPointerClickCanOpenALinkWithoutHover(command: Bool) {
+        let view = makeView(detected)
+        let delegate = Delegate()
+        view.terminalDelegate = delegate
+        let click = Click()
+        view.addGestureRecognizer(click)
+        click.touchType = .indirectPointer
+        click.keys = command ? .command : []
+        click.point = point(view, col: 10)
+        #expect(view.singleTapSkipsDoubleTapWait(click))
+        #expect(view.linkRequestForTap(click) == nil)
+
+        view.allowsLinkClicksWithoutHover = true
+        #expect(!view.singleTapSkipsDoubleTapWait(click))
+        view.singleTap(click)
+        #expect(delegate.links == ["https://example.com/a?r=https%3A%2F%2Fx#f"])
+        #expect(!view.isFirstResponder)
+        #expect(view.linkHighlightRange == nil)
+        click.point = point(view, col: 0)
+        #expect(view.singleTapSkipsDoubleTapWait(click))
+        #expect(view.linkRequestForTap(click) == nil)
+    }
+
+    @Test(arguments: [1000, 1002])
+    func firstPointerClickPreservesMouseReports(mode: Int) async {
+        let view = makeView(detected + "\u{1b}[?\(mode)h\u{1b}[?1006h")
+        view.allowsLinkClicksWithoutHover = true
+        let delegate = Delegate()
+        view.terminalDelegate = delegate
+        let click = Click()
+        view.addGestureRecognizer(click)
+        click.touchType = .indirectPointer
+        click.point = point(view, col: 10)
+        view.singleTap(click)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(delegate.links.isEmpty)
+        #expect(String(decoding: delegate.writes, as: UTF8.self) == "\u{1b}[<0;11;1M\u{1b}[<0;11;1m")
+        click.keys = .shift
+        #expect(view.linkRequestForTap(click) != nil)
+        view.feed(text: "\u{1b}[>1s")
+        #expect(view.linkRequestForTap(click) == nil)
+    }
+
+    @Test func firstPointerClickStillRespectsTheLinkAndMousePolicies() {
+        let view = makeView(detected)
+        view.allowsLinkClicksWithoutHover = true
+        view.linkHighlightMode = .hoverWithModifier
+        let click = Click()
+        click.touchType = .indirectPointer
+        click.point = point(view, col: 10)
+        #expect(view.linkRequestForTap(click) == nil)
+        view.commandActive = true
+        #expect(view.linkRequestForTap(click) == nil)
+        view.commandActive = false
+        click.keys = .command
+        #expect(view.linkRequestForTap(click) != nil)
+        view.linkHighlightMode = .always
+        #expect(view.linkRequestForTap(click) == nil)
+
+        view.linkHighlightMode = .hover
+        click.keys = []
+        view.selectAll(nil)
+        #expect(view.hasActiveSelection)
+        #expect(view.linkRequestForTap(click) == nil)
+        view.clearSelection()
+        view.touchLinkActivation = .none
+        click.touchType = .direct
         #expect(view.linkRequestForTap(click) == nil)
     }
 
