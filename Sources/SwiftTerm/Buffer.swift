@@ -402,7 +402,7 @@ public final class Buffer {
     // stamped with the current value, and R5 derivation follows a hard link
     // only when the epochs agree — that is what isolates a new prompt from an
     // old group's stranded continuation rows.
-    private var semanticGroupCounter: UInt64 = 0
+    private(set) var semanticGroupSequence = SemanticPromptGroupSequence()
     private(set) var activeSemanticGroupID: UInt64 = 0
 
     var semanticPromptStartRow: Int? {
@@ -500,9 +500,7 @@ public final class Buffer {
 
     func beginSemanticPromptGroup(originRow row: Int) {
         guard row >= 0, row < lines.count else { return }
-        semanticGroupCounter &+= 1
-        if semanticGroupCounter == 0 { semanticGroupCounter = 1 }
-        activeSemanticGroupID = semanticGroupCounter
+        activeSemanticGroupID = semanticGroupSequence.advance()
         semanticPromptStartLine = lines[row]
         semanticPromptStartRowCache = row
     }
@@ -758,7 +756,7 @@ public final class Buffer {
     /// on a row — a PS2 or right-prompt row that is part of that mark's group.
     /// The single membership predicate used by both classification (any group)
     /// and click geometry (restricted to the active group).
-    private func joiningMarkGroup(at row: Int) -> UInt64? {
+    func joiningMarkGroup(at row: Int) -> UInt64? {
         lines[row].semanticMarks.first {
             ($0.kind == .secondary || $0.kind == .continuation || $0.kind == .right)
                 && $0.group != 0
@@ -1011,7 +1009,7 @@ public final class Buffer {
         semanticClickMode = .none
         semanticUsesSpecialCursorKeys = false
         semanticPromptStartLine = nil
-        semanticGroupCounter = 0
+        semanticGroupSequence = SemanticPromptGroupSequence()
         activeSemanticGroupID = 0
 
         // Figure out how to do this elegantly
@@ -1461,12 +1459,12 @@ public final class Buffer {
                     return false
                 }
                 // No mark records a group beyond the counter that issues them.
-                if mark.group > semanticGroupCounter {
+                if mark.group > semanticGroupSequence.current {
                     return false
                 }
             }
             // D.2: no continuation epoch exceeds the group counter.
-            if let epoch = line.semanticHardContinuationGroup, epoch > semanticGroupCounter {
+            if let epoch = line.semanticHardContinuationGroup, epoch > semanticGroupSequence.current {
                 return false
             }
             // B.3: an attached line's owner is this buffer (never leaks a
