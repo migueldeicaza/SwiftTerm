@@ -1329,12 +1329,15 @@ public final class TerminalKeyboardRouter {
         } else {
             reportedScalar = event.charactersIgnoringModifiers?.unicodeScalars.first
         }
-        guard let scalar = isControlSpace ? UnicodeScalar(0x20) : reportedScalar else {
+        // AppKit gives U+0019 (back tab) for Shift-Tab, also when it ignores
+        // the modifiers. The key is Tab, which has no shifted character.
+        let isTab = event.keyCode == UInt16(kVK_Tab)
+        guard let scalar = isControlSpace ? UnicodeScalar(0x20) : isTab ? UnicodeScalar(0x09) : reportedScalar else {
             return nil
         }
         let baseScalar = String(scalar).lowercased().unicodeScalars.first ?? scalar
         let shiftedScalar: UnicodeScalar?
-        if event.modifierFlags.contains(.shift) && !isControlSpace {
+        if event.modifierFlags.contains(.shift) && !isControlSpace && !isTab {
             if hasControl {
                 shiftedScalar = event.characters(byApplyingModifiers: [.shift])?.unicodeScalars.first
                     ?? event.characters?.unicodeScalars.first
