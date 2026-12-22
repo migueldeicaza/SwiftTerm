@@ -893,11 +893,16 @@ extension TerminalView {
         if flags.contains (.dim) {
             fgColor = fgColor.dimmedColor (towards: bgColor)
         }
+        let shapeColor = fgColor
+        fgColor = fgColor.withContrast (atLeast: minimumContrastRatio, against: bgColor)
         var nsattr: [NSAttributedString.Key:Any] = [
             .font: tf,
             .foregroundColor: fgColor,
             .backgroundColor: bgColor
         ]
+        if fgColor !== shapeColor {
+            nsattr [SwiftTermShapeColorKey] = shapeColor
+        }
         if flags.contains (.underline) {
             let underlineColor = attribute.underlineColor.map {
                 mapColor(color: $0, isFg: true, isBold: isBold, useBrightColors: useBrightColors)
@@ -1139,6 +1144,7 @@ extension TerminalView {
                 if isSelected {
                     batchAttributes[.selectionBackgroundColor] = selectedTextBackgroundColor
                     batchAttributes[.foregroundColor] = selectedTextForegroundColor
+                    batchAttributes.removeValue(forKey: SwiftTermShapeColorKey)
                     if batchAttributes[.underlineColor] != nil {
                         batchAttributes[.underlineColor] = selectedTextForegroundColor
                     }
@@ -1175,7 +1181,7 @@ extension TerminalView {
             if !blinkHidden && PowerlineRenderer.shouldRender(codePoint: renderCodePoint,
                                               customGlyphsEnabled: customBlockGlyphs) {
                 flushPending()
-                let fgColor = (currentAttributes[.foregroundColor] as? TTColor) ?? effectiveNativeForegroundColor
+                let fgColor = (currentAttributes[SwiftTermShapeColorKey] as? TTColor) ?? (currentAttributes[.foregroundColor] as? TTColor) ?? effectiveNativeForegroundColor
                 powerlineGlyphs.append(PowerlineRenderItem(column: visualCol,
                                                            columnWidth: width,
                                                            codePoint: renderCodePoint,
@@ -1190,7 +1196,7 @@ extension TerminalView {
                renderCodePoint >= UInt32(BoxDrawingRenderer.lowerBoundary),
                renderCodePoint <= UInt32(BoxDrawingRenderer.upperBoundary) {
                 flushPending()
-                let fgColor = (currentAttributes[.foregroundColor] as? TTColor) ?? effectiveNativeForegroundColor
+                let fgColor = (currentAttributes[SwiftTermShapeColorKey] as? TTColor) ?? (currentAttributes[.foregroundColor] as? TTColor) ?? effectiveNativeForegroundColor
                 boxDrawings.append(BoxDrawingRenderItem(column: visualCol,
                                                         columnWidth: width,
                                                         codePoint: renderCodePoint,
@@ -1205,7 +1211,7 @@ extension TerminalView {
                        && renderCodePoint <= UInt32(BlockElementMapping.upperBoundary)),
                       let rects = BlockElementMapping.rects(for: renderCodePoint) {
                 flushPending()
-                let fgColor = (currentAttributes[.foregroundColor] as? TTColor) ?? effectiveNativeForegroundColor
+                let fgColor = (currentAttributes[SwiftTermShapeColorKey] as? TTColor) ?? (currentAttributes[.foregroundColor] as? TTColor) ?? effectiveNativeForegroundColor
                 blockElements.append(BlockElementRenderItem(column: visualCol,
                                                             columnWidth: width,
                                                             codePoint: renderCodePoint,
@@ -1247,6 +1253,20 @@ extension TerminalView {
                     segments.append(finished)
                 }
                 builder = nil
+                previousPlaceholder = nil
+                previousPlaceholderAttribute = nil
+            } else if !blinkHidden, let shapeColor = currentAttributes[SwiftTermShapeColorKey] as? TTColor,
+                      PowerlineRenderer.glyph(for: renderCodePoint) != nil
+                        || (renderCodePoint >= UInt32(BoxDrawingRenderer.lowerBoundary)
+                            && renderCodePoint <= UInt32(BlockElementMapping.upperBoundary)) {
+                // A shape the font draws (custom block glyphs off) keeps the
+                // program's color, as the custom-drawn ones do: pixel art and
+                // prompt segments are meant to blend with their neighbors.
+                flushPending()
+                var shapeAttributes = currentAttributes
+                shapeAttributes[.foregroundColor] = shapeColor
+                builder?.append(text: String(character), attributes: shapeAttributes,
+                                cellUTF16Lengths: [character.utf16.count])
                 previousPlaceholder = nil
                 previousPlaceholderAttribute = nil
             } else {
