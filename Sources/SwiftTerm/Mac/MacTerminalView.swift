@@ -2217,7 +2217,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// leaves the pointer alone and removes the hover underline, since the
     /// pointer is no longer over the link.
     private func setPointer(at point: NSPoint, modifiers: NSEvent.ModifierFlags? = nil) {
-        guard let hit = hitTest(convert(point, to: superview)), isTerminalPointerView(hit) else {
+        guard showsTerminalPointer(at: point) else {
             clearHoverLink()
             pointerLinkDecision = nil
             return
@@ -2462,6 +2462,21 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         let point = contentView.superview?.convert(location, from: nil) ?? location
         guard let hit = contentView.hitTest(point), isTerminalPointerView(hit) else { return nil }
         return convert(location, from: nil)
+    }
+
+    /// Whether the terminal's text is the topmost view at `point`. It asks the
+    /// window, not only this view: the host can place its own controls over
+    /// the terminal as siblings, such as a find bar, and AppKit sends the
+    /// cursor updates of the terminal's rects there too.
+    private func showsTerminalPointer(at point: NSPoint) -> Bool {
+        let hit: NSView?
+        if let contentView = window?.contentView {
+            let location = convert(point, to: nil)
+            hit = contentView.hitTest(contentView.superview?.convert(location, from: nil) ?? location)
+        } else {
+            hit = hitTest(convert(point, to: superview))
+        }
+        return hit.map(isTerminalPointerView) ?? false
     }
 
     private func isTerminalPointerView(_ hit: NSView) -> Bool {
