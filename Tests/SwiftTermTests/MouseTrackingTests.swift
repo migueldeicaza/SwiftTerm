@@ -500,6 +500,38 @@ struct MouseTrackingTests {
         #expect(!delegate.sentData.isEmpty)
     }
 
+    @Test @MainActor func commandClickOnLinkStillReportsRelease() async throws {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        let window = NSWindow(contentRect: view.frame, styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        window.contentView = view
+        let delegate = MouseMotionCapturingDelegate()
+        view.terminalDelegate = delegate
+        view.feed(text: "\(esc)[?1000h\(esc)[?1006h\(esc)]8;;https://example.com\u{07}link\(esc)]8;;\u{07}")
+
+        let point = CGPoint(
+            x: 1.5 * view.cellDimension.width,
+            y: view.frame.height - 0.5 * view.cellDimension.height
+        )
+        func click(_ type: NSEvent.EventType, _ number: Int) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [.command],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                eventNumber: number, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0
+            ))
+        }
+
+        view.mouseDown(with: try click(.leftMouseDown, 1))
+        view.mouseUp(with: try click(.leftMouseUp, 2))
+        await waitForTerminalViewCallbacks()
+
+        // The application got the press, so it must get the release too.
+        let reports = delegate.sentData.map { String(decoding: $0, as: UTF8.self) }
+        #expect(delegate.openedLinks == ["https://example.com"])
+        #expect(reports.filter { $0.hasSuffix("M") }.count == 1)
+        #expect(reports.filter { $0.hasSuffix("m") }.count == 1)
+    }
+
     @Test @MainActor func mouseUpRoutesOnlyWithArmedPrompt() async {
         let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
         let window = NSWindow(contentRect: view.frame, styleMask: .borderless,
