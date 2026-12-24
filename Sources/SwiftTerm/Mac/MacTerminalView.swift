@@ -1055,6 +1055,8 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                     guard let self, let changedWindow,
                           self.window === changedWindow else { return }
                     self.updateTerminalFocus()
+                    self.pointerMayBeStale = true
+                    self.refreshPointer()
                 }
             }
         }
@@ -2227,10 +2229,23 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         // colour in Accessibility settings) each set() re-renders the cursor image,
         // so setting the cursor that is already current is expensive. Skip it.
         let cursor = pointerCursor(at: point, modifiers: modifiers ?? heldModifierFlags())
-        if NSCursor.current != cursor {
+        if pointerMayBeStale {
+            // Set the arrow first, so that AppKit does not take the cursor for
+            // the one already shown.
+            if cursor != .arrow { NSCursor.arrow.set() }
+            cursor.set()
+            // While the application is inactive the set above shows nothing.
+            if NSApp?.isActive == true { pointerMayBeStale = false }
+        } else if NSCursor.current != cursor {
             cursor.set()
         }
     }
+
+    /// The window became key, so the pointer on screen can differ from
+    /// `NSCursor.current`: while another application was active, the window
+    /// server showed that one's pointer, and `NSCursor.current` still says the
+    /// pointer this view set last. The next update sets it in any case.
+    private var pointerMayBeStale = false
 
     /// The default policy's last answer for the link under the pointer, so
     /// that the check does not run again on each mouse move over that link.

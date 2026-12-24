@@ -502,6 +502,18 @@ struct MacPointerCursorTests {
         #expect(NSCursor.current === NSCursor.iBeam)
     }
 
+    @Test func becomingKeyShowsThePointerAgain() {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        NSCursor.arrow.set()
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        #expect(NSCursor.current === NSCursor.iBeam)
+    }
+
     @Test func theFindBarLeavesThePointerAlone() throws {
         let view = makeView()
         let window = showInWindow(view)
