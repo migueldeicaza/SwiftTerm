@@ -104,6 +104,59 @@ final class KittyGraphicsLifecycleTests {
         #expect(t.getUpdateRange() == nil)
     }
 
+    // MARK: - Erase in Display
+
+    /// ED 2 removes the placements on the screen and the images left without one, as
+    /// Ghostty and kitty do.
+    @Test func testEraseDisplayRemovesPlacementOnScreen() {
+        let h = makeHeadlessTerminal()
+        let t = h.terminal!
+
+        sendKitty(terminal: t,
+                  control: "a=T,f=24,s=1,v=1,t=d,c=1,r=1,i=1",
+                  payload: [1, 2, 3])
+        #expect(!t.kittyGraphicsState.placementsByKey.isEmpty)
+
+        t.feed(text: "\u{1b}[2J")
+
+        #expect(t.kittyGraphicsState.placementsByKey.isEmpty)
+        #expect(t.kittyGraphicsState.imagesById.isEmpty)
+    }
+
+    /// A virtual placement is not on the screen: the Unicode placeholders that show it are
+    /// text, and a program redraws them after it clears the screen, without sending the
+    /// image again. ED 2 keeps the placement and its image, as Ghostty and kitty do.
+    @Test func testEraseDisplayKeepsVirtualPlacement() {
+        let h = makeHeadlessTerminal()
+        let t = h.terminal!
+
+        t.feed(text: "\u{1b}[?1049h")
+        sendKitty(terminal: t,
+                  control: "a=T,f=24,s=1,v=1,t=d,i=1,q=2",
+                  payload: [1, 2, 3])
+        t.feed(text: "\u{1b}_Ga=p,U=1,i=1,c=1,r=1,q=2\u{1b}\\")
+        #expect(!t.kittyGraphicsState.placementsByKey.isEmpty)
+
+        t.feed(text: "\u{1b}[2J")
+
+        #expect(!t.kittyGraphicsState.placementsByKey.isEmpty)
+        #expect(t.kittyGraphicsState.imagesById[1] != nil)
+    }
+
+    /// ED 2 on the alternate screen leaves the images of the normal screen.
+    @Test func testEraseDisplayKeepsOtherScreen() {
+        let h = makeHeadlessTerminal()
+        let t = h.terminal!
+
+        sendKitty(terminal: t,
+                  control: "a=T,f=24,s=1,v=1,t=d,c=1,r=1,i=1",
+                  payload: [1, 2, 3])
+        t.feed(text: "\u{1b}[?1049h\u{1b}[2J\u{1b}[?1049l")
+
+        #expect(t.kittyGraphicsState.imagesById[1] != nil)
+        #expect(!t.kittyGraphicsState.placementsByKey.isEmpty)
+    }
+
     /// Test delete visible placements AND cleanup unreferenced images (d=A uppercase)
     /// From Ghostty: "storage: delete all placements and images"
     @Test func testDeleteVisiblePlacementsAndCleanupImages() {
