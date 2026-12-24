@@ -206,9 +206,10 @@ final class LinkLookupTests: TerminalDelegate {
 
     @Test func testAutomaticWrapThatScrollsRecordsFullWidthMark() {
         let url = "https://example.com/path/file.txt"
-        // Normal buffer with scrollback, and the alternate buffer.
-        for prefix in ["", "\u{1b}[?1049h"] {
-            let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 8, rows: 2))
+        // Normal buffer with scrollback, and the alternate buffer. The alternate
+        // screen has no scrollback, so it gets enough rows to hold the URL.
+        for (prefix, rows) in [("", 2), ("\u{1b}[?1049h", 6)] {
+            let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 8, rows: rows))
             terminal.feed(text: prefix + "x\r\ny\r\n" + url)
             let buffer = terminal.displayBuffer
             let last = buffer.lines.count - 1
