@@ -40,6 +40,22 @@ final class OriginModeMarginTests {
         #expect(terminal.getLine(row: 3)?.translateToString(trimRight: true) == "keep")
     }
 
+    @Test func autowrapBelowTheScrollRegionMovesDownWithoutScrolling() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 8, rows: 6)
+        terminal.feed(text: "\u{1b}[1;3r\u{1b}[1;1Hkeep\u{1b}[5;1Hhttps://a.b/c")
+        #expect(cursor(terminal) == (5, 5))
+        #expect(terminal.getLine(row: 0)?.translateToString(trimRight: true) == "keep")
+        #expect(terminal.getLine(row: 4)?.translateToString(trimRight: true) == "https://")
+        #expect(terminal.getLine(row: 5)?.translateToString(trimRight: true) == "a.b/c")
+
+        // On the last row of the screen the cursor stays, and the region
+        // does not scroll.
+        terminal.feed(text: "\u{1b}[6;1Hlastline9")
+        #expect(cursor(terminal) == (1, 5))
+        #expect(terminal.getLine(row: 0)?.translateToString(trimRight: true) == "keep")
+        #expect(terminal.getLine(row: 5)?.translateToString(trimRight: true) == "9astline")
+    }
+
     @Test func nextLineOutsideTheLeftRightMarginsDoesNotScroll() {
         let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 20, rows: 12)
         terminal.feed(text: "\u{1b}[2;5r\u{1b}[?69h\u{1b}[2;5s\u{1b}[5;3Hx")
