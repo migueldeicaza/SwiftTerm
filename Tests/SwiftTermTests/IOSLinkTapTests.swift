@@ -44,6 +44,136 @@ struct IOSLinkTapTests {
         #expect(request?.link == "https://example.com/a?r=https%3A%2F%2Fx#f")
     }
 
+    private final class Hover: UIHoverGestureRecognizer {
+        var phase: UIGestureRecognizer.State = .changed
+        var point = CGPoint.zero
+        override var state: UIGestureRecognizer.State {
+            get { phase }
+            set {}
+        }
+        override func location(in view: UIView?) -> CGPoint { point }
+    }
+
+    private final class Click: TerminalTapGestureRecognizer {
+        var point = CGPoint.zero
+        var keys: UIKeyModifierFlags = []
+        override var state: UIGestureRecognizer.State {
+            get { .ended }
+            set {}
+        }
+        override func location(in view: UIView?) -> CGPoint { point }
+        override var modifierFlags: UIKeyModifierFlags { keys }
+    }
+
+    private final class Delegate: TerminalViewDelegate {
+        var links: [String] = []
+        func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+            links.append(link)
+        }
+        func send(source: TerminalView, data: ArraySlice<UInt8>) {}
+        func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
+        func setTerminalTitle(source: TerminalView, title: String) {}
+        func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+        func scrolled(source: TerminalView, position: Double) {}
+        func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+    }
+
+    @Test func delayedClickOpensOnceWithoutMovingANewerHighlight() throws {
+        let view = makeView("https://a.example/ https://b.example/ https://c.example/")
+        let delegate = Delegate()
+        view.terminalDelegate = delegate
+        let taps = try #require(view.gestureRecognizers?.compactMap { $0 as? TerminalTapGestureRecognizer })
+        let single = try #require(taps.first { $0.numberOfTapsRequired == 1 })
+        let double = try #require(taps.first { $0.numberOfTapsRequired == 2 })
+        let hover = Hover()
+        hover.point = point(view, col: 5)
+        view.handleHover(hover)
+        let first = try #require(view.linkHighlightRange)
+
+        let click = Click()
+        view.addGestureRecognizer(click)
+        click.touchType = .indirectPointer
+        click.point = point(view, col: 25)
+        let wait = single.delegate?.gestureRecognizer?(click, shouldRequireFailureOf: double)
+        #expect(wait == true)
+        #expect(view.linkHighlightRange == first)
+        #expect(delegate.links.isEmpty)
+
+        hover.point = point(view, col: 43)
+        view.handleHover(hover)
+        let latest = try #require(view.linkHighlightRange)
+        #expect(latest != first)
+        view.singleTap(click)
+        #expect(delegate.links == ["https://b.example/"])
+        #expect(view.linkHighlightRange == latest)
+    }
+
+    @Test func clickModifierDoesNotChangeAlwaysWithModifierOutsideHover() {
+        let view = makeView("\u{1b}]8;;https://a.example/\u{7}label\u{1b}]8;;\u{7}")
+        view.linkHighlightMode = .alwaysWithModifier
+        let click = Click()
+        click.touchType = .indirectPointer
+        click.keys = .command
+        click.point = point(view, col: 2)
+        #expect(view.linkRequestForTap(click) == nil)
+        view.commandActive = true
+        #expect(view.linkRequestForTap(click)?.link == "https://a.example/")
+    }
+
+    @Test(arguments: [5, 18])
+    func pointerClickUsesTheNewLinkBeforeTheNextHoverUpdate(from column: Int) {
+        let view = makeView("https://a.example/ https://b.example/")
+        let hover = Hover()
+        hover.point = point(view, col: column)
+        view.handleHover(hover)
+
+        let click = Click()
+        click.touchType = .indirectPointer
+        click.point = point(view, col: 25)
+        #expect(!view.singleTapSkipsDoubleTapWait(click))
+        #expect(view.linkRequestForTap(click)?.link == "https://b.example/")
+        click.point = point(view, col: 18)
+        #expect(view.linkRequestForTap(click) == nil)
+
+        hover.phase = .ended
+        view.handleHover(hover)
+        click.point = point(view, col: 25)
+        #expect(view.linkRequestForTap(click) == nil)
+    }
+
+    @Test func staleHoverRespectsCommandAndPreservesOsc8Parameters() {
+        let view = makeView("https://a.example/ \u{1b}]8;id=b;https://b.example/\u{1b}\\label\u{1b}]8;;\u{1b}\\")
+        view.linkHighlightMode = .hoverWithModifier
+        let hover = Hover()
+        hover.point = point(view, col: 5)
+        view.handleHover(hover)
+        let click = Click()
+        click.touchType = .indirectPointer
+        click.point = point(view, col: 21)
+        #expect(view.linkRequestForTap(click) == nil)
+        click.keys = .command
+        let request = view.linkRequestForTap(click)
+        #expect(request?.link == "https://b.example/")
+        #expect(request?.params == ["id": "b"])
+        #expect(request?.isExplicit == true)
+    }
+
+    @Test func staleHoverRespectsMouseTrackingAndShiftBypass() {
+        let view = makeView("https://a.example/ https://b.example/\u{1b}[?1000h")
+        view.allowMouseReporting = true
+        let hover = Hover()
+        hover.point = point(view, col: 5)
+        view.handleHover(hover)
+        let click = Click()
+        click.touchType = .indirectPointer
+        click.point = point(view, col: 25)
+        #expect(view.linkRequestForTap(click) == nil)
+        click.keys = .shift
+        #expect(view.linkRequestForTap(click)?.link == "https://b.example/")
+        view.feed(text: "\u{1b}[>1s")
+        #expect(view.linkRequestForTap(click) == nil)
+    }
+
     @Test func aPointerClickWithoutHoverDoesNotActivateALink() {
         let view = makeView(detected)
         #expect(view.linkRequestForTap(at: point(view, col: 10), touchType: .indirectPointer) == nil)

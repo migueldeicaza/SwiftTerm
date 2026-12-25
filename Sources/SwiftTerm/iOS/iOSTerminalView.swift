@@ -1219,8 +1219,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
               !(allowMouseReporting && withTerminal({ $0.mouseMode.sendButtonPress() })) else {
             return false
         }
-        let touchType = (gestureRecognizer as? TerminalTapGestureRecognizer)?.touchType
-        return linkRequestForTap(at: gestureRecognizer.location(in: self), touchType: touchType) == nil
+        return linkRequestForTap(gestureRecognizer) == nil
     }
 
     /// Returns the link at a point in the view's coordinates, or nil when the
@@ -1238,18 +1237,20 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
-    /// The link that a single tap activates, or nil.
-    func linkRequestForTap(at point: CGPoint, touchType: UITouch.TouchType?) -> TerminalLinkRequest?
-    {
-        let hit = calculateTapHit(point: point).grid
-        if let result = linkForClick(at: hit, hasCommandModifier: commandActive) {
-            return TerminalLinkRequest(link: result.link, params: result.params, isExplicit: result.isExplicit)
+    // A pointer can click a different cell before the next hover update.
+    // Resolve the click without moving a newer highlight back to that cell.
+    func linkRequestForTap(_ gesture: UIGestureRecognizer) -> TerminalLinkRequest? {
+        let point = gesture.location(in: self)
+        let type = (gesture as? TerminalTapGestureRecognizer)?.touchType
+        if type == .indirectPointer, lastPointerLocation != nil,
+           linkHighlightMode == .hover || linkHighlightMode == .hoverWithModifier,
+           !shouldCapturePointerDrag(modifiers: gesture.modifierFlags) {
+            guard linkHighlightMode == .hover || commandActive || gesture.modifierFlags.contains(.command) else {
+                return nil
+            }
+            return linkRequest(at: point)
         }
-        guard TerminalTapPolicy.touchActivatesLink(
-            tapActivates: touchLinkActivation == .tap, isPointer: touchType == .indirectPointer) else {
-            return nil
-        }
-        return linkRequest(at: point)
+        return linkRequestForTap(at: point, touchType: type)
     }
 
     @objc func singleTap (_ gestureRecognizer: UITapGestureRecognizer)
@@ -1258,8 +1259,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
               gestureRecognizer.state == .ended else { return }
 
         let tapHit = calculateTapHit(gesture: gestureRecognizer).grid
-        let touchType = (gestureRecognizer as? TerminalTapGestureRecognizer)?.touchType
-        if let request = linkRequestForTap(at: gestureRecognizer.location(in: self), touchType: touchType) {
+        if let request = linkRequestForTap(gestureRecognizer) {
             terminalDelegate?.requestOpenLink(source: self, request: request)
             return
         }
