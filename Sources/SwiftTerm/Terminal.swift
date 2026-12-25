@@ -5367,13 +5367,14 @@ open class Terminal {
         let b = pars.startIndex
         var top = max (1, pars.count > 0 ? pars [b] : 1)
         var left = max (pars.count > 1 ? pars [b+1] : 1, 1)
-        var bottom = pars.count > 2 ? pars [b+2] : -1
-        var right = pars.count > 3 ? pars [b+3] : -1
+        // As xterm, 0 (also an empty parameter) selects the last row or column.
+        var bottom = pars.count > 2 ? pars [b+2] : 0
+        var right = pars.count > 3 ? pars [b+3] : 0
 
-        if bottom < 0 {
+        if bottom <= 0 {
             bottom = rows
         }
-        if right < 0 {
+        if right <= 0 {
             right = cols
         }
         if right > cols {
@@ -5408,15 +5409,12 @@ open class Terminal {
     func csiCopyRectangularArea (_ ipars: CsiParameters, _ collect: cstring)
     {
         if collect.count > 0 && collect == [36] {
-            var pars: [Int] = []
-            pars.append (ipars.count > 1 && ipars [0] != 0 ? ipars [0] : 1) // Pts default 1
-            pars.append (ipars.count > 2 && ipars [1] != 0 ? ipars [1]: 1) // Pls default 1
-            pars.append (ipars.count > 3 && ipars [2] != 0 ? ipars [2]: rows-1) // Pbs default to last line of page
-            pars.append (ipars.count > 4 && ipars [3] != 0 ? ipars [3]: cols-1) // Prs defaults to last column
-            pars.append (ipars.count > 5 && ipars [4] != 0 ? ipars [4]: 1) // Pps page source = 1
-            pars.append (ipars.count > 6 && ipars [5] != 0 ? ipars [5]: 1) // Ptd default is 1
-            pars.append (ipars.count > 7 && ipars [6] != 0 ? ipars [6]: 1) // Pld default is 1
-            pars.append (ipars.count > 8 && ipars [7] != 0 ? ipars [7]: 1) // Ppd default is 1
+            // An omitted parameter and a 0 select the default: 1, or the last
+            // row and column for Pbs and Prs.
+            let defaults = [1, 1, rows, cols, 1, 1, 1, 1]
+            let pars = defaults.indices.map { i in
+                i < ipars.count && ipars [i] != 0 ? ipars [i] : defaults [i]
+            }
             
             // We only support copying on the same page, and the page being 1
             if pars [4] == pars [7] && pars [4] == 1 {
