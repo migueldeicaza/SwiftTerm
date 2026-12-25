@@ -2360,10 +2360,6 @@ extension TerminalView {
         }
     }
 
-    private func setAccessibilityNotificationForNextFrame (_ shouldNotify: Bool) {
-        renderOwner.mailbox.setAccessibilityNotification(shouldNotify)
-    }
-    
     // Computes the font dimensions once font.normal has been set
     #if os(macOS)
     /// The advance of "W" in `font`: the unsnapped cell width.
@@ -5326,68 +5322,6 @@ extension TerminalView {
         return !terminal.isDisplayBufferAlternate &&
             displayBuffer.hasScrollback &&
             displayBuffer.lines.count > displayBuffer.rows
-    }
-    
-    public func scroll (toPosition: Double)
-    {
-        let scroll = withTerminal { terminal -> (position: Int, changed: Bool) in
-            let displayBuffer = terminal.displayBuffer
-            let oldPosition = displayBuffer.yDisp
-            let maxScrollback = max(0, displayBuffer.lines.count - displayBuffer.rows)
-            let position = max(0, min(Int(Double(maxScrollback) * toPosition), maxScrollback))
-            return (position, position != oldPosition)
-        }
-        if scroll.changed {
-            scrollTo(row: scroll.position)
-        } else {
-            withTerminal { terminal in
-                updateUserScrollingStateLocked(for: scroll.position, in: terminal.displayBuffer)
-            }
-        }
-    }
-
-    private func updateUserScrollingStateLocked(for row: Int, in displayBuffer: Buffer) {
-        terminal.terminalLock.preconditionLocked()
-        let maxScrollback = max(0, displayBuffer.lines.count - displayBuffer.rows)
-        let isUserScrolling = row < maxScrollback
-        userScrolling = isUserScrolling
-        terminal.userScrolling = isUserScrolling
-    }
-    
-    public func scrollTo (row: Int, notifyAccessibility: Bool = true)
-    {
-#if os(iOS) || os(visionOS)
-        resetManualScrollOffsetWithinRow()
-#endif
-        let didScroll = withTerminal { terminal in
-            let displayBuffer = terminal.displayBuffer
-            let maxScrollback = max(0, displayBuffer.lines.count - displayBuffer.rows)
-            let targetRow = max(0, min(row, maxScrollback))
-            updateUserScrollingStateLocked(for: targetRow, in: displayBuffer)
-            if targetRow == displayBuffer.yDisp {
-                return false
-            }
-            terminal.setViewYDisp (targetRow)
-            
-            // tell the terminal we want to refresh all the rows
-            terminal.refresh (startRow: 0, endRow: terminal.rows)
-            return true
-        }
-        if didScroll {
-            setAccessibilityNotificationForNextFrame(notifyAccessibility)
-            frameDriver.markDirty()
-            terminalDelegate?.scrolled (source: self, position: scrollPosition)
-            updateScroller()
-#if os(macOS)
-            showOverlayScroller()
-#endif
-        } else {
-#if os(iOS) || os(visionOS)
-            // resetManualScrollOffsetWithinRow() changed the visual offset even
-            // when the terminal stayed on the same row.
-            updateScroller()
-#endif
-        }
     }
     
     /// Scrolls the content of the terminal one page up
