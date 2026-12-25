@@ -175,7 +175,7 @@ final class SelectionTests: TerminalDelegate {
         }
 
         #expect(view.selectedTextBackgroundColor.isEqual(selectionBackground))
-        #expect(view.selectedTextForegroundColor.isEqual(selectionForeground))
+        #expect(view.selectedTextForegroundColor?.isEqual(selectionForeground) == true)
 
         view.feed(text: "\u{001B}[31;44;4;9mX")
         view.withTerminal { _ in
@@ -195,6 +195,71 @@ final class SelectionTests: TerminalDelegate {
         #expect(matchesSRGB(attributes[.foregroundColor], selectionForeground))
         #expect(matchesSRGB(attributes[.underlineColor], selectionForeground))
         #expect(matchesSRGB(attributes[.strikethroughColor], selectionForeground))
+    }
+
+    @Test func testNilSelectionForegroundKeepsCellColors() throws {
+        let view = TerminalView(frame: CGRect(origin: .zero, size: .init(width: 320, height: 160)))
+        view.selectedTextForegroundColor = nil
+        #expect(view.selectedTextForegroundColor == nil)
+
+        // A red "R" and a green, underlined "G", both selected.
+        view.feed(text: "\u{001B}[31mR\u{001B}[32;4mG\u{001B}[0m")
+        let unselected = view.withTerminal { terminal in
+            view.buildAttributedStringLocked(row: 0, line: terminal.displayBuffer.lines[0], cols: terminal.cols)
+        }
+        view.withTerminal { _ in
+            view.selection.setSelection(start: Position(col: 0, row: 0), end: Position(col: 2, row: 0))
+        }
+        let selected = view.withTerminal { terminal in
+            view.buildAttributedStringLocked(row: 0, line: terminal.displayBuffer.lines[0], cols: terminal.cols)
+        }
+
+        func attributes(_ info: ViewLineInfo, at index: Int) -> [NSAttributedString.Key: Any] {
+            let joined = NSMutableAttributedString()
+            for segment in info.segments {
+                joined.append(segment.attributedString)
+            }
+            return joined.attributes(at: index, effectiveRange: nil)
+        }
+
+        for column in 0..<2 {
+            let before = attributes(unselected, at: column)
+            let after = attributes(selected, at: column)
+            // The selection still paints its fill...
+            #expect((after[.selectionBackgroundColor] as? NSColor)?.isEqual(view.selectedTextBackgroundColor) == true)
+            // ...but each cell keeps its own text and underline colors.
+            let beforeColor = try #require(before[.foregroundColor] as? NSColor)
+            let afterColor = try #require(after[.foregroundColor] as? NSColor)
+            #expect(afterColor.isEqual(beforeColor))
+            #expect((after[.underlineColor] as? NSColor) == (before[.underlineColor] as? NSColor))
+        }
+        let red = try #require(attributes(selected, at: 0)[.foregroundColor] as? NSColor)
+        let green = try #require(attributes(selected, at: 1)[.foregroundColor] as? NSColor)
+        #expect(!red.isEqual(green))
+
+        // Setting a color again overrides the cells.
+        view.selectedTextForegroundColor = .blue
+        let overridden = view.withTerminal { terminal in
+            view.buildAttributedStringLocked(row: 0, line: terminal.displayBuffer.lines[0], cols: terminal.cols)
+        }
+        #expect((attributes(overridden, at: 0)[.foregroundColor] as? NSColor)?.isEqual(NSColor.blue) == true)
+        #expect((attributes(overridden, at: 1)[.foregroundColor] as? NSColor)?.isEqual(NSColor.blue) == true)
+    }
+
+    @Test func testNilSelectionForegroundReachesTheRenderContext() {
+        let view = TerminalView(frame: CGRect(origin: .zero, size: .init(width: 320, height: 160)))
+        let withColor = SnapshotRenderContext(viewState: FrameViewState(view: view), style: .empty,
+                                              ansiColors: view.withTerminal { $0.ansiColors }, cols: 40, rows: 25)
+        #expect(withColor.highlightColors(.selection)?.foreground != nil)
+
+        view.selectedTextForegroundColor = nil
+        let withoutColor = SnapshotRenderContext(viewState: FrameViewState(view: view), style: .empty,
+                                                 ansiColors: view.withTerminal { $0.ansiColors }, cols: 40, rows: 25)
+        let colors = withoutColor.highlightColors(.selection)
+        #expect(colors != nil)
+        #expect(colors?.foreground == nil)
+        // The cached appearance and the renderer cache identity both follow the change.
+        #expect(withColor.identity != withoutColor.identity)
     }
 #endif
 

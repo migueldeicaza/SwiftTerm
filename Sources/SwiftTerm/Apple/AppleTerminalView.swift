@@ -287,7 +287,8 @@ struct FrameAppearance: Sendable, Equatable {
     let effectiveForegroundColor: FrameColor
     let effectiveBackgroundColor: FrameColor
     let selectedTextBackgroundColor: FrameColor
-    let selectedTextForegroundColor: FrameColor
+    /// The text color of selected cells; `nil` keeps the cell's own color.
+    let selectedTextForegroundColor: FrameColor?
     let caretColor: FrameColor
     let caretTextColor: FrameColor
     /// The host's link color, or `nil` when links keep their own colors.
@@ -315,6 +316,7 @@ final class FrameCaptureCache {
     private var sourceLinkUnderlineColor: TTColor?
     private var sourceSearchMatchBackgroundColor: TTColor?
     private var sourceSearchMatchForegroundColor: TTColor?
+    private var sourceSelectedTextForegroundColor: TTColor?
     private var appearanceSignature = 0
     private var cachedAppearance: FrameAppearance?
 
@@ -347,10 +349,10 @@ final class FrameCaptureCache {
             view.effectiveNativeForegroundColor,
             view.effectiveNativeBackgroundColor,
             view.selectedTextBackgroundColor,
-            view.selectedTextForegroundColor,
             view.effectiveCaretColor,
             view.effectiveCaretTextColor
         ]
+        let selectedTextForegroundColor = view.selectedTextForegroundColor
         let linkColor = view.linkColor
         let linkUnderlineColor = view.linkUnderlineColor
         let searchMatchBackgroundColor = view.searchMatchBackgroundColor
@@ -364,6 +366,8 @@ final class FrameCaptureCache {
            appearanceSignature == signature,
            sourceColors.count == current.count,
            zip(sourceColors, current).allSatisfy({ $0.0.isEqual($0.1) }),
+           sourceSelectedTextForegroundColor?.isEqual(selectedTextForegroundColor)
+               ?? (selectedTextForegroundColor == nil),
            sourceLinkColor?.isEqual(linkColor) ?? (linkColor == nil),
            sourceLinkUnderlineColor?.isEqual(linkUnderlineColor) ?? (linkUnderlineColor == nil),
            sourceSearchMatchBackgroundColor?.isEqual(searchMatchBackgroundColor) ?? false,
@@ -376,15 +380,16 @@ final class FrameCaptureCache {
             effectiveForegroundColor: FrameColor(current[0], view: view),
             effectiveBackgroundColor: FrameColor(current[1], view: view),
             selectedTextBackgroundColor: FrameColor(current[2], view: view),
-            selectedTextForegroundColor: FrameColor(current[3], view: view),
-            caretColor: FrameColor(current[4], view: view),
-            caretTextColor: FrameColor(current[5], view: view),
+            selectedTextForegroundColor: selectedTextForegroundColor.map { FrameColor($0, view: view) },
+            caretColor: FrameColor(current[3], view: view),
+            caretTextColor: FrameColor(current[4], view: view),
             linkColor: linkColor.map { FrameColor($0, view: view) },
             linkUnderlineColor: linkUnderlineColor.map { FrameColor($0, view: view) },
             searchMatchBackgroundColor: FrameColor(searchMatchBackgroundColor, view: view),
             searchMatchForegroundColor: searchMatchForegroundColor.map { FrameColor($0, view: view) })
         sourceSearchMatchBackgroundColor = searchMatchBackgroundColor
         sourceSearchMatchForegroundColor = searchMatchForegroundColor
+        sourceSelectedTextForegroundColor = selectedTextForegroundColor
         sourceColors = current
         sourceLinkColor = linkColor
         sourceLinkUnderlineColor = linkUnderlineColor
@@ -644,7 +649,7 @@ struct FrameViewState: Sendable {
     var effectiveForegroundColor: FrameColor { appearance.effectiveForegroundColor }
     var effectiveBackgroundColor: FrameColor { appearance.effectiveBackgroundColor }
     var selectedTextBackgroundColor: FrameColor { appearance.selectedTextBackgroundColor }
-    var selectedTextForegroundColor: FrameColor { appearance.selectedTextForegroundColor }
+    var selectedTextForegroundColor: FrameColor? { appearance.selectedTextForegroundColor }
     var caretColor: FrameColor { appearance.caretColor }
     var caretTextColor: FrameColor { appearance.caretTextColor }
     var linkColor: FrameColor? { appearance.linkColor }
@@ -730,7 +735,8 @@ struct SnapshotNativeColors {
     let effectiveForegroundColor: TTColor
     let effectiveBackgroundColor: TTColor
     let selectedTextBackgroundColor: TTColor
-    let selectedTextForegroundColor: TTColor
+    /// The text color of selected cells; `nil` keeps the cell's own color.
+    let selectedTextForegroundColor: TTColor?
     let caretColor: TTColor
     let caretTextColor: TTColor
     let linkColor: TTColor?
@@ -762,7 +768,8 @@ struct SnapshotRenderContext {
     let effectiveForegroundColor: TTColor
     let effectiveBackgroundColor: TTColor
     let selectedTextBackgroundColor: TTColor
-    let selectedTextForegroundColor: TTColor
+    /// The text color of selected cells; `nil` keeps the cell's own color.
+    let selectedTextForegroundColor: TTColor?
     let caretColor: TTColor
     let caretTextColor: TTColor
     /// Replaces the foreground and underline color of highlighted link cells;
@@ -833,7 +840,7 @@ struct SnapshotRenderContext {
                 effectiveForegroundColor: appearance.effectiveForegroundColor.nativeColor,
                 effectiveBackgroundColor: appearance.effectiveBackgroundColor.nativeColor,
                 selectedTextBackgroundColor: appearance.selectedTextBackgroundColor.nativeColor,
-                selectedTextForegroundColor: appearance.selectedTextForegroundColor.nativeColor,
+                selectedTextForegroundColor: appearance.selectedTextForegroundColor?.nativeColor,
                 caretColor: appearance.caretColor.nativeColor,
                 caretTextColor: appearance.caretTextColor.nativeColor,
                 linkColor: appearance.linkColor?.nativeColor,
@@ -909,7 +916,7 @@ struct SnapshotRenderContext {
         identityHasher.combine(effectiveForegroundColor.hash)
         identityHasher.combine(effectiveBackgroundColor.hash)
         identityHasher.combine(selectedTextBackgroundColor.hash)
-        identityHasher.combine(selectedTextForegroundColor.hash)
+        identityHasher.combine(selectedTextForegroundColor?.hash)
         identityHasher.combine(caretColor.hash)
         identityHasher.combine(caretTextColor.hash)
         identityHasher.combine(linkColor?.hash)
