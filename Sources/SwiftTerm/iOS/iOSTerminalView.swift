@@ -1659,6 +1659,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     
     // Whether the pan in progress picked up one of the selection handles.
     var panDragsSelectionHandle = false
+    // How far the finger went down from the point the picked up handle
+    // stands for. The handle follows the finger less this offset.
+    var panSelectionHandleOffset = CGPoint.zero
+
+    func selectionHandleDragHit (_ gestureRecognizer: UIPanGestureRecognizer) -> Position {
+        let location = gestureRecognizer.location (in: self)
+        return calculateTapHit (point: CGPoint (x: location.x - panSelectionHandleOffset.x,
+                                                y: location.y - panSelectionHandleOffset.y)).grid
+    }
 
     @objc func panSelectionHandler (_ gestureRecognizer: UIPanGestureRecognizer) {
         switch gestureRecognizer.state {
@@ -1666,7 +1675,6 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             isLocalPointerSelectionDrag = true
             invalidatePointerForHiddenOverrideIfNeeded()
             beginUserSelectionGesture()
-            let hit = calculateTapHit(gesture: gestureRecognizer).grid
             // The pan is recognized after the finger has already moved, so
             // look for the handle where the finger went down.
             let location = gestureRecognizer.location (in: self)
@@ -1680,28 +1688,32 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                         cellSize: cellSize) else {
                     return false
                 }
+                let anchor = SelectionService.selectionHandleAnchor (
+                    handle, start: selection.start, end: selection.end, cellSize: cellSize)
+                panSelectionHandleOffset = CGPoint (x: touchDown.x - anchor.x, y: touchDown.y - anchor.y)
                 let ordered = Position.compare (selection.start, selection.end) == .after
                     ? (first: selection.end, last: selection.start)
                     : (first: selection.start, last: selection.end)
                 // The handle that was not picked up stays where it is.
                 selection.pivot = handle == .start ? ordered.last : ordered.first
-                selection.pivotExtend(bufferPosition: hit)
                 return true
             }
             if panDragsSelectionHandle {
+                let hit = selectionHandleDragHit (gestureRecognizer)
+                withTerminal { _ in selection.pivotExtend(bufferPosition: hit) }
                 requestDisplay()
                 break
             }
-            panStart = hit
+            panStart = calculateTapHit(gesture: gestureRecognizer).grid
         case .changed:
             let absoluteY = gestureRecognizer.location (in: self).y - contentOffset.y
-            let hit = calculateTapHit(gesture: gestureRecognizer).grid
             if withTerminal({ _ in selection.active }) {
                 // A drag that started away from both handles leaves the
                 // selection alone.
                 guard panDragsSelectionHandle else {
                     break
                 }
+                let hit = selectionHandleDragHit (gestureRecognizer)
                 stopSelectionTimer()
                 withTerminal { _ in selection.pivotExtend(bufferPosition: hit) }
                 gestureRecognizer.setTranslation(CGPoint.zero, in: self)
@@ -1714,6 +1726,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 requestDisplay()
             } else {
                 if let ps = panStart {
+                    let hit = calculateTapHit(gesture: gestureRecognizer).grid
                     let deltaRow = ps.row - hit.row
                     if allowMouseReporting {
                         // TODO: what scenario would have this?

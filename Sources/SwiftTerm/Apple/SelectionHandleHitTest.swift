@@ -61,6 +61,19 @@ extension SelectionService {
         }
         return toStart < toEnd ? .start : .end
     }
+
+    /// The point a handle stands for: the middle of the cell its selection
+    /// end is in. A drag is measured from here, not from where the finger
+    /// went down, so picking a handle up does not move it. The middle also
+    /// makes the end move once the finger has travelled half a cell.
+    static func selectionHandleAnchor (_ handle: SelectionHandle, start: Position, end: Position,
+                                       cellSize: CGSize) -> CGPoint
+    {
+        let (first, last) = Position.compare (start, end) == .after ? (end, start) : (start, end)
+        let position = handle == .start ? first : last
+        return CGPoint (x: (CGFloat (position.col) + 0.5) * cellSize.width,
+                        y: (CGFloat (position.row) + 0.5) * cellSize.height)
+    }
 }
 #endif
 #endif

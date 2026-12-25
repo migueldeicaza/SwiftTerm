@@ -64,6 +64,19 @@ struct SelectionHandleHitTestTests {
         #expect(handle(x: 144, y: 118, start: last, end: first) == .end)
     }
 
+    @Test func aHandleStandsForTheMiddleOfItsCell() {
+        let start = Position(col: 10, row: 5), end = Position(col: 30, row: 5)
+
+        let startAnchor = SelectionService.selectionHandleAnchor(.start, start: end, end: start, cellSize: cell)
+        let endAnchor = SelectionService.selectionHandleAnchor(.end, start: end, end: start, cellSize: cell)
+        #expect(Int(startAnchor.x / cell.width) == 10 && Int(startAnchor.y / cell.height) == 5)
+        #expect(Int(endAnchor.x / cell.width) == 30 && Int(endAnchor.y / cell.height) == 5)
+        // Half a cell of travel either way is what moves the end.
+        #expect(Int((endAnchor.x + 3.5) / cell.width) == 30)
+        #expect(Int((endAnchor.x + 3.7) / cell.width) == 31)
+        #expect(Int((endAnchor.x - 3.7) / cell.width) == 29)
+    }
+
     @Test func theHandleThatWasNotPickedUpStaysPut() {
         final class Delegate: TerminalDelegate {
             func send(source: Terminal, data: ArraySlice<UInt8>) {}
