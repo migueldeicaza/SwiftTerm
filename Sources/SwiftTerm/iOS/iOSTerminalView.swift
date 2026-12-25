@@ -274,6 +274,14 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
+    /// Allows an indirect pointer click to activate a link before a hover event arrives.
+    ///
+    /// The default is false. This affects the two hover modes only. With
+    /// `.hoverWithModifier`, the click itself must carry Command. An active
+    /// selection takes precedence. The host must enable
+    /// `UIApplicationSupportsIndirectInputEvents` to distinguish pointer clicks.
+    public var allowsLinkClicksWithoutHover = false
+
     /// Controls how a touch on a link activates it.
     ///
     /// A finger cannot hover, so the ``linkHighlightMode`` rules that apply to
@@ -1219,8 +1227,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
               !(allowMouseReporting && withTerminal({ $0.mouseMode.sendButtonPress() })) else {
             return false
         }
-        let touchType = (gestureRecognizer as? TerminalTapGestureRecognizer)?.touchType
-        return linkRequestForTap(at: gestureRecognizer.location(in: self), touchType: touchType) == nil
+        return linkRequestForTap(gestureRecognizer) == nil
     }
 
     /// Returns the link at a point in the view's coordinates, or nil when the
@@ -1238,18 +1245,17 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
-    /// The link that a single tap activates, or nil.
-    func linkRequestForTap(at point: CGPoint, touchType: UITouch.TouchType?) -> TerminalLinkRequest?
-    {
-        let hit = calculateTapHit(point: point).grid
-        if let result = linkForClick(at: hit, hasCommandModifier: commandActive) {
-            return TerminalLinkRequest(link: result.link, params: result.params, isExplicit: result.isExplicit)
+    func linkRequestForTap(_ gesture: UIGestureRecognizer) -> TerminalLinkRequest? {
+        let point = gesture.location(in: self)
+        let type = (gesture as? TerminalTapGestureRecognizer)?.touchType
+        guard type == .indirectPointer, usesHoverForLinks else {
+            return linkRequestForTap(at: point, touchType: type)
         }
-        guard TerminalTapPolicy.touchActivatesLink(
-            tapActivates: touchLinkActivation == .tap, isPointer: touchType == .indirectPointer) else {
-            return nil
+        if lastPointerLocation == nil && allowsLinkClicksWithoutHover {
+            guard !hasActiveSelection, tapAction(tapCount: 1, gestureRecognizer: gesture) == .localSingleTap else { return nil }
+            return pointerLink(at: point, command: gesture.modifierFlags.contains(.command))
         }
-        return linkRequest(at: point)
+        return hoverLink(at: point, gesture: gesture, hovering: lastPointerLocation != nil)
     }
 
     @objc func singleTap (_ gestureRecognizer: UITapGestureRecognizer)
@@ -1258,8 +1264,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
               gestureRecognizer.state == .ended else { return }
 
         let tapHit = calculateTapHit(gesture: gestureRecognizer).grid
-        let touchType = (gestureRecognizer as? TerminalTapGestureRecognizer)?.touchType
-        if let request = linkRequestForTap(at: gestureRecognizer.location(in: self), touchType: touchType) {
+        if let request = linkRequestForTap(gestureRecognizer) {
             terminalDelegate?.requestOpenLink(source: self, request: request)
             return
         }
