@@ -49,6 +49,26 @@ struct IOSLinkTapTests {
         #expect(view.linkRequestForTap(at: point(view, col: 10), touchType: .indirectPointer) == nil)
     }
 
+    @Test func aPointerClickActivatesAnUnderlinedDetectedLink() {
+        let view = makeView("go https://example.com/a ./notes.txt")
+        view.linkHighlightMode = .always
+        #expect(view.linkRequestForTap(at: point(view, col: 10), touchType: .indirectPointer) == nil)
+
+        view.underlineDetectedLinks = true
+        let request = view.linkRequestForTap(at: point(view, col: 10), touchType: .indirectPointer)
+        #expect(request?.link == "https://example.com/a")
+        #expect(request?.isExplicit == false)
+        // A detected path is not underlined: only a touch activates it.
+        #expect(view.linkRequestForTap(at: point(view, col: 28), touchType: .indirectPointer) == nil)
+        #expect(view.linkRequestForTap(at: point(view, col: 28), touchType: .direct)?.link == "./notes.txt")
+        #expect(view.linkRequestForTap(at: point(view, col: 0), touchType: .direct) == nil)
+
+        view.linkHighlightMode = .alwaysWithModifier
+        #expect(view.linkRequestForTap(at: point(view, col: 10), touchType: .indirectPointer) == nil)
+        view.linkHighlightMode = .hover
+        #expect(view.linkRequestForTap(at: point(view, col: 10), touchType: .indirectPointer) == nil)
+    }
+
     @Test func aTouchTapDoesNotActivateALinkWhenTheHostTurnsItOff() {
         let view = makeView(detected)
         view.touchLinkActivation = .none

@@ -228,6 +228,8 @@ Both AppKit and UIKit `TerminalView` expose `linkReporting`:
 
 `linkReporting` controls link discovery/tracking. Link activation is additionally gated by `linkHighlightMode`.
 
+With `linkHighlightMode` set to `.always` or `.alwaysWithModifier`, set `underlineDetectedLinks` to `true` to underline the URLs detected in the text in the same way as OSC 8 links. This is useful on touch devices, which have no hover.
+
 When the user activates a link, `TerminalView` calls `TerminalViewDelegate.requestOpenLink(source:request:)`.
 The `TerminalLinkRequest` has the link text from the terminal output, which is untrusted.
 `request.isExplicit` is true for an OSC 8 hyperlink. For an OSC 8 hyperlink, `request.params` includes parsed key/value metadata (if provided); implicit links use empty `params`.
