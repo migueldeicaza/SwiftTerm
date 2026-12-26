@@ -7221,8 +7221,9 @@ open class Terminal {
             case 5:
                 setReverseColors(false)
             case 6:
-                // DECOM Reset
+                // DECOM Reset: as xterm, the cursor goes to the new home position.
                 originMode = false
+                setCursor (col: 0, row: 0)
             case 12:
                 cursorBlink = false
             case 40:
@@ -7446,8 +7447,9 @@ open class Terminal {
             case 5:
                 setReverseColors(true)
             case 6:
-                // DECOM Set
+                // DECOM Set: as xterm, the cursor goes to the new home position.
                 originMode = true
+                setCursor (col: 0, row: 0)
             case 12:
                 cursorBlink = true
                 break;
