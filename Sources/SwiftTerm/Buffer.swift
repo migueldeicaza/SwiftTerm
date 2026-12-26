@@ -267,7 +267,6 @@ public final class Buffer {
         }
     }
     
-    private var curAttr: Attribute = Attribute.empty
     private var insertMode: Bool = false
     private var marginMode: Bool = false
     private var wraparound: Bool = false
@@ -663,7 +662,7 @@ public final class Buffer {
     
     public func getNullCell (attribute: Attribute? = nil) -> CharData
     {
-        let fgbg = attribute == nil ? Attribute.empty : attribute!.justColor ()
+        let fgbg = attribute == nil ? CharData.defaultAttr : attribute!.justColor ()
         return CharData(attribute: fgbg, scalar: UnicodeScalar(32)!, size: 1)
     }
     
@@ -1619,6 +1618,7 @@ public final class Buffer {
                 payload = resolvePayload()
                 didResolvePayload = true
             }
+            row.clearSplitWideBoundaries(start: _x, end: _x + runLen)
             for i in 0..<runLen {
                 var cell = CharData(attribute: attribute, code: Int32(bytes[idx + i]), size: 1)
                 cell.setSemanticContent(semanticContent)   // buffer's own classification (D.1)
@@ -1687,7 +1687,7 @@ public final class Buffer {
         // insert mode: move characters to right
         if insertMode {
             var empty = CharData.Null
-            empty.attribute = curAttr
+            empty.attribute = charData.attribute
             // right shift cells according to the width
             bufferRow.insertCells (pos: _x, n: chWidth, rightMargin: marginMode ? _marginRight : _cols-1, fillData: empty)
             // test last cell - since the last cell has only room for
@@ -1703,6 +1703,7 @@ public final class Buffer {
         if _x >= _cols {
             _x = _cols-1
         }
+        bufferRow.clearSplitWideBoundaries(start: _x, end: _x + chWidth)
         charData.setPayload(atom: resolvePayload() ?? TinyAtom.empty)
         bufferRow[_x] = charData
         _x += 1
@@ -1711,7 +1712,7 @@ public final class Buffer {
         // for graphemes bigger than fullwidth we can simply loop to zero
         // we already made sure above, that buffer.x + chWidth will not overflow right
         if chWidth > 1 {
-            var wideEmpty = CharData(attribute: curAttr, scalar: UnicodeScalar(0)!, size: 0)
+            var wideEmpty = CharData(attribute: charData.attribute, scalar: UnicodeScalar(0)!, size: 0)
             wideEmpty.setSemanticContent(charData.semanticContent)
             wideEmpty.setPayload(atom: charData.payload)
             chWidth -= 1

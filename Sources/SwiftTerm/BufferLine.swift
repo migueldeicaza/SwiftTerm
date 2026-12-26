@@ -184,6 +184,52 @@ public final class BufferLine: CustomDebugStringConvertible {
         return false
     }
 
+    /// Clears any wide-character half that would be left orphaned outside `[start, end)`
+    /// when cells in `[start, end)` are overwritten, erased, or shifted.
+    func clearSplitWideBoundaries(start: Int, end: Int) {
+        let clampedStart = max(0, min(start, dataSize))
+        let clampedEnd = max(clampedStart, min(end, dataSize))
+        var mutated = false
+
+        // Left seam: overwriting starting on a continuation cell orphans its lead cell(s) to the left.
+        if clampedStart > 0 && clampedStart < dataSize && data[clampedStart].width == 0 {
+            var lead = clampedStart - 1
+            while lead > 0 && data[lead].width == 0 {
+                lead -= 1
+            }
+            if data[lead].width > 1 {
+                var blank = CharData(attribute: data[lead].attribute)
+                blank.setSemanticContent(data[lead].semanticContent)
+                for i in lead..<clampedStart {
+                    data[i] = blank
+                }
+                mutated = true
+            }
+        }
+
+        // Right seam: overwriting ending before a continuation cell orphans the trailing cell(s) at `clampedEnd`.
+        if clampedEnd > 0 && clampedEnd < dataSize && data[clampedEnd].width == 0 {
+            var lead = clampedEnd - 1
+            while lead > 0 && data[lead].width == 0 {
+                lead -= 1
+            }
+            let attr = data[lead].width > 1 ? data[lead].attribute : data[clampedEnd].attribute
+            let semantic = data[lead].width > 1 ? data[lead].semanticContent : data[clampedEnd].semanticContent
+            var blank = CharData(attribute: attr)
+            blank.setSemanticContent(semantic)
+            var right = clampedEnd
+            while right < dataSize && data[right].width == 0 {
+                data[right] = blank
+                right += 1
+            }
+            mutated = true
+        }
+
+        if mutated {
+            bump()
+        }
+    }
+
     /// Repeatedly inserts a CharData elements into the buffer line.
     /// - Parameters:
     ///  - pos: position where to insert the data
@@ -191,8 +237,13 @@ public final class BufferLine: CustomDebugStringConvertible {
     ///  - fillData: the data that will be filled into the line
     public func insertCells (pos: Int, n: Int, rightMargin: Int, fillData: CharData)
     {
-        let len = rightMargin + 1
+        let len = min(rightMargin + 1, dataSize)
+        guard len > 0 else { return }
         let pos = pos % len
+        clearSplitWideBoundaries(start: pos, end: pos)
+        if len < dataSize && data[len].width == 0 {
+            clearSplitWideBoundaries(start: len, end: len)
+        }
         if n < len - pos {
             for i in (0..<len-pos-n).reversed() {
                 data [pos+n+i] = data [pos+i]
@@ -205,6 +256,9 @@ public final class BufferLine: CustomDebugStringConvertible {
                 data [i] = fillData
             }
         }
+        if data[len - 1].width > 1 {
+            data[len - 1] = fillData
+        }
         marksShift(from: pos, by: n, rightMargin: rightMargin)
         bump()
     }
@@ -212,8 +266,13 @@ public final class BufferLine: CustomDebugStringConvertible {
     /// Removes the cells at the specified position, shifting data leftwards
     public func deleteCells (pos: Int, n: Int, rightMargin: Int, fillData: CharData)
     {
-        let len = rightMargin + 1
+        let len = min(rightMargin + 1, dataSize)
+        guard len > 0 else { return }
         let p = pos % len
+        clearSplitWideBoundaries(start: p, end: min(p + n, len))
+        if len < dataSize && data[len].width == 0 {
+            clearSplitWideBoundaries(start: len, end: len)
+        }
         if n < len - p {
             for i in 0..<len-pos-n {
                 data [pos+i] = data [pos+n+i]
@@ -273,6 +332,7 @@ public final class BufferLine: CustomDebugStringConvertible {
     /// content).
     public func replaceCells (start: Int, end: Int, fillData : CharData)
     {
+        clearSplitWideBoundaries(start: start, end: end)
         let length = dataSize
         var idx = start
         while idx < end && idx < length {
