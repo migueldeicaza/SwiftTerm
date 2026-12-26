@@ -715,23 +715,110 @@ final class SwiftTermUnicode {
         #expect(t.getCharacter(col: 4, row: 0) == "x")
     }
 
-    /// Test that overwriting wide character clears spacer cell
+    /// Test that overwriting wide character clears spacer cell and never leaves
+    /// an Attribute.empty (.defaultInvertedColor) white-block artifact.
     /// From Ghostty: wide character overwrite handling
     @Test func testOverwriteWideCharacter() {
         let h = HeadlessTerminal(queue: SwiftTermTests.queue) { _ in }
         let t = h.terminal!
 
-        // Write a wide character
+        // Write a wide character and verify its trailing placeholder inherits the cell's attribute
         t.feed(text: "あ")
         #expect(t.getCharacter(col: 0, row: 0) == "あ")
         #expect(t.getCharData(col: 0, row: 0)?.width == 2)
+        #expect(t.getCharData(col: 1, row: 0)?.width == 0)
+        #expect(t.getCharData(col: 1, row: 0)?.attribute.bg == .defaultColor)
 
-        // Move cursor back and overwrite with narrow character
+        // Move cursor back and overwrite only the leading half with a narrow ASCII character
         t.feed(text: "\u{1b}[1Gx")  // Move to col 1, write 'x'
 
-        // The wide character should be replaced
+        // The wide character should be replaced and the trailing spacer cleared to a normal blank cell
         #expect(t.getCharacter(col: 0, row: 0) == "x")
         #expect(t.getCharData(col: 0, row: 0)?.width == 1)
+        #expect(t.getCharData(col: 1, row: 0)?.width == 1)
+        #expect(t.getCharData(col: 1, row: 0)?.code == 0)
+        #expect(t.getCharData(col: 1, row: 0)?.attribute.bg == .defaultColor)
+    }
+
+    /// Reproduces diff-based TUI (e.g. ratatui/Codex) repaints where CJK lead cells are
+    /// overwritten with spaces while trailing cells are skipped, plus partial overwrites
+    /// on the trailing cell and overlapping wide-on-wide writes.
+    @Test func testWideCharacterPartialOverwriteAndEditBoundaries() {
+        let h = HeadlessTerminal(queue: SwiftTermTests.queue) { _ in }
+        let t = h.terminal!
+
+        func assertWideCellsValid(row: Int) {
+            guard let line = t.getLine(row: row) else {
+                Issue.record("Missing line \(row)")
+                return
+            }
+            for col in 0..<t.cols {
+                let cell = line[col]
+                #expect(cell.attribute.bg != .defaultInvertedColor,
+                        "Unexpected defaultInvertedColor background at row \(row) col \(col)")
+                if cell.width == 2 {
+                    #expect(col + 1 < t.cols && line[col + 1].width == 0,
+                            "Orphaned wide lead cell at row \(row) col \(col)")
+                } else if cell.width == 0 {
+                    #expect(col > 0 && line[col - 1].width == 2,
+                            "Orphaned wide trailing cell at row \(row) col \(col)")
+                }
+            }
+        }
+
+        // 1. Diff-style overwrite of CJK lead cells (skipping trailing cells):
+        // "語意理解" occupies cols 0..7; overwrite cols 0, 2, 4, 6 with spaces.
+        t.feed(text: "\u{1b}[1;1H語意理解")
+        t.feed(text: "\u{1b}[1;1H \u{1b}[1;3H \u{1b}[1;5H \u{1b}[1;7H ")
+        assertWideCellsValid(row: 0)
+        for col in 0..<8 {
+            #expect(t.getCharData(col: col, row: 0)?.width == 1)
+        }
+
+        // 2. Overwrite trailing cell (col 1) of a wide character clears its lead cell (col 0)
+        t.feed(text: "\u{1b}[2;1H語\u{1b}[2;2Hx")
+        assertWideCellsValid(row: 1)
+        #expect(t.getCharData(col: 0, row: 1)?.width == 1)
+        #expect(t.getCharData(col: 0, row: 1)?.code == 0)
+        #expect(t.getCharacter(col: 1, row: 1) == "x")
+
+        // 3. Wide character written straddling two existing wide characters clears both outer halves
+        t.feed(text: "\u{1b}[3;1H語意\u{1b}[3;2H中")
+        assertWideCellsValid(row: 2)
+        #expect(t.getCharData(col: 0, row: 2)?.width == 1)
+        #expect(t.getCharData(col: 0, row: 2)?.code == 0)
+        #expect(t.getCharacter(col: 1, row: 2) == "中")
+        #expect(t.getCharData(col: 1, row: 2)?.width == 2)
+        #expect(t.getCharData(col: 2, row: 2)?.width == 0)
+        #expect(t.getCharData(col: 3, row: 2)?.width == 1)
+        #expect(t.getCharData(col: 3, row: 2)?.code == 0)
+
+        // 4. ECH (CSI 1 X) erasing only the lead cell of a wide character clears its trailing cell
+        t.feed(text: "\u{1b}[4;1H語\u{1b}[4;1H\u{1b}[1X")
+        assertWideCellsValid(row: 3)
+        #expect(t.getCharData(col: 0, row: 3)?.width == 1)
+        #expect(t.getCharData(col: 1, row: 3)?.width == 1)
+
+        // 5. DCH (CSI 1 P) deleting only the lead cell clears its trailing cell before shifting left
+        t.feed(text: "\u{1b}[5;1H語A\u{1b}[5;1H\u{1b}[1P")
+        assertWideCellsValid(row: 4)
+        #expect(t.getCharData(col: 0, row: 4)?.width == 1)
+        #expect(t.getCharacter(col: 1, row: 4) == "A")
+
+        // 6. ICH (CSI 1 @) inserting inside a wide character blanks both split halves
+        t.feed(text: "\u{1b}[6;1H語\u{1b}[6;2H\u{1b}[1@")
+        assertWideCellsValid(row: 5)
+        #expect(t.getCharData(col: 0, row: 5)?.width == 1)
+        #expect(t.getCharData(col: 1, row: 5)?.width == 1)
+        #expect(t.getCharData(col: 2, row: 5)?.width == 1)
+
+        // 7. Insert mode (IRM, CSI 4 h) shifting wide characters uses default/active bg, not Attribute.empty
+        t.feed(text: "\u{1b}[7;1H語\u{1b}[7;1H\u{1b}[4hA\u{1b}[4l")
+        assertWideCellsValid(row: 6)
+        #expect(t.getCharacter(col: 0, row: 6) == "A")
+        #expect(t.getCharacter(col: 1, row: 6) == "語")
+        #expect(t.getCharData(col: 2, row: 6)?.width == 0)
+        #expect(t.getCharData(col: 2, row: 6)?.attribute.bg == .defaultColor)
     }
 
     /// Test wide character at end of line wraps correctly
