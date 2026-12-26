@@ -1511,6 +1511,10 @@ open class Terminal {
             resetMousePointerShapes()
             resetNormalBuffer()
             activateNormalBuffer(clearAlt: false)
+            // The switch copies the cursor and the pending wrap of the alternate
+            // screen. As xterm, RIS homes the cursor, which also cancels the wrap.
+            normalBuffer.x = 0
+            normalBuffer.y = 0
             // A full reset also clears the alternate screen, even when it is not
             // active, so that a later switch to it shows a blank page.
             clearKittyImages(in: altBuffer, isAlternateBuffer: true)

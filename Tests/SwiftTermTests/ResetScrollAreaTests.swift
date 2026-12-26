@@ -52,6 +52,26 @@ struct ResetScrollAreaTests {
         #expect(delegate.directories == ["file://localhost/tmp/project", nil])
     }
 
+    /// xterm homes the cursor on RIS after it leaves the alternate screen.
+    /// The second case has a pending wrap. The third case resets on the normal
+    /// screen, after mode 47 left a cursor position in the alternate buffer.
+    @Test("RIS homes the cursor after the alternate screen was used", arguments: [
+        "\u{1b}[?1049h\u{1b}[4;8Hvim",
+        "\u{1b}[?1049h\u{1b}[4;1H0123456789AB",
+        "\u{1b}[?47h\u{1b}[4;8Hvim\u{1b}[?47l",
+    ])
+    func fullResetHomesCursor(before: String) {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 12, rows: 6)
+
+        terminal.feed(text: before + "\u{1b}c")
+        #expect(!terminal.isCurrentBufferAlternate)
+        #expect(terminal.getCursorLocation() == (x: 0, y: 0))
+
+        terminal.feed(text: "$ ls")
+        TerminalTestHarness.assertLineText(terminal.buffer, row: 0, equals: "$ ls")
+        #expect(terminal.getCursorLocation() == (x: 4, y: 0))
+    }
+
     @Test("Keypad mode changes do not claim the buffer changed")
     func keypadModeDoesNotNotify() {
         let (terminal, delegate) = TerminalTestHarness.makeTerminal(cols: 80, rows: 24, scrollback: 500)
