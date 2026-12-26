@@ -6588,7 +6588,8 @@ open class Terminal {
         buffer.softReset ()
         resetSemanticPromptState(clearingScreenMarks: true)
 
-        charset = nil
+        // As xterm's resetCharsets: G0 to G3 lose their designation, and G0 is active.
+        gCharsets = [CharSets.defaultCharset, nil, nil, nil]
         setgLevel (0)
         conformance = .vt500
         activeHyperlink = nil
