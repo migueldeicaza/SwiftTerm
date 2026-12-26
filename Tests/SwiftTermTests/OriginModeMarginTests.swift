@@ -21,6 +21,30 @@ final class OriginModeMarginTests {
         #expect(cursor(terminal) == (9, 10))
     }
 
+    /// As xterm, both setting and resetting DECOM home the cursor, also when
+    /// the mode does not change.
+    @Test(arguments: [
+        // Set: the top of the scroll region.
+        ("\u{1b}[2;4r\u{1b}[3;3H\u{1b}[?6h", 0, 1),
+        ("\u{1b}[2;4r\u{1b}[?6h\u{1b}[2;3H\u{1b}[?6h", 0, 1),
+        // Set from a pending wrap.
+        ("\u{1b}[2;4r\u{1b}[3;1H123456789012\u{1b}[?6h", 0, 1),
+        // Reset: the top left of the screen.
+        ("\u{1b}[2;4r\u{1b}[?6h\u{1b}[2;3H\u{1b}[?6l", 0, 0),
+        ("\u{1b}[2;4r\u{1b}[3;3H\u{1b}[?6l", 0, 0),
+        // With DECLRMM, set also goes to the left margin.
+        ("\u{1b}[2;4r\u{1b}[?69h\u{1b}[3;8s\u{1b}[4;5H\u{1b}[?6h", 2, 1),
+        ("\u{1b}[2;4r\u{1b}[?69h\u{1b}[3;8s\u{1b}[?6h\u{1b}[2;2H\u{1b}[?6l", 0, 0),
+        ("\u{1b}[2;4r\u{1b}[?69h\u{1b}[3;8s\u{1b}[?69l\u{1b}[3;3H\u{1b}[?6h", 0, 1),
+    ])
+    func originModeHomesTheCursor(input: String, x: Int, y: Int) {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 12, rows: 6)
+        terminal.feed(text: input)
+        #expect(cursor(terminal) == (x, y))
+        terminal.feed(text: "x")
+        #expect(terminal.getCharacter(col: x, row: y) == "x")
+    }
+
     @Test func hpaAndVpaAreAbsoluteWithoutOriginMode() {
         let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 20, rows: 12)
         terminal.feed(text: "\u{1b}[6;11r\u{1b}[?69h\u{1b}[5;10s")
