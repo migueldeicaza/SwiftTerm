@@ -9266,15 +9266,8 @@ open class Terminal {
         return result.overflow ? Int.max : result.partialValue
     }
 
-    /**
-     * Changes the scrollback size of the terminal after it has been instantiated.
-     * The new scrollback size only affects the normal buffer, not the alternate buffer.
-     *
-     * - Parameter newScrollback: The new scrollback size in lines. Pass `-1` for unlimited history or `nil` to disable scrollback.
-     */
-    /// Discards the scrollback history (the lines scrolled off the top of the
-    /// visible screen) without clearing the visible screen or changing the
-    /// configured scrollback capacity
+    /// Discards history above the visible screen and preserves the configured
+    /// limit. Unlimited history releases its extra storage and grows again on demand.
     public func clearScrollback ()
     {
         // Only the normal buffer has scrollback
@@ -9283,7 +9276,8 @@ open class Terminal {
         refresh (startRow: 0, endRow: self.rows - 1)
     }
 
-    /// Use -1 to grow history on demand without a line limit, or nil to disable it.
+    /// Changes the normal buffer's history limit without affecting the alternate screen.
+    /// Use `-1` to grow history on demand without a line limit, or `nil` to disable it.
     public func changeScrollback (_ newScrollback: Int?)
     {
         // Only the normal buffer has scrollback, the alt buffer should never have scrollback.
