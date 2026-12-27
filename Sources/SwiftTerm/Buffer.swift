@@ -875,7 +875,7 @@ public final class Buffer {
         self.scrollback = scrollback
         self.defaultBidiState = bidiState
         
-        let len = hasScrollback ? (scrollback ?? 0) + rows : rows
+        let len = hasScrollback ? max(0, scrollback ?? 0) + rows : rows
         _lines = CircularBufferLineList (maxLength: len)
         // Must precede setupLinesCallbacks: attaching a line stamps `selfRef`.
         selfRef = BufferRef (self)
@@ -904,6 +904,10 @@ public final class Buffer {
 
     public func getCorrectBufferLength (_ rows: Int) -> Int
     {
+        if scrollback == -1 {
+            // Preserve existing history and leave room for a taller viewport.
+            return max(lines.maxLength, lines.count + max(0, rows - self.rows))
+        }
         if hasScrollback {
             let correct = rows + (scrollback ?? 0)
             return correct > Int32.max ? Int (Int32.max) : correct
@@ -912,6 +916,15 @@ public final class Buffer {
         }
     }
     
+    /// Negative one selects unbounded history; allocate slots only as output grows.
+    func ensureScrollbackCapacity(additionalLines: Int) {
+        guard scrollback == -1, additionalLines > 0 else { return }
+        let needed = lines.count + additionalLines
+        if needed > lines.maxLength {
+            lines.maxLength = max(needed, max(1_024, lines.maxLength * 2))
+        }
+    }
+
     public func getNullCell (attribute: Attribute? = nil) -> CharData
     {
         let fgbg = attribute == nil ? Attribute.empty : attribute!.justColor ()
@@ -1397,7 +1410,7 @@ public final class Buffer {
     }
 
     /// Removes the scrollback history (the lines above the visible screen)
-    /// without touching the visible screen contents or the buffer's capacity
+    /// without touching visible contents. Unlimited history releases its extra slots.
     public func clearScrollback ()
     {
         cutCursorLine = nil
@@ -1408,7 +1421,15 @@ public final class Buffer {
         lines.trimStart (count: amountToTrim)
         yBase = 0
         yDisp = 0
+        shrinkUnlimitedScrollbackStorage()
         // savedY is relative to the screen, which doesn't move here.
+    }
+
+    /// Release trimmed rows and let unlimited history grow on demand again.
+    func shrinkUnlimitedScrollbackStorage() {
+        if scrollback == -1, lines.count < lines.maxLength {
+            lines.maxLength = lines.count
+        }
     }
 
     public func changeHistorySize (_ newScrollback: Int?)
@@ -1985,6 +2006,7 @@ public final class Buffer {
                 continue
             }
             let linesToAdd = destLineLengths.count - wrappedLines.count
+            ensureScrollbackCapacity(additionalLines: countToInsert + max(0, linesToAdd))
 
             var trimmedLines: Int
             if yBase == 0 && self.y != lines.count - 1 {

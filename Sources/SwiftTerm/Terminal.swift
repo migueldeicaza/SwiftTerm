@@ -5059,6 +5059,7 @@ open class Terminal {
                 buffer.linesTop = 0
                 buffer.yBase = max (buffer.yBase - scrollBackSize, 0)
                 buffer.yDisp = max (buffer.yDisp - scrollBackSize, 0)
+                buffer.shrinkUnlimitedScrollbackStorage()
             }
             break;
         default:
@@ -8821,6 +8822,7 @@ open class Terminal {
                          lines: borrowing CircularBufferLineList,
                          wrapCause: BufferLine.WrapCause)
     {
+        buffer.ensureScrollbackCapacity(additionalLines: 1)
         let isWrapped = wrapCause != .none
         // The steady-state normal-screen case only rotates one full scrollback
         // ring and clears the recycled row. Keep it out of the general region
@@ -9268,7 +9270,7 @@ open class Terminal {
      * Changes the scrollback size of the terminal after it has been instantiated.
      * The new scrollback size only affects the normal buffer, not the alternate buffer.
      *
-     * - Parameter newScrollback: The new scrollback size in lines. Pass `nil` to disable scrollback.
+     * - Parameter newScrollback: The new scrollback size in lines. Pass `-1` for unlimited history or `nil` to disable scrollback.
      */
     /// Discards the scrollback history (the lines scrolled off the top of the
     /// visible screen) without clearing the visible screen or changing the
@@ -9281,6 +9283,7 @@ open class Terminal {
         refresh (startRow: 0, endRow: self.rows - 1)
     }
 
+    /// Use -1 to grow history on demand without a line limit, or nil to disable it.
     public func changeScrollback (_ newScrollback: Int?)
     {
         // Only the normal buffer has scrollback, the alt buffer should never have scrollback.
@@ -9299,7 +9302,7 @@ open class Terminal {
      * Changes the scrollback (history) size of the terminal after it has been instantiated.
      * The new scrollback size only affects the normal buffer, not the alternate buffer.
      *
-     * - Parameter newScrollback: The new scrollback size in lines. Pass `nil` to disable scrollback.
+     * - Parameter newScrollback: The new scrollback size in lines. Pass `-1` for unlimited history or `nil` to disable scrollback.
      */
     public func changeHistorySize (_ newScrollback: Int?)
     {

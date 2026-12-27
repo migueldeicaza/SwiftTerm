@@ -431,6 +431,7 @@ public struct TerminalOptions: Sendable {
     /// Deprecated?   The new accessibility work will make this useless
     public var screenReaderMode: Bool
     /// Size of the scrollback buffer, defaults to 500 lines
+    /// Use -1 for unlimited history that grows on demand; 0 keeps only the screen.
     public var scrollback: Int
     /// Default size of the tabs, defaults to 8
     public var tabStopWidth: Int
