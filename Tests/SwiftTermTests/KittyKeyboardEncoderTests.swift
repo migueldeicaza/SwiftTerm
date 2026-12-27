@@ -224,6 +224,17 @@ final class KittyKeyboardEncoderTests: XCTestCase {
                      expected: "\u{1b}[13;2u")
     }
 
+    func testReportEventsEscapeKeepsLegacyPressAndEncodesRepeatAndRelease() {
+        var event = KittyKeyEvent(key: .functional(.escape), modifiers: [],
+                                  eventType: .press, text: nil,
+                                  shiftedKey: nil, baseLayoutKey: nil)
+        assertEncode(event, flags: [.reportEvents], expected: "\u{1b}")
+        event.eventType = .repeatPress
+        assertEncode(event, flags: [.reportEvents], expected: "\u{1b}[27;1:2u")
+        event.eventType = .release
+        assertEncode(event, flags: [.reportEvents], expected: "\u{1b}[27;1:3u")
+    }
+
     func testReportAllReleaseEnter() {
         assertEncode(KittyKeyEvent(key: .functional(.enter),
                                    modifiers: [],

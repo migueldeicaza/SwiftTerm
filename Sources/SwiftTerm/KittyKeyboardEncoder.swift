@@ -355,7 +355,7 @@ struct KittyKeyboardEncoder {
 
         switch key {
         case .escape:
-            if disambiguate {
+            if disambiguate || includeType {
                 return encodeCsiU(event: event, overrideKeyCode: 27, includeText: false, includeAlternates: includeAlternates, includeEventType: includeEventType, includeLocks: includeLocks)
             }
             return legacySpecialKeySequence(for: key, modifiers: event.modifiers, eventType: event.eventType)
