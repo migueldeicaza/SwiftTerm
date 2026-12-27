@@ -1,9 +1,7 @@
 //
 //  TerminalTapGestureRecognizer.swift
 //
-//  The single tap recognizer of the iOS and visionOS TerminalView. It records
-//  the type of the touch, because a finger and a pointer activate links
-//  differently.
+//  Tap recognizer for the iOS and visionOS TerminalView.
 //
 
 #if !SWIFTTERM_EMBEDDED
@@ -21,14 +19,25 @@ public enum TouchLinkActivation: Sendable {
     case none
 }
 
-/// A tap recognizer that records the type of the last touch it received.
+/// A tap recognizer that identifies the first touch in its tap sequence.
 class TerminalTapGestureRecognizer: UITapGestureRecognizer {
     /// The type of the touch of the current tap, or nil before the first touch.
     var touchType: UITouch.TouchType?
 
+    /// Matches recognizers tracking the same UIKit tap sequence without a second timeout.
+    private(set) var firstTouchTimestamp: TimeInterval?
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         touchType = touches.first?.type
+        if firstTouchTimestamp == nil {
+            firstTouchTimestamp = touches.first?.timestamp
+        }
         super.touchesBegan(touches, with: event)
+    }
+
+    override func reset() {
+        super.reset()
+        firstTouchTimestamp = nil
     }
 }
 #endif

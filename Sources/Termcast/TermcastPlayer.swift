@@ -2,6 +2,9 @@ import Foundation
 
 class TermcastPlayer {
     private let decoder = JSONDecoder()
+    // Playback sleeps and writes through these, so tests can record both.
+    var sleepFor: (TimeInterval) -> Void = { usleep(UInt32($0 * 1_000_000)) }
+    var writeToStandardOutput: (String) -> Void = { FileHandle.standardOutput.write(Data($0.utf8)) }
     
     func playback(from filePath: String) throws {
         let url = URL(fileURLWithPath: filePath)
@@ -22,14 +25,15 @@ class TermcastPlayer {
         // Parse and replay events
         var lastTime: TimeInterval = 0
         
-        for line in lines.dropFirst() {
+        // asciicast v3 allows comment lines that start with "#".
+        for line in lines.dropFirst() where !line.hasPrefix("#") {
             let eventData = line.data(using: .utf8)!
             let event = try decoder.decode(AsciicastEvent.self, from: eventData)
             
-            // Calculate delay since last event
-            let delay = event.time - lastTime
+            // asciicast v3 stores the time since the previous event, v2 the time since the start
+            let delay = header.version >= 3 ? event.time : event.time - lastTime
             if delay > 0 {
-                usleep(UInt32(delay * 1_000_000)) // Convert to microseconds
+                sleepFor(delay)
             }
             
             // Handle different event types
@@ -38,7 +42,7 @@ class TermcastPlayer {
                 writeToStandardOutput(event.eventData)
             case .resize:
                 handleResize(event.eventData)
-            case .input, .marker:
+            case .input, .marker, .exit:
                 // For playback, we typically don't replay input or markers
                 // But we could add options to show them if needed
                 break
@@ -66,10 +70,6 @@ class TermcastPlayer {
         }
         
         setTerminalSize(width: width, height: height)
-    }
-
-    private func writeToStandardOutput(_ string: String) {
-        FileHandle.standardOutput.write(Data(string.utf8))
     }
 }
 

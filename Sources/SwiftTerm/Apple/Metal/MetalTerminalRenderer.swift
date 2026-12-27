@@ -502,11 +502,21 @@ struct RowCacheInputs {
     /// The selected columns, from the row's buffer position.
     var selection: Range<Int>?
     /// The hovered link's columns, in the hover highlight modes.
-    var link: Range<Int>?
+    var link: [Range<Int>]
     /// The columns of the search matches, for "highlight all matches".
     var searchMatches: [Range<Int>]
     var images: [SnapshotImage]
     var hasBidiLayout: Bool
+
+    private static func linkRanges(forRow absoluteRow: Int,
+                                   in ranges: [Terminal.LinkMatch.RowRange]?) -> [Range<Int>] {
+        guard let ranges else { return [] }
+        var result: [Range<Int>] = []
+        for item in ranges where item.row == absoluteRow {
+            result.append(item.range)
+        }
+        return result
+    }
 
     init(row: TerminalSnapshot.Row, absoluteRow: Int, context: SnapshotRenderContext) {
         selection = context.selection.columns(forRow: absoluteRow)
@@ -515,13 +525,13 @@ struct RowCacheInputs {
         case .always, .alwaysWithModifier:
             // Decided by the cells' own link payloads and the modifier, which
             // is part of the signature.
-            link = nil
+            link = []
         case .hover:
-            link = context.linkHighlightRange?.first(where: { $0.row == absoluteRow })?.range
+            link = Self.linkRanges(forRow: absoluteRow, in: context.linkHighlightRange)
         case .hoverWithModifier:
             link = context.commandActive
-                ? context.linkHighlightRange?.first(where: { $0.row == absoluteRow })?.range
-                : nil
+                ? Self.linkRanges(forRow: absoluteRow, in: context.linkHighlightRange)
+                : []
         }
         images = row.images
         hasBidiLayout = row.bidiLayout != nil
@@ -659,6 +669,7 @@ struct CacheSignature: Hashable {
     let cols: Int
     let fontName: String
     let fontSize: Double
+    let fontCascadeSignature: UInt64
     let isAltBuffer: Bool
     let kittyStamp: KittyCacheStamp
     let bidiHostPolicy: BidiHostPolicy
@@ -1065,6 +1076,11 @@ final class MetalTerminalRenderer {
     private static let profileEnabled = ProcessInfo.processInfo.environment["SWIFTTERM_PROFILE"] == "1"
 #endif
     private let renderSurface: (any MetalRenderSurface)?
+    /// The render-thread surface this renderer draws into, or nil for a
+    /// main-actor target. Immutable and `Sendable`: a host can acquire a
+    /// drawable from it without holding the renderer, then hand the frame to
+    /// ``render(acquiredFrame:)``.
+    var detachedSurface: (any MetalRenderSurface)? { renderSurface }
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let textPipeline: MTLRenderPipelineState
@@ -1364,12 +1380,57 @@ final class MetalTerminalRenderer {
         preparedSnapshot = nil
     }
 
+    /// Whether a frame drawn now would use a drawable: a snapshot is prepared
+    /// and no committed frame holds the frame permit.
+    ///
+    /// The owner calls this inside the render domain before it waits for a
+    /// drawable outside it, so a frame that cannot draw does not wait in
+    /// `nextDrawable()` for a drawable it would discard. A frame that finds
+    /// the permit held is marked for a redraw, as ``render(frame:)`` does.
+    /// The permit is not kept: the frame takes it when it draws.
+    func readyForDrawable() -> Bool {
+        guard preparedSnapshot != nil else { return false }
+        guard frameSemaphore.wait(timeout: .now()) == .success else {
+            markPendingRedraw()
+            return false
+        }
+        frameSemaphore.signal()
+        return true
+    }
+
     /// Renders one frame into the current target.
     ///
-    /// A main-actor MTKView adapter supplies `frame`. The detached layer path
-    /// acquires one from `renderSurface`. In both cases snapshot preparation,
-    /// including terminal-lock work, finishes before drawable acquisition.
+    /// A main-actor MTKView adapter supplies `frame`. With no `frame`, the
+    /// renderer acquires one from `renderSurface` itself: only the off-screen
+    /// `TerminalRenderOwner.renderMetalSnapshot` and hosts that own their
+    /// renderer do this. The render loop acquires its drawable outside the
+    /// render domain and calls ``render(acquiredFrame:)``. In all cases
+    /// snapshot preparation, including terminal-lock work, finishes before
+    /// drawable acquisition.
     func render(frame suppliedFrame: MetalDrawableFrame? = nil) {
+        render(from: suppliedFrame.map { .acquired($0) } ?? .surface)
+    }
+
+    /// Renders one frame into a drawable the caller already asked
+    /// ``detachedSurface`` for. A nil frame is an acquisition that failed:
+    /// the frame is skipped and drawn again later, as when the renderer's own
+    /// acquisition fails.
+    ///
+    /// This lets the owner wait for a drawable (`nextDrawable()` blocks up to
+    /// a second when drawables are scarce, as in full screen) before it takes
+    /// the render domain, so nothing else waits for that lock meanwhile.
+    func render(acquiredFrame: MetalDrawableFrame?) {
+        render(from: .acquired(acquiredFrame))
+    }
+
+    private enum FrameSource {
+        /// Acquire from `renderSurface` once the frame is known to draw.
+        case surface
+        /// A frame acquired by the caller; nil when that failed.
+        case acquired(MetalDrawableFrame?)
+    }
+
+    private func render(from source: FrameSource) {
         // Same event as the Core Graphics draw: only one renderer is active at
         // a time, and the report names which. Needed to compare the two paths
         // and to grade io-gaps.md G1.
@@ -1411,7 +1472,11 @@ final class MetalTerminalRenderer {
         }
 #endif
         let drawableInterval = Profiling.begin(.metalDrawable)
-        let drawableFrame = suppliedFrame ?? renderSurface?.acquireDrawableFrame()
+        let drawableFrame: MetalDrawableFrame?
+        switch source {
+        case .surface: drawableFrame = renderSurface?.acquireDrawableFrame()
+        case .acquired(let frame): drawableFrame = frame
+        }
         drawableInterval.end()
 #if canImport(os)
         if MetalTerminalRenderer.profileEnabled {
@@ -1644,9 +1709,18 @@ final class MetalTerminalRenderer {
         if capturesRenderedTexture {
             lastRenderedTexture = drawable.texture
         }
-        commandBuffer.present(drawable)
         bufferPool.commit(commandBuffer: commandBuffer)
-        commandBuffer.commit()
+        if drawableFrame.presentsWithTransaction {
+            // CAMetalLayer.presentsWithTransaction: commit, wait until
+            // scheduled, then present, so the drawable joins the current
+            // Core Animation transaction.
+            commandBuffer.commit()
+            commandBuffer.waitUntilScheduled()
+            drawable.present()
+        } else {
+            commandBuffer.present(drawable)
+            commandBuffer.commit()
+        }
         if waitForCompletionAfterCommit {
             // Testing only: makes the drawable texture readable right after
             // render() returns, so a test can compare what two surfaces
@@ -1765,6 +1839,7 @@ final class MetalTerminalRenderer {
                                        cols: snapshot.cols,
                                        fontName: context.fonts.normal.fontName,
                                        fontSize: Double(context.fonts.normal.pointSize),
+                                       fontCascadeSignature: context.fonts.cascadeSignature,
                                        isAltBuffer: snapshot.isAltBuffer,
                                        kittyStamp: kittyStamp,
                                        bidiHostPolicy: context.bidiHostPolicy,
@@ -1789,6 +1864,9 @@ final class MetalTerminalRenderer {
                 rasterFontRegistry.removeAll()
                 colorCapableRasterFonts.removeAll(keepingCapacity: true)
                 scaledFontCache.removeAll()
+            }
+            if signature.fontCascadeSignature != cacheSignature?.fontCascadeSignature {
+                shaperCache.removeAll()
             }
             if signature.fontSmoothing != cacheSignature?.fontSmoothing {
                 glyphBitmapResultCache.removeAll()
@@ -2769,20 +2847,25 @@ final class MetalTerminalRenderer {
                 maxY: Float(lineOriginPx.y + cellHeightPx))
             for placement in snapshot.kitty.renderSnapshot.placements where !placement.isVirtual {
                 let geometry = placement.geometry
+                let rowEndAdd = geometry.row.addingReportingOverflow(geometry.rows)
+                let rowEnd = rowEndAdd.overflow ? Int.max : rowEndAdd.partialValue
                 guard screenRow >= geometry.row,
-                      screenRow < geometry.row + geometry.rows,
+                      screenRow < rowEnd,
                       let image = snapshot.kitty.renderSnapshot.imagesById[placement.imageId],
                       let texture = kittyTexture(
                         imageId: placement.imageId,
                         renderSnapshot: snapshot.kitty.renderSnapshot) else { continue }
                 let offsetX = CGFloat(placement.pixelOffsetX) / context.imageScale
                 let offsetY = CGFloat(placement.pixelOffsetY) / context.imageScale
-                let rowsBelow = geometry.row + geometry.rows - 1 - screenRow
+                let rowsBelow = rowEnd - 1 - screenRow
                 let rect = CGRect(
                     x: CGFloat(geometry.column) * cellWidth + offsetX,
                     y: lineOrigin.y - CGFloat(rowsBelow) * cellHeight + offsetY,
                     width: max(0, CGFloat(geometry.columns) * cellWidth - offsetX),
                     height: max(0, CGFloat(geometry.rows) * cellHeight - offsetY))
+                guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+                      rect.width.isFinite, rect.height.isFinite,
+                      rect.width > 0, rect.height > 0 else { continue }
                 let source = placement.visibleSource
                 let sourceBottom = image.height - source.y - source.height
                 let uvRect = CGRect(
@@ -2962,7 +3045,8 @@ final class MetalTerminalRenderer {
                 let fallbackTag: UInt64 = attributes[SwiftTermGlyphPolicyKey] != nil
                     ? UInt64(bitPattern: Int64(ObjectIdentifier(runFont).hashValue)) : 0
                 guard let shaped = shaperCache.shape(text: text, font: runFont as CTFont,
-                                                     fallbackTag: fallbackTag) else {
+                                                     fallbackTag: fallbackTag,
+                                                     cascadeSignature: context.fonts.cascadeSignature) else {
                     return
                 }
                 shapedRuns.append(ShapedRun(attributes: attributes,
@@ -3704,7 +3788,7 @@ final class MetalTerminalRenderer {
         }
     }
 
-    private struct ShaperKey: Hashable {
+    struct ShaperKey: Hashable {
         let fontName: String
         let fontSize: CGFloat
         let text: String
@@ -3712,16 +3796,19 @@ final class MetalTerminalRenderer {
         /// size but are different fonts (for example after the host reloads
         /// its font and bumps the provider generation). 0 for ordinary runs.
         let fallbackTag: UInt64
+        /// Distinguishes fonts with the same PostScript name and size that
+        /// carry different cascade lists (`fallbackFonts` or caller cascades).
+        let cascadeSignature: UInt64
     }
 
-    private struct ShaperGlyphRun {
+    struct ShaperGlyphRun {
         let font: CTFont
         let glyphs: [CGGlyph]
         let positions: [CGPoint]
         let stringIndices: [CFIndex]
     }
 
-    private struct ShaperRun {
+    struct ShaperRun {
         let glyphRuns: [ShaperGlyphRun]
         let glyphCount: Int
     }
@@ -3739,7 +3826,7 @@ final class MetalTerminalRenderer {
         let runs: [ShapedRun]
     }
 
-    private final class ShaperCache {
+    final class ShaperCache {
         private let maxEntries: Int
         private var cache: [ShaperKey: ShaperRun] = [:]
         private var order: [ShaperKey] = []
@@ -3748,14 +3835,20 @@ final class MetalTerminalRenderer {
             self.maxEntries = maxEntries
         }
 
-        func shape(text: String, font: CTFont, fallbackTag: UInt64 = 0) -> ShaperRun? {
+        func removeAll() {
+            cache.removeAll(keepingCapacity: true)
+            order.removeAll(keepingCapacity: true)
+        }
+
+        func shape(text: String, font: CTFont, fallbackTag: UInt64 = 0, cascadeSignature: UInt64 = 0) -> ShaperRun? {
             guard !text.isEmpty else {
                 return nil
             }
             let key = ShaperKey(fontName: CTFontCopyPostScriptName(font) as String,
                                 fontSize: CTFontGetSize(font),
                                 text: text,
-                                fallbackTag: fallbackTag)
+                                fallbackTag: fallbackTag,
+                                cascadeSignature: cascadeSignature)
             if let cached = cache[key] {
                 return cached
             }
@@ -4659,8 +4752,10 @@ final class MetalTerminalRenderer {
         let dotLength = max(thickness, patternScale)
 
         func emitSegment(start: CGFloat, end: CGFloat, centerY: CGFloat) {
-            let y0 = centerY - half
-            let y1 = centerY + half
+            emitRect(start: start, end: end, y0: centerY - half, y1: centerY + half)
+        }
+
+        func emitRect(start: CGFloat, end: CGFloat, y0: CGFloat, y1: CGFloat) {
             let rects = transformUnderlineRect(x0: start, x1: end, y0: y0, y1: y1, renderMode: renderMode, pivotY: pivotY)
             if let clipped = self.clipRect(rects.0, rects.1, rects.2, rects.3, clipRect) {
                 output.append(makeColorCell(x0: clipped.0,
@@ -4673,16 +4768,32 @@ final class MetalTerminalRenderer {
 
         switch style {
         case .curly:
+            let span = x1 - x0
+            guard span > 0 else { break }
             let amplitude = max(thickness, patternScale)
             let wavelength = max(thickness * 4, patternScale * 4)
-            let step = max(thickness, patternScale)
-            var x = x0
-            while x < x1 {
-                let phase = Double((x - x0) / wavelength * (CGFloat.pi * 2))
-                let y = baseY + amplitude * CGFloat(sin(phase))
-                let end = min(x + step, x1)
-                emitSegment(start: x, end: end, centerY: y)
-                x = end
+            // Each piece reaches from the previous sample's height to its own, so the
+            // pieces join rather than sit apart at different heights. Spans are one
+            // cell wide: the phase is taken from the line, not the span, so the wave
+            // runs on across cells whatever the cell width. Splitting the span evenly
+            // into pieces at least `step` wide (and at least a pixel tall) avoids a
+            // sub-pixel tail piece that could fall between pixel centres and break
+            // the wave at cell boundaries on fractional scales.
+            let step = max(amplitude / 2, 1)
+            let pad = max(half, 0.5)
+            let pieces = max(1, Int(floor(span / step)))
+            let pieceWidth = span / CGFloat(pieces)
+            func height(_ x: CGFloat) -> CGFloat {
+                baseY + amplitude * CGFloat(sin(Double(x / wavelength * (CGFloat.pi * 2))))
+            }
+            var start = x0
+            var previous = height(x0)
+            for index in 1...pieces {
+                let end = index == pieces ? x1 : x0 + pieceWidth * CGFloat(index)
+                let next = height(end)
+                emitRect(start: start, end: end, y0: min(previous, next) - pad, y1: max(previous, next) + pad)
+                start = end
+                previous = next
             }
         case .dotted, .dashed:
             let segmentLength = style == .dotted ? dotLength : dashLength

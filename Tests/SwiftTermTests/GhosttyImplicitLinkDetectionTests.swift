@@ -202,7 +202,7 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
             ("IPv6 address https://[2001:db8::1]:8080/path", "https://[2001:db8::1]:8080/path"),
             ("IPv6 address https://[2001:db8::1]:8080(foo)", "https://[2001:db8::1]:8080"),
             ("../example.py", "../example.py"),
-            ("../example.py ", "../example.py "),
+            ("../example.py ", "../example.py"),
             ("first time ../example.py contributor ", "../example.py"),
             ("src/config/url.zig", "src/config/url.zig"),
             ("app/folder/file.rb:1", "app/folder/file.rb:1"),
@@ -216,7 +216,7 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
             ("  - shared/src/foo/SomeItem.m:12, shared/src/", "shared/src/foo/SomeItem.m:12"),
             ("foo.local/share", "foo.local/share"),
             ("2024/report.txt", "2024/report.txt"),
-            ("./spaces-end.   ", "./spaces-end.   "),
+            ("./spaces-end.   ", "./spaces-end"),
             ("./space middle", "./space middle")
         ]
 
@@ -244,6 +244,41 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
         }
     }
 
+    // Sentence punctuation after a path is not part of it, matching Ghostty's
+    // `no_trailing_path_punctuation`. The dots of a final `.` or `..` segment stay.
+    @Test func testPathTrailingPunctuationIsExcluded() {
+        let cases: [(String, String)] = [
+            ("The PR description is in /Users/alice/project/pr.md.", "/Users/alice/project/pr.md"),
+            ("See /etc/hosts.", "/etc/hosts"),
+            ("Wrote ./out/report.pdf.", "./out/report.pdf"),
+            ("Edit src/config/url.zig.", "src/config/url.zig"),
+            ("Loading /usr/share/foo...", "/usr/share/foo"),
+            ("Shift+Cmd+click ~/.config/ghostty/config again.", "~/.config/ghostty/config"),
+            ("Is it in /etc/hosts?", "/etc/hosts"),
+            ("Did you edit src/main.zig?", "src/main.zig"),
+            ("Edit ./config.toml!", "./config.toml"),
+            ("see /etc/hosts; then reload", "/etc/hosts"),
+            ("./foo bar! wow", "./foo bar"),
+            ("cd ../..", "../.."),
+            ("cd ../../..", "../../.."),
+            ("ls /tmp/..", "/tmp/.."),
+            ("ls ~/.", "~/.")
+        ]
+
+        for (input, expected) in cases {
+            assertImplicitMatch(input: input, expected: expected)
+        }
+    }
+
+    // A long run of dots after a path backs off one character at a time;
+    // it must not reintroduce the backtracking fixed for scheme URLs.
+    @Test func testPathWithLongTrailingPunctuation() {
+        let path = "/Users/alice/project/pr.md"
+        let input = path + String(repeating: ".", count: 200)
+
+        assertImplicitMatch(input: input, expected: path)
+    }
+
     @Test func testSchemeURLWithLongTrailingPunctuation() {
         let url = "https://example.com/a/b/c"
         let input = url + String(repeating: ".", count: 20)
@@ -264,7 +299,9 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
             "foo$BAR/baz.txt",
             "foo~/bar.txt",
             "// foo bar",
-            "//foo"
+            "//foo",
+            // A trailing period does not make a bare path dotted.
+            "see foo/bar."
         ]
 
         for input in noMatchCases {
@@ -285,5 +322,33 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
 
         let row2 = terminal.link(at: .buffer(Position(col: 2, row: 2)), mode: .explicitAndImplicit)
         #expect(row2 == input)
+    }
+
+    /// These characters join the letter after them into one `Character`, so
+    /// the URL starts inside the first `Character` of the line.
+    @Test(arguments: ["\u{600}", "\u{6dd}", "\u{d4e}", "\u{110bd}"])
+    func testLookupOfAURLThatStartsInsideACharacter(_ prefix: String) {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 40, rows: 4))
+        terminal.feed(text: prefix + "https://example.com")
+
+        let firstCell = terminal.link(at: .buffer(Position(col: 0, row: 0)), mode: .explicitAndImplicit)
+        #expect(firstCell == "https://example.com")
+
+        let interior = terminal.link(at: .buffer(Position(col: 5, row: 0)), mode: .explicitAndImplicit)
+        #expect(interior == "https://example.com")
+
+        let midLine = Terminal(delegate: self, options: TerminalOptions(cols: 40, rows: 4))
+        midLine.feed(text: "foo " + prefix + "https://example.com")
+
+        #expect(midLine.link(at: .buffer(Position(col: 3, row: 0)), mode: .explicitAndImplicit) == nil)
+        #expect(midLine.link(at: .buffer(Position(col: 4, row: 0)), mode: .explicitAndImplicit) == "https://example.com")
+        #expect(midLine.link(at: .buffer(Position(col: 9, row: 0)), mode: .explicitAndImplicit) == "https://example.com")
+    }
+
+    /// A `Prepend` character also joins a following `$` into one `Character`;
+    /// stepping by scalar must still suppress a `$`-prefixed path match.
+    @Test(arguments: ["\u{600}", "\u{6dd}", "\u{d4e}", "\u{110bd}"])
+    func testDollarSuppressionStillAppliesAfterPrependCharacter(_ prefix: String) {
+        assertNoImplicitMatch(input: prefix + "$10/bar.txt")
     }
 }

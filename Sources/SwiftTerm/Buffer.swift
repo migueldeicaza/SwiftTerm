@@ -45,7 +45,21 @@ final class BufferRef {
 public final class Buffer {
     private let _lines: CircularBufferLineList
     /// Identifier space shared by every packed cell in this buffer.
-    let cellArena: CellArena
+    private(set) var cellArena: CellArena
+
+    func collectStyleIdentifiers(into identifiers: inout Set<UInt16>) {
+        for index in 0..<_lines.count {
+            _lines[index].collectStyleIdentifiers(into: &identifiers)
+        }
+    }
+
+    func adoptArena(_ arena: CellArena) {
+        _lines.discardUnusedLines()
+        cellArena = arena
+        for index in 0..<_lines.count {
+            _lines[index].adoptArena(arena)
+        }
+    }
 
     /// The box handed to lines and to the line list so they can reach back here.
     /// Implicitly unwrapped because it can only be built once `self` exists.
@@ -975,6 +989,7 @@ public final class Buffer {
 
     public func clear ()
     {
+        cutCursorLine = nil
         yDisp = 0
         yBase = 0
         xBase = 0
@@ -1049,8 +1064,31 @@ public final class Buffer {
         // width has room for that column, the cursor goes there and the wrap
         // is cancelled; if not, the cursor stays on the last column and the
         // wrap stays pending, as in xterm and Ghostty.
-        let cursorColumns = columnsBeforeCursor
-        let savedColumns = savedPendingWrap ? savedX + 1 : savedX
+        var cursorColumns = columnsBeforeCursor
+        var savedColumns = savedPendingWrap ? savedX + 1 : savedX
+        // Whether the saved cursor is on the cursor's line, taken before any
+        // row change or reflow (they move y and savedY by different amounts).
+        let savedOnCursorLine = savedY == y
+        // This resize cuts or puts back the line (and sets the saved cursor).
+        let changesCut = cols != newCols
+        // Before any line is resized: is the cut-off end of the cursor's
+        // line (see keepCursorLineTail) still good to put back? Its saved
+        // cursor comes back too only if nothing saved the cursor since.
+        // A DECSC since the last resize replaced the saved cursor: the cut
+        // forgets the old one, so that no later resize puts it back and it
+        // no longer keeps the copy alive (see cutsOff).
+        if changesCut, let cut = cutCursorLine, cut.savedColumns != nil,
+           !savedOnCursorLine || cut.savedXAfterCut != savedX
+            || cut.savedPendingWrapAfterCut != savedPendingWrap {
+            cutCursorLine?.savedColumns = nil
+        }
+        let restorable = cols < newCols ? restorableCut () : nil
+        let restoresSaved = restorable.map {
+            savedOnCursorLine && $0.savedColumns != nil
+        } ?? false
+        if cols > newCols, let cut = cutCursorLine, !isUntouched (cut) {
+            cutCursorLine = nil
+        }
         marginLeft = 0
         marginRight = newCols - 1
         let newMaxLength = getCorrectBufferLength(newRows)
@@ -1061,14 +1099,16 @@ public final class Buffer {
             // Deal with columns increasing (reducing needs to happen after reflow)
             
             if cols < newCols {
-                // Iterate only the lines that exist: touching every capacity slot
-                // materializes a BufferLine per empty slot (the CircularList subscript
-                // calls makeEmpty), making resize O(scrollback capacity). Empty slots
-                // are created on demand at the buffer's current cols, so they never
-                // need resizing here.
-                for i in 0..<lines.count {
-                    lines[i].resize(cols: newCols,
-                                    fill: defaultBlank)
+                // Widen every line the ring holds, not only the counted ones:
+                // a row below `lines.count` that a program wrote to was created
+                // at the width of that time and is not counted, and a later
+                // print into it at the new width ran past its cells (a trap in
+                // insertAsciiRun). Empty slots stay empty (touching them through
+                // the subscript would create a BufferLine per slot, making
+                // resize O(scrollback capacity)); they are created on demand at
+                // the buffer's current cols.
+                lines.forEachHeldLine { line in
+                    line.resize(cols: newCols, fill: defaultBlank)
                 }
 
             }
@@ -1145,16 +1185,41 @@ public final class Buffer {
         
         if isReflowEnabled {
             reflow (newCols, newRows)
-            // Trim the end of the line off if cols shrunk
+            // The cursor's line isn't reflowed (the program redraws it): if the
+            // trim below cuts its end off, the end is kept, to be put back if
+            // the terminal widens again before anything writes to that line.
             if cols > newCols {
+                keepCursorLineTail (newCols: newCols, cursorColumns: cursorColumns,
+                                    savedColumns: savedOnCursorLine ? savedColumns : nil)
+                // Trim the end of the line off if cols shrunk
                 // lines.count, not lines.maxLength (see the widen loop above).
                 for i in 0..<lines.count {
                     lines[i].resize(cols: newCols,
                                     fill: defaultBlank)
                 }
+                // From here on, any write to the line drops what was kept.
+                if let line = cutCursorLine?.line {
+                    cutCursorLine?.generation = line.generation
+                }
+            } else if cols < newCols, let cut = restorable {
+                cursorColumns = restoreCursorLineTail (cut, newCols: newCols)
+                if restoresSaved, let saved = cut.savedColumns {
+                    savedColumns = saved
+                }
             }
         }
         
+        // A row created while this method ran (reflow reads rows through the
+        // subscript, which fills an empty slot) took the old `cols`, which
+        // changes only below. Bring those to the new width as well.
+        if cols < newCols {
+            lines.forEachHeldLine { line in
+                if line.count < newCols {
+                    line.resize(cols: newCols, fill: defaultBlank)
+                }
+            }
+        }
+
         // DEBUG: Post-condition
         if lines.count > 0 {
             // lines.count, not lines.maxLength: checking every capacity slot would
@@ -1177,13 +1242,165 @@ public final class Buffer {
             pendingWrap = cursorColumns >= newCols
             savedX = min (savedColumns, newCols - 1)
             savedPendingWrap = savedColumns >= newCols
+            // A later DECSC changes these: then the saved cursor isn't put back.
+            if changesCut {
+                cutCursorLine?.savedXAfterCut = savedX
+                cutCursorLine?.savedPendingWrapAfterCut = savedPendingWrap
+            }
         }
     }
     
+    /// The end of the cursor's line that a narrowing cut off, kept to put
+    /// back if the terminal widens again before anything writes to the line.
+    ///
+    /// Set when the copy is made (`keepCursorLineTail`): `line`, `recycled`,
+    /// `full`, `fullLength`, `marks`, `cursorColumns` and `savedColumns`.
+    /// Set by each resize that changes the columns: `width` and `copied`
+    /// (in `keepCursorLineTail` and `restoreCursorLineTail`), `generation`
+    /// (after the trim or the restore, so that only later writes move it),
+    /// and `savedXAfterCut` / `savedPendingWrapAfterCut` (at the end of
+    /// `resize`, so that a later DECSC can be seen).
+    private struct CutCursorLine {
+        /// The line, and which use of it (lines are recycled).
+        let line: BufferLine
+        let recycled: UInt64
+        /// The line's change counter after the last resize.
+        var generation: UInt64
+        /// The buffer width now: the cursor was clamped to it.
+        var width: Int
+        /// The columns of `line` that hold the cells of `full`: the rest
+        /// comes from `full` when there is space again.
+        var copied: Int
+        /// A copy of the line before the cut, without images.
+        let full: BufferLine
+        /// The columns of `full` to put back: the cells with text, and also
+        /// blank cells with a colour (an erase with a background colour).
+        let fullLength: Int
+        /// Its OSC 133 marks before the cut (the trim clamps them to the cut).
+        let marks: [SemanticMark]
+        /// The cursor (and saved cursor, if on the line) before the cut.
+        let cursorColumns: Int
+        /// Set to nil by a resize after a DECSC replaced the saved cursor.
+        var savedColumns: Int?
+        /// The saved cursor as the last resize left it.
+        var savedXAfterCut = -1
+        var savedPendingWrapAfterCut = false
+
+        /// True when a width of `cols` cuts something off: cells, the
+        /// cursor or the saved cursor.
+        func cutsOff (_ cols: Int) -> Bool
+        {
+            fullLength > cols || cursorColumns > cols || (savedColumns ?? 0) > cols
+        }
+    }
+    private var cutCursorLine: CutCursorLine? = nil
+
+    /// Nothing wrote to the cut line since (its counter, recorded after the
+    /// cut, is the same; the line wasn't recycled for another), the cursor
+    /// is on it where the cut left it (pending wrap included), and the line
+    /// after it isn't a continuation of it.
+    ///
+    /// The cursor is not followed between resizes: a cursor that goes to a
+    /// different line and comes back to the same place, with no write, does
+    /// not drop the copy.
+    private func isUntouched (_ cut: CutCursorLine) -> Bool
+    {
+        let index = yBase + y
+        guard index >= 0, index < lines.count, lines [index] === cut.line,
+              cut.line.recycleGeneration == cut.recycled, cut.line.generation == cut.generation,
+              columnsBeforeCursor == min (cut.cursorColumns, cut.width) else {
+            return false
+        }
+        return index + 1 >= lines.count || !lines [index + 1].isWrapped
+    }
+
+    private func restorableCut () -> CutCursorLine?
+    {
+        guard let cut = cutCursorLine else {
+            return nil
+        }
+        guard isUntouched (cut) else {
+            cutCursorLine = nil
+            return nil
+        }
+        return cut
+    }
+
+    /// The columns of `line` up to its last cell that is not the default
+    /// blank: text, and also blank cells with a colour.
+    private static func paintedLength (_ line: BufferLine) -> Int
+    {
+        let blank = PackedCell ()
+        var end = line.count
+        while end > 0 && line.packedCell (at: end - 1) == blank {
+            end -= 1
+        }
+        return end
+    }
+
+    /// Before a narrowing trims the lines: if the cursor's line (on its own,
+    /// not wrapped) has cells past `newCols`, or the cursor (or the saved
+    /// cursor on that line) is past `newCols`, a copy of the line is kept.
+    /// A program that redraws its line after the resize writes to it, and
+    /// the copy is then dropped. Narrower again with nothing written since:
+    /// the copy already kept still holds the whole line.
+    private func keepCursorLineTail (newCols: Int, cursorColumns: Int, savedColumns: Int?)
+    {
+        if let cut = cutCursorLine {
+            cutCursorLine?.width = min (cut.width, newCols)
+            cutCursorLine?.copied = min (cut.copied, newCols)
+            return
+        }
+        let index = yBase + y
+        guard index >= 0, index < lines.count else {
+            return
+        }
+        let line = lines [index]
+        let next = index + 1 < lines.count ? lines [index + 1] : nil
+        guard !line.isWrapped, next?.isWrapped != true else {
+            return
+        }
+        let length = Buffer.paintedLength (line)
+        guard length > newCols || cursorColumns > newCols || (savedColumns ?? 0) > newCols else {
+            return
+        }
+        // Only the cells are put back: the copy holds no images.
+        let full = BufferLine (from: line)
+        full.images = nil
+        cutCursorLine = CutCursorLine (line: line, recycled: line.recycleGeneration, generation: 0,
+                                       width: newCols, copied: min (length, newCols),
+                                       full: full, fullLength: length,
+                                       marks: line.semanticMarks, cursorColumns: cursorColumns, savedColumns: savedColumns)
+    }
+
+    /// After a widening (its lines already widened): the cut line gets its
+    /// end back, as much as now fits. A wide character that does not fit
+    /// whole stays out. Returns the cursor's columns then.
+    private func restoreCursorLineTail (_ cut: CutCursorLine, newCols: Int) -> Int
+    {
+        var end = min (cut.fullLength, newCols)
+        if end < cut.fullLength && end > cut.copied && cut.full [end - 1].width > 1 {
+            end -= 1
+        }
+        if end > cut.copied {
+            cut.line.copyFrom (cut.full, srcCol: cut.copied, dstCol: cut.copied, len: end - cut.copied)
+        }
+        cut.line.restoreSemanticMarks (cut.marks, width: newCols)
+        if end >= cut.fullLength && !cut.cutsOff (newCols) {
+            cutCursorLine = nil
+        } else {
+            cutCursorLine?.width = newCols
+            cutCursorLine?.copied = max (cut.copied, end)
+            cutCursorLine?.generation = cut.line.generation
+        }
+        return cut.cursorColumns
+    }
+
     /// Removes the scrollback history (the lines above the visible screen)
     /// without touching the visible screen contents or the buffer's capacity
     public func clearScrollback ()
     {
+        cutCursorLine = nil
         guard yBase > 0 else {
             return
         }
@@ -1196,6 +1413,7 @@ public final class Buffer {
 
     public func changeHistorySize (_ newScrollback: Int?)
     {
+        cutCursorLine = nil
         self.scrollback = newScrollback
         self.hasScrollback = newScrollback != nil
         
@@ -2309,4 +2527,8 @@ public final class Buffer {
         }
     }    
 #endif
+
+    /// OSC 22 state is separate for the normal and alternate screens. Keep cold
+    /// state last so it does not move the fields read by the parse/render paths.
+    var mousePointerShapes: [MousePointerShape?] = []
 }

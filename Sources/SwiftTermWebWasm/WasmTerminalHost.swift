@@ -16,6 +16,9 @@ final class WasmTerminalHost: TerminalDelegate {
     /// The mouse mode and Shift capture last queued for JavaScript, or `nil`
     /// when the next change must be sent, such as after a reset.
     var lastMouseModeValues: [UInt32]?
+    /// The OSC 22 pointer shape name last queued for JavaScript, or `nil` when
+    /// the next change must be sent, such as after a reset.
+    var lastMousePointerShapeName: String?
 
     @discardableResult
     func event(_ type: UInt16, _ payload: [UInt8] = []) -> Bool {
@@ -131,5 +134,11 @@ final class WasmTerminalHost: TerminalDelegate {
         let values = [value, source.mouseShiftCapture ? 1 : 0]
         guard values != lastMouseModeValues else { return }
         if words(14, values) { lastMouseModeValues = values }
+    }
+    func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool { true }
+    func mousePointerShapeChanged(source: Terminal) {
+        let name = source.mousePointerShape?.rawValue ?? ""
+        guard name != lastMousePointerShapeName else { return }
+        if event(15, Array(name.utf8)) { lastMousePointerShapeName = name }
     }
 }

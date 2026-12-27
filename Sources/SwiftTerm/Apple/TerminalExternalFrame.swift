@@ -28,6 +28,23 @@ public struct TerminalExternalSelection: Equatable, Sendable {
     }
 }
 
+/// A highlighted link span on one line, using the same line numbering as
+/// `TerminalExternalFrame.topLine`.
+public struct TerminalExternalLinkRange: Equatable, Sendable {
+    /// The line number in the numbering of the frame.
+    public var line: Int
+    /// The half-open logical column range on `line` (the columns in the line's
+    /// cells, not visual columns; convert pointer hits with
+    /// ``TerminalRenderView/logicalColumn(forVisualColumn:row:)``).
+    public var range: Range<Int>
+
+    /// Creates a link highlight span on `line` covering logical columns `range`.
+    public init (line: Int, range: Range<Int>) {
+        self.line = line
+        self.range = range
+    }
+}
+
 /// One slice of an inline image (Sixel or iTerm2 `File=`) on one line, as
 /// `TerminalView` attaches them: the slice is drawn at `column`, from the top
 /// of the row, `width` × `height` points.

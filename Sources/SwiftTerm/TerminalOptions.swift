@@ -116,29 +116,99 @@ public struct KittyGraphicsConfiguration: Sendable, Equatable {
     public var storageLimitBytesPerScreen: UInt32
     /// Local transmission media that the host permits. Direct payloads do not need permission.
     public var localMediaPolicy: LocalMediaPolicy
+    /// Maximum width or height in pixels that SwiftTerm accepts for one Kitty image.
+    ///
+    /// The default is `10_000` pixels (matching Kitty and Ghostty). A value of
+    /// zero rejects all image payloads.
+    public var maximumImageDimension: Int {
+        get { storage?.maximumImageDimension ?? Self.defaultMaximumImageDimension }
+        set { updateStorage(maximumImageDimension: max(0, newValue)) }
+    }
+    /// Maximum raw or decoded byte size that SwiftTerm accepts for one Kitty image.
+    ///
+    /// The default is `400 MiB` (`400 * 1024 * 1024`, matching Kitty and Ghostty).
+    /// A value of zero rejects all image payloads.
+    public var maximumImageBytes: Int {
+        get { storage?.maximumImageBytes ?? Self.defaultMaximumImageBytes }
+        set { updateStorage(maximumImageBytes: max(0, newValue)) }
+    }
+    /// Maximum grid columns or rows that SwiftTerm accepts for one Kitty
+    /// placement (`c=` or `r=`).
+    ///
+    /// The default is `4_096` cells. Desktop hosts can raise this limit for
+    /// larger placement spans. A value of zero rejects all placements.
+    public var maximumPlacementCells: Int {
+        get { storage?.maximumPlacementCells ?? Self.defaultMaximumPlacementCells }
+        set { updateStorage(maximumPlacementCells: max(0, newValue)) }
+    }
     /// A trusted directory for `t=t` temporary files.
     ///
-    /// Temporary-file transmission is rejected when this value is `nil`.
+    /// SwiftTerm rejects temporary-file transmission when this value is `nil`.
     public var trustedTemporaryDirectory: TerminalTemporaryDirectory? {
-        get { trustedTemporaryDirectoryBox?.value }
-        set { trustedTemporaryDirectoryBox = newValue.map(TemporaryDirectoryBox.init) }
+        get { storage?.trustedTemporaryDirectory }
+        set { updateStorage(trustedTemporaryDirectory: .some(newValue)) }
     }
 
-    /// `URL` is a resilient Foundation type, so its size is known only at run
-    /// time. Stored inline, it gives this struct, `TerminalOptions`, and
-    /// `Terminal` a run-time layout, and each `Terminal` field read after
-    /// `_options` must first load its offset. A reference has a fixed size.
-    private var trustedTemporaryDirectoryBox: TemporaryDirectoryBox?
+    private static let defaultMaximumImageDimension = 10_000
+    private static let defaultMaximumImageBytes = 400 * 1024 * 1024
+    private static let defaultMaximumPlacementCells = 4_096
 
-    private final class TemporaryDirectoryBox: Sendable {
-        let value: TerminalTemporaryDirectory
-        init(_ value: TerminalTemporaryDirectory) { self.value = value }
+    /// `URL` is a resilient Foundation type, so its size is known only at run
+    /// time. Boxing `trustedTemporaryDirectory` and the cold Kitty limits in a
+    /// single reference keeps `TerminalOptions` small and gives `Terminal` a
+    /// fixed layout before its hot fields. `nil` represents all defaults.
+    private var storage: Storage?
+
+    private final class Storage: Sendable {
+        let trustedTemporaryDirectory: TerminalTemporaryDirectory?
+        let maximumImageDimension: Int
+        let maximumImageBytes: Int
+        let maximumPlacementCells: Int
+
+        init(
+            trustedTemporaryDirectory: TerminalTemporaryDirectory?,
+            maximumImageDimension: Int,
+            maximumImageBytes: Int,
+            maximumPlacementCells: Int
+        ) {
+            self.trustedTemporaryDirectory = trustedTemporaryDirectory
+            self.maximumImageDimension = maximumImageDimension
+            self.maximumImageBytes = maximumImageBytes
+            self.maximumPlacementCells = maximumPlacementCells
+        }
+    }
+
+    private mutating func updateStorage(
+        trustedTemporaryDirectory: TerminalTemporaryDirectory?? = nil,
+        maximumImageDimension: Int? = nil,
+        maximumImageBytes: Int? = nil,
+        maximumPlacementCells: Int? = nil
+    ) {
+        let dir = trustedTemporaryDirectory ?? self.trustedTemporaryDirectory
+        let dim = maximumImageDimension ?? self.maximumImageDimension
+        let bytes = maximumImageBytes ?? self.maximumImageBytes
+        let cells = maximumPlacementCells ?? self.maximumPlacementCells
+        if dir == nil
+            && dim == Self.defaultMaximumImageDimension
+            && bytes == Self.defaultMaximumImageBytes
+            && cells == Self.defaultMaximumPlacementCells {
+            storage = nil
+        } else {
+            storage = Storage(
+                trustedTemporaryDirectory: dir,
+                maximumImageDimension: dim,
+                maximumImageBytes: bytes,
+                maximumPlacementCells: cells)
+        }
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.storageLimitBytesPerScreen == rhs.storageLimitBytesPerScreen
             && lhs.localMediaPolicy == rhs.localMediaPolicy
             && lhs.trustedTemporaryDirectory == rhs.trustedTemporaryDirectory
+            && lhs.maximumImageDimension == rhs.maximumImageDimension
+            && lhs.maximumImageBytes == rhs.maximumImageBytes
+            && lhs.maximumPlacementCells == rhs.maximumPlacementCells
     }
 
     /// Creates a Kitty graphics configuration.
@@ -149,14 +219,200 @@ public struct KittyGraphicsConfiguration: Sendable, Equatable {
     ///   - localMediaPolicy: The local transmission media to accept.
     ///   - trustedTemporaryDirectory: The directory for temporary-file
     ///     transmission.
+    ///   - maximumImageDimension: Maximum width or height in pixels per image.
+    ///   - maximumImageBytes: Maximum raw or decoded byte size per image.
+    ///   - maximumPlacementCells: Maximum grid columns or rows per placement.
     public init(
         storageLimitBytesPerScreen: UInt32 = 10_000_000,
         localMediaPolicy: LocalMediaPolicy = [],
-        trustedTemporaryDirectory: TerminalTemporaryDirectory? = nil
+        trustedTemporaryDirectory: TerminalTemporaryDirectory? = nil,
+        maximumImageDimension: Int = 10_000,
+        maximumImageBytes: Int = 400 * 1024 * 1024,
+        maximumPlacementCells: Int = 4_096
     ) {
         self.storageLimitBytesPerScreen = storageLimitBytesPerScreen
         self.localMediaPolicy = localMediaPolicy
-        self.trustedTemporaryDirectory = trustedTemporaryDirectory
+        let dim = max(0, maximumImageDimension)
+        let bytes = max(0, maximumImageBytes)
+        let cells = max(0, maximumPlacementCells)
+        if trustedTemporaryDirectory == nil
+            && dim == Self.defaultMaximumImageDimension
+            && bytes == Self.defaultMaximumImageBytes
+            && cells == Self.defaultMaximumPlacementCells {
+            self.storage = nil
+        } else {
+            self.storage = Storage(
+                trustedTemporaryDirectory: trustedTemporaryDirectory,
+                maximumImageDimension: dim,
+                maximumImageBytes: bytes,
+                maximumPlacementCells: cells)
+        }
+    }
+}
+
+/// Configuration for inline image decoding and rendering (OSC 1337
+/// `File=inline=1` and Sixel display bounds).
+///
+/// The defaults protect embedded terminals from pixel-bomb and stripe-allocation
+/// denial of service. Desktop apps can raise these limits to match their memory
+/// budget.
+public struct InlineImageConfiguration: Sendable, Equatable {
+    /// Maximum source image width or height in pixels before decoding.
+    /// A value of zero disables OSC 1337 inline image decoding.
+    public var maximumPixelDimension: Int {
+        get { storage?.maximumPixelDimension ?? Self.defaultMaximumPixelDimension }
+        set { updateStorage(maximumPixelDimension: max(0, newValue)) }
+    }
+    /// Maximum estimated byte budget for one decoded inline image buffer, based
+    /// on its pixel dimensions, color model, channel depth, and floating-point
+    /// sample flag (at least `4` bytes per pixel). This limit bounds one decoded
+    /// bitmap; peak memory during decode, resampling, and rasterization can
+    /// reach about 3x this value.
+    /// The default is `64 MiB` (`16_777_216` 8-bit RGBA pixels). A value of
+    /// zero disables OSC 1337 inline image decoding.
+    public var maximumDecodedBytes: Int {
+        get { storage?.maximumDecodedBytes ?? Self.defaultMaximumDecodedBytes }
+        set { updateStorage(maximumDecodedBytes: max(0, newValue)) }
+    }
+    /// Maximum rendered width or height in points. This limit also caps explicit
+    /// `Npx` requests. The default is `4_096` points.
+    public var maximumDisplayDimension: Int {
+        get { storage?.maximumDisplayDimension ?? Self.defaultMaximumDisplayDimension }
+        set { updateStorage(maximumDisplayDimension: max(0, newValue)) }
+    }
+    /// Maximum terminal rows (stripes) that one inline image can span in the
+    /// buffer. `insertImage` scales taller images down to fit this limit.
+    /// The default is `512` rows.
+    public var maximumDisplayRows: Int {
+        get { storage?.maximumDisplayRows ?? Self.defaultMaximumDisplayRows }
+        set { updateStorage(maximumDisplayRows: max(0, newValue)) }
+    }
+    /// Maximum explicit column or row count that OSC 1337 accepts in cell-unit
+    /// size requests. The default is `200` cells.
+    public var maximumExplicitColumns: Int {
+        get { storage?.maximumExplicitColumns ?? Self.defaultMaximumExplicitColumns }
+        set { updateStorage(maximumExplicitColumns: max(0, newValue)) }
+    }
+    /// Downsamples JPEG and HEIC/HEIF inline images whose estimated decoded
+    /// byte size exceeds `maximumDecodedBytes` (up to `4x` the budget, capped
+    /// at 400 MiB) when their source dimensions stay within
+    /// `maximumPixelDimension`. The decoder picks a 1/2, 1/4, or 1/8 size step
+    /// that fits the single-buffer budget so ImageIO avoids a full-resolution
+    /// decode. Non-subsampled formats such as PNG always obey
+    /// `maximumDecodedBytes`. The default is `true`.
+    public var downsampleOversizedImages: Bool {
+        get { storage?.downsampleOversizedImages ?? Self.defaultDownsampleOversizedImages }
+        set { updateStorage(downsampleOversizedImages: newValue) }
+    }
+
+    private static let defaultMaximumPixelDimension = 10_000
+    private static let defaultMaximumDecodedBytes = 64 * 1024 * 1024
+    private static let defaultMaximumDisplayDimension = 4_096
+    private static let defaultMaximumDisplayRows = 512
+    private static let defaultMaximumExplicitColumns = 200
+    private static let defaultDownsampleOversizedImages = true
+
+    /// Boxes the cold limits behind a single pointer so `TerminalOptions` stays
+    /// compact before `Terminal`'s hot fields. `nil` represents all defaults.
+    private var storage: Storage?
+
+    private final class Storage: Sendable {
+        let maximumPixelDimension: Int
+        let maximumDecodedBytes: Int
+        let maximumDisplayDimension: Int
+        let maximumDisplayRows: Int
+        let maximumExplicitColumns: Int
+        let downsampleOversizedImages: Bool
+
+        init(
+            maximumPixelDimension: Int,
+            maximumDecodedBytes: Int,
+            maximumDisplayDimension: Int,
+            maximumDisplayRows: Int,
+            maximumExplicitColumns: Int,
+            downsampleOversizedImages: Bool
+        ) {
+            self.maximumPixelDimension = maximumPixelDimension
+            self.maximumDecodedBytes = maximumDecodedBytes
+            self.maximumDisplayDimension = maximumDisplayDimension
+            self.maximumDisplayRows = maximumDisplayRows
+            self.maximumExplicitColumns = maximumExplicitColumns
+            self.downsampleOversizedImages = downsampleOversizedImages
+        }
+    }
+
+    private mutating func updateStorage(
+        maximumPixelDimension: Int? = nil,
+        maximumDecodedBytes: Int? = nil,
+        maximumDisplayDimension: Int? = nil,
+        maximumDisplayRows: Int? = nil,
+        maximumExplicitColumns: Int? = nil,
+        downsampleOversizedImages: Bool? = nil
+    ) {
+        let pixelDim = maximumPixelDimension ?? self.maximumPixelDimension
+        let decodedBytes = maximumDecodedBytes ?? self.maximumDecodedBytes
+        let displayDim = maximumDisplayDimension ?? self.maximumDisplayDimension
+        let displayRows = maximumDisplayRows ?? self.maximumDisplayRows
+        let explicitCols = maximumExplicitColumns ?? self.maximumExplicitColumns
+        let downsample = downsampleOversizedImages ?? self.downsampleOversizedImages
+        if pixelDim == Self.defaultMaximumPixelDimension
+            && decodedBytes == Self.defaultMaximumDecodedBytes
+            && displayDim == Self.defaultMaximumDisplayDimension
+            && displayRows == Self.defaultMaximumDisplayRows
+            && explicitCols == Self.defaultMaximumExplicitColumns
+            && downsample == Self.defaultDownsampleOversizedImages {
+            storage = nil
+        } else {
+            storage = Storage(
+                maximumPixelDimension: pixelDim,
+                maximumDecodedBytes: decodedBytes,
+                maximumDisplayDimension: displayDim,
+                maximumDisplayRows: displayRows,
+                maximumExplicitColumns: explicitCols,
+                downsampleOversizedImages: downsample)
+        }
+    }
+
+    public static let `default` = InlineImageConfiguration()
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.maximumPixelDimension == rhs.maximumPixelDimension
+            && lhs.maximumDecodedBytes == rhs.maximumDecodedBytes
+            && lhs.maximumDisplayDimension == rhs.maximumDisplayDimension
+            && lhs.maximumDisplayRows == rhs.maximumDisplayRows
+            && lhs.maximumExplicitColumns == rhs.maximumExplicitColumns
+            && lhs.downsampleOversizedImages == rhs.downsampleOversizedImages
+    }
+
+    public init(
+        maximumPixelDimension: Int = 10_000,
+        maximumDecodedBytes: Int = 64 * 1024 * 1024,
+        maximumDisplayDimension: Int = 4_096,
+        maximumDisplayRows: Int = 512,
+        maximumExplicitColumns: Int = 200,
+        downsampleOversizedImages: Bool = true
+    ) {
+        let pixelDim = max(0, maximumPixelDimension)
+        let decodedBytes = max(0, maximumDecodedBytes)
+        let displayDim = max(0, maximumDisplayDimension)
+        let displayRows = max(0, maximumDisplayRows)
+        let explicitCols = max(0, maximumExplicitColumns)
+        if pixelDim == Self.defaultMaximumPixelDimension
+            && decodedBytes == Self.defaultMaximumDecodedBytes
+            && displayDim == Self.defaultMaximumDisplayDimension
+            && displayRows == Self.defaultMaximumDisplayRows
+            && explicitCols == Self.defaultMaximumExplicitColumns
+            && downsampleOversizedImages == Self.defaultDownsampleOversizedImages {
+            self.storage = nil
+        } else {
+            self.storage = Storage(
+                maximumPixelDimension: pixelDim,
+                maximumDecodedBytes: decodedBytes,
+                maximumDisplayDimension: displayDim,
+                maximumDisplayRows: displayRows,
+                maximumExplicitColumns: explicitCols,
+                downsampleOversizedImages: downsampleOversizedImages)
+        }
     }
 }
 
@@ -182,6 +438,8 @@ public struct TerminalOptions: Sendable {
     public var enableSixelReported:Bool
     /// Kitty graphics protocol policy and per-screen storage limit.
     public var kittyGraphics: KittyGraphicsConfiguration
+    /// Inline image decoding and display limits (OSC 1337 and Sixel rendering).
+    public var inlineImages: InlineImageConfiguration
     /// Strategy used to derive the 256-color palette from the base 16 colors.
     public var ansi256PaletteStrategy: Ansi256PaletteStrategy
     /// Width for individual Regional Indicator symbols. `.wide` (default) preserves existing
@@ -236,18 +494,18 @@ public struct TerminalOptions: Sendable {
     /// Maximum representations in one Kitty clipboard write transaction.
     /// Exceeding it answers `EFBIG` and discards the transaction. The floor is 1.
     public var kittyClipboardMaximumRepresentations: Int {
-        get { max(1, storedKittyClipboardMaximumRepresentations) }
-        set { storedKittyClipboardMaximumRepresentations = newValue }
+        get { max(1, Int(storedKittyClipboardMaximumRepresentations)) }
+        set { storedKittyClipboardMaximumRepresentations = Int32(clamping: newValue) }
     }
     /// Maximum aliases in one Kitty clipboard write transaction.
     /// Exceeding it answers `EFBIG` and discards the transaction. The floor is 0.
     public var kittyClipboardMaximumAliases: Int {
-        get { max(0, storedKittyClipboardMaximumAliases) }
-        set { storedKittyClipboardMaximumAliases = newValue }
+        get { max(0, Int(storedKittyClipboardMaximumAliases)) }
+        set { storedKittyClipboardMaximumAliases = Int32(clamping: newValue) }
     }
     private var storedKittyClipboardWriteLimitBytes: Int
-    private var storedKittyClipboardMaximumRepresentations: Int
-    private var storedKittyClipboardMaximumAliases: Int
+    private var storedKittyClipboardMaximumRepresentations: Int32
+    private var storedKittyClipboardMaximumAliases: Int32
 
     /// Default options
     public static let `default` = TerminalOptions.init(cols: 80,
@@ -260,6 +518,7 @@ public struct TerminalOptions: Sendable {
                                                        tabStopWidth: 8,
                                                        enableSixelReported: true,
                                                        kittyGraphics: KittyGraphicsConfiguration(),
+                                                       inlineImages: InlineImageConfiguration(),
                                                        ansi256PaletteStrategy: .base16Lab,
                                                        regionalIndicatorWidth: .wide,
                                                        initialBidiState: .default,
@@ -284,7 +543,7 @@ public struct TerminalOptions: Sendable {
     public static let minimumKittyClipboardWriteLimitBytes = 64 * 1024 * 1024
 
   public init(cols: Int = Self.default.cols, rows: Int = Self.default.rows, convertEol: Bool = Self.default.convertEol, termName: String = Self.default.termName, cursorStyle: CursorStyle = Self.default.cursorStyle, screenReaderMode: Bool = Self.default.screenReaderMode, scrollback: Int = Self.default.scrollback, tabStopWidth: Int = Self.default.tabStopWidth,
-              enableSixelReported: Bool = Self.default.enableSixelReported, kittyGraphics: KittyGraphicsConfiguration = Self.default.kittyGraphics, ansi256PaletteStrategy: Ansi256PaletteStrategy = Self.default.ansi256PaletteStrategy,
+              enableSixelReported: Bool = Self.default.enableSixelReported, kittyGraphics: KittyGraphicsConfiguration = Self.default.kittyGraphics, inlineImages: InlineImageConfiguration = Self.default.inlineImages, ansi256PaletteStrategy: Ansi256PaletteStrategy = Self.default.ansi256PaletteStrategy,
               regionalIndicatorWidth: RegionalIndicatorWidth = Self.default.regionalIndicatorWidth,
               initialBidiState: BidiPresentationState = Self.default.initialBidiState,
               maximumBidiParagraphRows: Int = Self.default.maximumBidiParagraphRows,
@@ -307,6 +566,7 @@ public struct TerminalOptions: Sendable {
         self.tabStopWidth = tabStopWidth
         self.enableSixelReported = enableSixelReported
         self.kittyGraphics = kittyGraphics
+        self.inlineImages = inlineImages
         self.ansi256PaletteStrategy = ansi256PaletteStrategy
         self.regionalIndicatorWidth = regionalIndicatorWidth
         self.initialBidiState = initialBidiState
@@ -319,8 +579,8 @@ public struct TerminalOptions: Sendable {
         self.kittyClipboardPolicy = kittyClipboardPolicy
         // The accessors apply the floors, so one rule covers init and assignment.
         self.storedKittyClipboardWriteLimitBytes = kittyClipboardWriteLimitBytes
-        self.storedKittyClipboardMaximumRepresentations = kittyClipboardMaximumRepresentations
-        self.storedKittyClipboardMaximumAliases = kittyClipboardMaximumAliases
+        self.storedKittyClipboardMaximumRepresentations = Int32(clamping: kittyClipboardMaximumRepresentations)
+        self.storedKittyClipboardMaximumAliases = Int32(clamping: kittyClipboardMaximumAliases)
     }
 }
 

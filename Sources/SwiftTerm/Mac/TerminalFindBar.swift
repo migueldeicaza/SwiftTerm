@@ -43,6 +43,19 @@ public enum TerminalFindStatus: Equatable {
 /// its `translatesAutoresizingMaskIntoConstraints` while it shows it. Give
 /// the view its size with constraints or an intrinsic content size; a view
 /// that only has a frame keeps that frame's size.
+///
+/// The terminal does not set the pointer over the view. Controls such as
+/// buttons do not set a pointer of their own, so the pointer keeps the
+/// I-beam it had over the terminal text. To show the arrow over the view,
+/// add a cursor rect in `resetCursorRects()`:
+///
+/// ```swift
+/// override func resetCursorRects() {
+///     addCursorRect(bounds, cursor: .arrow)
+/// }
+/// ```
+///
+/// A text field inside the view keeps the I-beam over its text.
 @MainActor
 public protocol TerminalFindBar: NSView {
     /// The terminal sets this; hold it weakly.

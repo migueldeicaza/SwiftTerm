@@ -57,6 +57,7 @@ testing, and screen-scraping terminal output.
 ### Features
 
 - Unicode rendering including Emoji, combining characters, and grapheme clusters
+- Ordered user-configured fallback fonts across normal, bold, italic, and bold-italic faces on Apple views (``TerminalView/fallbackFonts`` and ``TerminalRenderView/fallbackFonts``) — see <doc:Customization>
 - Bidirectional text (Arabic, Hebrew) following the [terminal-wg BiDi recommendation](https://terminal-wg.pages.freedesktop.org/bidi/), with Arabic contextual shaping — see <doc:BiDi>
 - Colors: ANSI, 256-color, and TrueColor
 - Text attributes: bold, italic, underline, strikethrough, dim/faint, blink, inverse

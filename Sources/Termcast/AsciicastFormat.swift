@@ -4,10 +4,39 @@ struct AsciicastHeader: Codable {
     let version: Int
     let width: Int
     let height: Int
-    let timestamp: TimeInterval
+    let timestamp: TimeInterval?
     let command: String?
     let title: String?
     let env: [String: String]?
+}
+
+extension AsciicastHeader {
+    private enum V3Keys: CodingKey {
+        case term
+    }
+
+    private struct Term: Decodable {
+        let cols: Int
+        let rows: Int
+    }
+
+    // asciicast v3 keeps the terminal size in "term" as "cols" and "rows".
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(Int.self, forKey: .version)
+        if version >= 3 {
+            let term = try decoder.container(keyedBy: V3Keys.self).decode(Term.self, forKey: .term)
+            width = term.cols
+            height = term.rows
+        } else {
+            width = try container.decode(Int.self, forKey: .width)
+            height = try container.decode(Int.self, forKey: .height)
+        }
+        timestamp = try container.decodeIfPresent(TimeInterval.self, forKey: .timestamp)
+        command = try container.decodeIfPresent(String.self, forKey: .command)
+        title = try container.decodeIfPresent(String.self, forKey: .title)
+        env = try container.decodeIfPresent([String: String].self, forKey: .env)
+    }
 }
 
 enum AsciicastEventType: String, Codable {
@@ -15,6 +44,7 @@ enum AsciicastEventType: String, Codable {
     case input = "i"
     case resize = "r"
     case marker = "m"
+    case exit = "x"
 }
 
 struct AsciicastEvent: Codable {

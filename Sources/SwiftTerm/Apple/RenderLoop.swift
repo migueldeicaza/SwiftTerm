@@ -53,6 +53,7 @@ final class RenderLoop: Sendable {
     private struct ControlState {
         var pending = false
         var stopped = false
+        var paused = false
         var thread: Thread?
         var counters = RenderLoopCounters()
     }
@@ -103,7 +104,7 @@ final class RenderLoop: Sendable {
             if wasPending {
                 state.counters.coalesced += 1
             }
-            return !wasPending
+            return !wasPending && !state.paused
         }
 
         // Only the transition from clean to pending posts, so the semaphore
@@ -138,6 +139,39 @@ final class RenderLoop: Sendable {
         control.withLock { $0.thread = nil }
     }
 
+    /// Holds frames back until ``resume()`` and waits for any frame in flight
+    /// to finish. A signal while paused is kept and drawn on resume.
+    ///
+    /// iOS terminates an app that submits GPU work in the background, so the
+    /// view pauses the loop before its background notification returns.
+    /// Must not be called on the render thread or while holding the terminal
+    /// lock — see ``frameLock``.
+    func pause () {
+        let shouldWait = control.withLock { state -> Bool in
+            state.paused = true
+            return !state.stopped && state.thread != nil
+        }
+        guard shouldWait else { return }
+        frameLock.lock()
+        frameLock.unlock()
+    }
+
+    /// Lets frames through again, drawing one if a signal arrived while paused.
+    func resume () {
+        let shouldWake = control.withLock { state -> Bool in
+            guard state.paused else { return false }
+            state.paused = false
+            return state.pending && !state.stopped
+        }
+        if shouldWake {
+            semaphore.signal()
+        }
+    }
+
+    var isPaused: Bool {
+        control.withLock { $0.paused }
+    }
+
     var isRunning: Bool {
         control.withLock { $0.thread != nil && !$0.stopped }
     }
@@ -150,6 +184,8 @@ final class RenderLoop: Sendable {
         control.withLock { $0.counters = RenderLoopCounters() }
     }
 
+    private enum Step { case render, skip, stop }
+
     private static func run (
         control: Locked<ControlState>,
         semaphore: DispatchSemaphore,
@@ -159,21 +195,35 @@ final class RenderLoop: Sendable {
         while true {
             semaphore.wait()
 
-            let shouldRender = control.withLock { state in
-                guard !state.stopped else { return false }
+            let step = control.withLock { state -> Step in
+                guard !state.stopped else { return .stop }
+                guard !state.paused else { return .skip }
+                // `resume()` can post a wake that a frame already covered.
+                guard state.pending else { return .skip }
                 // Cleared before the frame, not after: a change arriving while
                 // this frame is being drawn must schedule the next one.
                 state.pending = false
-                state.counters.frames += 1
-                return true
+                return .render
             }
-            guard shouldRender else { return }
+            if step == .stop { return }
+            if step == .skip { continue }
 
             frameLock.lock()
-            let shouldStop = control.withLock { $0.stopped }
-            if shouldStop {
+            // `pause()` can land between the check above and this lock; it
+            // then waits on this lock, so the frame must not start.
+            let recheck = control.withLock { state -> Step in
+                if state.stopped { return .stop }
+                if state.paused {
+                    state.pending = true
+                    return .skip
+                }
+                state.counters.frames += 1
+                return .render
+            }
+            if recheck != .render {
                 frameLock.unlock()
-                return
+                if recheck == .stop { return }
+                continue
             }
             autoreleasepool {
                 onRender()

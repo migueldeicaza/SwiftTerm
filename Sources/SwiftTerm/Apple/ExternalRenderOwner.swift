@@ -141,7 +141,9 @@ extension FrameViewState {
     /// The view state of a `TerminalRenderView`, on macOS or iOS.
     @MainActor
     init (renderView view: TerminalRenderView) {
-        linkHighlightRange = nil
+        linkHighlightRange = view.linkHighlightRanges.flatMap { ranges in
+            ranges.isEmpty ? nil : ranges.map { Terminal.LinkMatch.RowRange(row: $0.line, range: $0.range) }
+        }
         linkHighlightMode = .hover
         commandActive = false
         textBlinkVisible = true

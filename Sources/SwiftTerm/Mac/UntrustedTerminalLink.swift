@@ -36,6 +36,7 @@ struct UntrustedTerminalLink: Equatable {
         case invalidWebURL
         case inaccessibleFile
         case unsafeFile
+        case blockedByHost
 
         var message: String {
             switch self {
@@ -49,6 +50,8 @@ struct UntrustedTerminalLink: Equatable {
                 return "The local target does not exist or is not a regular file or directory."
             case .unsafeFile:
                 return "This local target can run code."
+            case .blockedByHost:
+                return "The application does not open this target."
             }
         }
     }
@@ -60,12 +63,27 @@ struct UntrustedTerminalLink: Equatable {
     }
 
     let string: String
+    /// True when the host's `resolveLocalLink` blocked this link. Then the
+    /// link is denied, and the preview shows it as the output has it.
+    let isBlockedByHost: Bool
 
-    init(_ string: String) {
+    init(_ string: String, isBlockedByHost: Bool = false) {
         self.string = string
+        self.isBlockedByHost = isBlockedByHost
+    }
+
+    /// Path candidates use the default policy's scheme rules: "Makefile:12" and
+    /// "main.swift:12" can be resolved as files; "tel:5551234" stays a URL.
+    var canResolveAsLocalPath: Bool {
+        guard !string.isEmpty, !Self.containsUnsafeCharacters(string) else { return false }
+        return !TerminalView.hasURLScheme(string)
     }
 
     var decision: Decision {
+        isBlockedByHost ? .deny(.blockedByHost) : baseDecision
+    }
+
+    private var baseDecision: Decision {
         guard !string.isEmpty else { return .deny(.malformedURL) }
         // Check the source first. URL conversion can encode unsafe characters.
         guard !Self.containsUnsafeCharacters(string) else {
@@ -107,6 +125,11 @@ struct UntrustedTerminalLink: Equatable {
         value.unicodeScalars.contains(where: isUnsafeCharacter)
     }
 
+    /// Shows the original target on one line without resolving it.
+    var originalDisplayString: String {
+        Self.singleLineDisplayString(string)
+    }
+
     /// Shows the effective target on one line.
     var displayString: String {
         // URL(fileURLWithPath:) traps on an empty path.
@@ -117,14 +140,21 @@ struct UntrustedTerminalLink: Equatable {
             normalized = url.isFileURL
                 ? url.standardizedFileURL.resolvingSymlinksInPath().path
                 : string
+        } else if isBlockedByHost {
+            // The host blocked this path, so the app directory does not apply.
+            normalized = string
         } else {
             normalized = URL(fileURLWithPath: string).standardizedFileURL.path
         }
 
         // Escape after path conversion, which can decode unsafe characters.
+        return Self.singleLineDisplayString(normalized)
+    }
+
+    private static func singleLineDisplayString(_ value: String) -> String {
         var result = String()
-        result.reserveCapacity(normalized.count)
-        for scalar in normalized.unicodeScalars {
+        result.reserveCapacity(value.count)
+        for scalar in value.unicodeScalars {
             if Self.isUnsafeCharacter(scalar) {
                 result += "\\u{\(String(scalar.value, radix: 16, uppercase: true))}"
             } else {
@@ -140,9 +170,9 @@ private extension UntrustedTerminalLink {
         guard url.isFileURL, url.query == nil, url.fragment == nil else {
             return .deny(.malformedURL)
         }
-        if let host = url.host,
-           !host.isEmpty,
-           host.caseInsensitiveCompare("localhost") != .orderedSame {
+        // Reuse OSC 7's hostname aliases, including short names with or without
+        // ".local". A remote host can share the same name as this Mac.
+        if let host = url.host, !TerminalView.isLocalHost(host) {
             return .deny(.malformedURL)
         }
 

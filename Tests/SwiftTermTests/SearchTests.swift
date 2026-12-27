@@ -692,4 +692,88 @@ final class SearchTests {
         _ = service.findNext(term: "")
         #expect(service.lastResult == nil)
     }
+
+    /// These characters join the character after them into one `Character`, so
+    /// a regex match can start inside the first `Character` of a line. Whole-word
+    /// checks must step by scalar rather than trapping on `String.index(before:)`.
+    @Test(arguments: ["\u{600}", "\u{6dd}", "\u{d4e}", "\u{110bd}"])
+    func testWholeWordRegexMatchStartingInsideACharacter(_ prefix: String) {
+        let options = SearchOptions(regex: true, wholeWord: true)
+
+        do {
+            let terminal = makeTerminal(cols: 40, rows: 4)
+            let service = SearchService(terminal: terminal)
+            terminal.feed(text: prefix + "foo bar")
+
+            #expect(service.findNext(term: "foo", options: options) == nil)
+            #expect(service.findPrevious(term: "foo", options: options) == nil)
+            #expect(service.findAll(term: "foo", options: options).isEmpty)
+            #expect(service.visibleMatches(term: "foo", options: options, firstRow: 0, rowCount: 1) == [[]])
+            #expect(service.findAll(term: "foo|bar", options: options).map(\.term) == ["bar"])
+
+            // Without whole-word filtering, the mid-Character regex match must
+            // still be found consistently on Darwin and Linux.
+            let regexOnly = SearchOptions(regex: true, wholeWord: false)
+            #expect(service.findNext(term: "foo", options: regexOnly)?.term == "foo")
+            #expect(service.findPrevious(term: "foo", options: regexOnly)?.term == "foo")
+            #expect(service.findAll(term: "foo", options: regexOnly).map(\.term) == ["foo"])
+            #expect(service.visibleMatches(term: "foo", options: regexOnly, firstRow: 0, rowCount: 1) == [[0..<3]])
+        }
+
+        do {
+            let terminal = makeTerminal(cols: 40, rows: 4)
+            let service = SearchService(terminal: terminal)
+            terminal.feed(text: prefix + " foo")
+
+            #expect(service.findNext(term: "foo", options: options)?.term == "foo")
+            #expect(service.findAll(term: "foo", options: options).map(\.term) == ["foo"])
+        }
+    }
+
+    @Test func testVisibleMatchesHighlightsSubGraphemeRegexMatch() {
+        let terminal = makeTerminal(cols: 40, rows: 4)
+        let service = SearchService(terminal: terminal)
+        terminal.feed(text: "e\u{0301} foo")
+
+        let regexOnly = SearchOptions(regex: true, wholeWord: false)
+        let match = service.findNext(term: "e", options: regexOnly)
+        #expect(match == SearchResult(term: "e", col: 0, row: 0, size: 1))
+        #expect(service.visibleMatches(term: "e", options: regexOnly, firstRow: 0, rowCount: 1) == [[0..<1]])
+    }
+
+    @Test func testScalarRangeForNSRange() {
+        // Mid-Character ranges (Prepend scalar and combining mark) succeed on scalar boundaries.
+        let prepend = "\u{0600}foo"
+        let prependRange = prepend.scalarRange(for: NSRange(location: 1, length: 3))
+        #expect(prependRange.map { String(prepend[$0]) } == "foo")
+
+        let combining = "e\u{0301}x"
+        let combiningRange = combining.scalarRange(for: NSRange(location: 0, length: 1))
+        #expect(combiningRange.map { String(combining[$0]) } == "e")
+
+        // Non-BMP UTF-16 surrogate pairs succeed when intact and return nil when split.
+        let emoji = "😀"
+        #expect(emoji.scalarRange(for: NSRange(location: 0, length: 1)) == nil)
+        #expect(emoji.scalarRange(for: NSRange(location: 1, length: 1)) == nil)
+        let emojiRange = emoji.scalarRange(for: NSRange(location: 0, length: 2))
+        #expect(emojiRange.map { String(emoji[$0]) } == "😀")
+
+        let supplementalPrepend = "\u{110bd}a"
+        #expect(supplementalPrepend.scalarRange(for: NSRange(location: 1, length: 1)) == nil)
+        let supplementalRange = supplementalPrepend.scalarRange(for: NSRange(location: 2, length: 1))
+        #expect(supplementalRange.map { String(supplementalPrepend[$0]) } == "a")
+
+        // Empty ranges at start and end succeed.
+        #expect("".scalarRange(for: NSRange(location: 0, length: 0)) == "".startIndex..<"".endIndex)
+        #expect("a".scalarRange(for: NSRange(location: 1, length: 0)) == "a".endIndex..<"a".endIndex)
+
+        // Invalid and out-of-bounds ranges return nil.
+        #expect("a".scalarRange(for: NSRange(location: NSNotFound, length: 0)) == nil)
+        #expect("a".scalarRange(for: NSRange(location: -1, length: 1)) == nil)
+        #expect("a".scalarRange(for: NSRange(location: 0, length: -1)) == nil)
+        #expect("a".scalarRange(for: NSRange(location: 2, length: 0)) == nil)
+        #expect("a".scalarRange(for: NSRange(location: 0, length: 2)) == nil)
+        #expect("a".scalarRange(for: NSRange(location: Int.max, length: 1)) == nil)
+        #expect("a".scalarRange(for: NSRange(location: 0, length: Int.max)) == nil)
+    }
 }

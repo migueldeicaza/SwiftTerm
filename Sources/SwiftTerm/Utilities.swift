@@ -627,3 +627,34 @@ struct UnicodeUtil {
         return UnicodeWidthData.columnWidth (rune.value)
     }
 }
+
+#if !SWIFTTERM_EMBEDDED
+extension String {
+    /// Converts a UTF-16 `NSRange` (such as an `NSRegularExpression` match) to
+    /// a `Unicode.Scalar`-aligned range in `self`.
+    ///
+    /// Unlike `Range(_:in:)`, which requires extended grapheme cluster
+    /// boundaries on Linux (`swift-corelibs-foundation`) while allowing
+    /// unaligned UTF-16 offsets on Darwin, this behaves identically across
+    /// platforms: matches starting or ending inside a `Character` (for example
+    /// after a Unicode `Prepend` scalar such as U+0600) succeed, while offsets
+    /// that split a UTF-16 surrogate pair return `nil`.
+    func scalarRange (for nsRange: NSRange) -> Range<String.Index>? {
+        guard nsRange.location != NSNotFound,
+              nsRange.location >= 0,
+              nsRange.length >= 0
+        else {
+            return nil
+        }
+        let utf16 = self.utf16
+        guard let startUTF16 = utf16.index(utf16.startIndex, offsetBy: nsRange.location, limitedBy: utf16.endIndex),
+              let endUTF16 = utf16.index(startUTF16, offsetBy: nsRange.length, limitedBy: utf16.endIndex),
+              let start = startUTF16.samePosition(in: unicodeScalars),
+              let end = endUTF16.samePosition(in: unicodeScalars)
+        else {
+            return nil
+        }
+        return start..<end
+    }
+}
+#endif

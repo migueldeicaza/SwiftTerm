@@ -683,5 +683,167 @@ struct TerminalRenderViewTests {
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         #expect(view.progressReport == nil)
     }
+
+    @Test func linkHighlightRangesDrawAndClearInCoreGraphicsAndMetal() async throws {
+        let topLine = 10
+        let source = FixedFrameSource(columns: 12, rows: 2, topLine: topLine)
+        source.frame.cursorVisible = false
+        source.setLine(topLine, "link    link")
+
+        let view = TerminalRenderView(frame: .zero, font: font)
+        view.nativeBackgroundColor = .black
+        view.nativeForegroundColor = .white
+        view.linkUnderlineColor = NSColor(srgbRed: 0, green: 1, blue: 0, alpha: 1)
+        view.setFrameSize(NSSize(width: view.cellSize.width * 12, height: view.cellSize.height * 2))
+        view.frameSource = source
+        view.frameTick()
+
+        let baselineCG = try bitmap(view)
+        let baselineGreen = count(baselineCG) { $0.greenComponent > 0.7 && $0.redComponent < 0.2 && $0.blueComponent < 0.2 }
+        #expect(baselineGreen == 0)
+
+        let owner = try #require(Mirror(reflecting: view).descendant("owner") as? ExternalRenderOwner)
+        let frameDriver = try #require(Mirror(reflecting: view).descendant("frameDriver") as? FrameDriver)
+        func waitForDeliveries(atLeast target: Int) async {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while frameDriver.currentCounters.deliveries < target, ContinuousClock.now < deadline {
+                await Task.yield()
+            }
+        }
+        // Flush any setup redraw delivery before resetting the counter.
+        await Task.yield()
+        await Task.yield()
+        frameDriver.resetCounters()
+
+        // Setting two spans on the same line requests a redraw and underlines both halves.
+        let spans = [
+            TerminalExternalLinkRange(line: topLine, range: 0..<4),
+            TerminalExternalLinkRange(line: topLine, range: 8..<12),
+        ]
+        view.linkHighlightRanges = spans
+        await waitForDeliveries(atLeast: 1)
+        #expect(frameDriver.currentCounters.deliveries == 1)
+
+        // Assigning the same ranges again does not request another redraw.
+        view.linkHighlightRanges = spans
+        await Task.yield()
+        await Task.yield()
+        #expect(frameDriver.currentCounters.deliveries == 1)
+
+        let highlightedViewState = try #require(view.captureFrameViewState())
+        let highlightedPrepared = try #require(owner.prepare(source: source, viewState: highlightedViewState))
+        #expect(highlightedPrepared.damage == .all)
+
+        let highlightedCG = try bitmap(view)
+        let halfCGWidth = highlightedCG.pixelsWide / 2
+        var cgLeftGreen = 0
+        var cgRightGreen = 0
+        for y in 0..<highlightedCG.pixelsHigh {
+            for x in 0..<highlightedCG.pixelsWide {
+                if let color = highlightedCG.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                   color.greenComponent > 0.7 && color.redComponent < 0.2 && color.blueComponent < 0.2 {
+                    if x < halfCGWidth { cgLeftGreen += 1 } else { cgRightGreen += 1 }
+                }
+            }
+        }
+        #expect(cgLeftGreen > 0)
+        #expect(cgRightGreen > 0)
+
+#if canImport(MetalKit)
+        if MetalTerminalRenderer.shaderLibraryIsAvailable {
+            let scale = view.backingScaleFactor()
+            let width = Int(view.frame.width * scale)
+            let height = Int(view.frame.height * scale)
+            let highlightedMetal = try #require(metalPixels(width: width, height: height) {
+                view.renderSnapshotForMetal(renderer: $0, target: $1)
+            })
+            var metalLeftGreen = 0
+            var metalRightGreen = 0
+            let halfMetalWidth = width / 2
+            for y in 0..<height {
+                for x in 0..<width {
+                    let index = (y * width + x) * 4
+                    if highlightedMetal[index + 1] > 180 && highlightedMetal[index] < 60 && highlightedMetal[index + 2] < 60 {
+                        if x < halfMetalWidth { metalLeftGreen += 1 } else { metalRightGreen += 1 }
+                    }
+                }
+            }
+            #expect(metalLeftGreen > 0)
+            #expect(metalRightGreen > 0)
+        }
+#endif
+
+        // Clearing linkHighlightRanges requests a redraw and removes both highlights.
+        view.linkHighlightRanges = nil
+        await waitForDeliveries(atLeast: 2)
+        #expect(frameDriver.currentCounters.deliveries == 2)
+
+        let clearedViewState = try #require(view.captureFrameViewState())
+        let clearedPrepared = try #require(owner.prepare(source: source, viewState: clearedViewState))
+        #expect(clearedPrepared.damage == .all)
+
+        let clearedCG = try bitmap(view)
+        let clearedGreen = count(clearedCG) { $0.greenComponent > 0.7 && $0.redComponent < 0.2 && $0.blueComponent < 0.2 }
+        #expect(clearedGreen == 0)
+
+#if canImport(MetalKit)
+        if MetalTerminalRenderer.shaderLibraryIsAvailable {
+            let scale = view.backingScaleFactor()
+            let width = Int(view.frame.width * scale)
+            let height = Int(view.frame.height * scale)
+            let clearedMetal = try #require(metalPixels(width: width, height: height) {
+                view.renderSnapshotForMetal(renderer: $0, target: $1)
+            })
+            var metalGreen = 0
+            for index in stride(from: 0, to: clearedMetal.count, by: 4) where
+                clearedMetal[index + 1] > 180 && clearedMetal[index] < 60 && clearedMetal[index + 2] < 60 {
+                metalGreen += 1
+            }
+            #expect(metalGreen == 0)
+        }
+#endif
+
+        // Switching frameSource clears stale linkHighlightRanges.
+        view.linkHighlightRanges = spans
+        #expect(view.linkHighlightRanges == spans)
+        let otherSource = FixedFrameSource(columns: 12, rows: 2, topLine: 0)
+        view.frameSource = otherSource
+        #expect(view.linkHighlightRanges == nil)
+    }
+
+    @Test func isTerminalContentViewMatchesInternalSubviewsOnly() throws {
+        let source = FixedFrameSource(columns: 10, rows: 2, topLine: 0)
+        source.frame.cursorVisible = true
+        source.setLine(0, "hello")
+
+        let view = TerminalRenderView(frame: NSRect(x: 0, y: 0, width: 200, height: 80), font: font)
+        view.frameSource = source
+        view.frameTick()
+
+        let overlay = NSView(frame: NSRect(x: 150, y: 0, width: 50, height: 80))
+        view.addSubview(overlay)
+
+        #expect(view.isTerminalContentView(view))
+        let caret = try #require(view.subviews.first(where: { $0 is CaretView }))
+        #expect(view.isTerminalContentView(caret))
+        #expect(!view.isTerminalContentView(overlay))
+
+        // Hit-testing over terminal content vs. overlay in Core Graphics mode.
+        let contentHit = try #require(view.hitTest(NSPoint(x: 10, y: 40)))
+        #expect(view.isTerminalContentView(contentHit))
+        let overlayHit = try #require(view.hitTest(NSPoint(x: 175, y: 40)))
+        #expect(!view.isTerminalContentView(overlayHit))
+
+#if canImport(MetalKit)
+        if MetalTerminalRenderer.shaderLibraryIsAvailable {
+            try view.setUseMetal(true)
+            let metalHit = try #require(view.hitTest(NSPoint(x: 10, y: 40)))
+            #expect(metalHit !== view)
+            #expect(view.isTerminalContentView(metalHit))
+            let metalOverlayHit = try #require(view.hitTest(NSPoint(x: 175, y: 40)))
+            #expect(!view.isTerminalContentView(metalOverlayHit))
+        }
+#endif
+    }
 }
 #endif

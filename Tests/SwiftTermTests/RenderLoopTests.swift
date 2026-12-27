@@ -36,6 +36,61 @@ struct RenderLoopTests {
         #expect(counter.value == 1)
     }
 
+    @Test func aSignalWhilePausedDrawsOnceOnResume () {
+        let counter = Counter()
+        let loop = RenderLoop { counter.increment() }
+        loop.start()
+        defer { loop.invalidate() }
+
+        loop.pause()
+        loop.signal()
+        loop.signal()
+        usleep(100_000)
+        #expect(counter.value == 0)
+
+        loop.resume()
+        #expect(waitUntil { counter.value >= 1 })
+        usleep(100_000)
+        #expect(counter.value == 1)
+    }
+
+    /// A signal posts a wake and `resume()` posts another for the same
+    /// pending frame; the second must not draw.
+    @Test func resumeAfterAPostedSignalDrawsOneFrame () {
+        let counter = Counter()
+        let loop = RenderLoop { counter.increment() }
+        defer { loop.invalidate() }
+
+        loop.signal()
+        loop.pause()
+        loop.resume()
+        loop.start()
+
+        #expect(waitUntil { counter.value >= 1 })
+        usleep(100_000)
+        #expect(counter.value == 1)
+        #expect(loop.currentCounters.frames == 1)
+    }
+
+    @Test func pauseWaitsForTheFrameInFlight () {
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let finished = Locked(false)
+        let loop = RenderLoop {
+            started.signal()
+            release.wait()
+            finished.withLock { $0 = true }
+        }
+        loop.start()
+        defer { loop.invalidate() }
+
+        loop.signal()
+        #expect(started.wait(timeout: .now() + 2) == .success)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { release.signal() }
+        loop.pause()
+        #expect(finished.withLock { $0 })
+    }
+
     @Test func signalsCoalesceWhileAFrameIsRunning () {
         let counter = Counter()
         let started = DispatchSemaphore(value: 0)

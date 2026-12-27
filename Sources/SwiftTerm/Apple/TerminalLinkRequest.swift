@@ -46,6 +46,9 @@ struct TerminalLinkPolicy {
     let check: @MainActor (String, @escaping @MainActor (URL) -> Void) -> Void
     /// Opens an approved URL.
     let open: @MainActor (URL) -> Void
+    /// Whether the policy opens the link, at once or after a confirmation.
+    /// The check shows no alert.
+    let isAllowed: @MainActor (String) -> Bool
 }
 
 extension TerminalViewDelegate {

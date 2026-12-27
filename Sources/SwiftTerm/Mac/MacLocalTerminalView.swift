@@ -41,9 +41,10 @@ public protocol LocalProcessTerminalViewDelegate: AnyObject {
     func setTerminalTitle(source: LocalProcessTerminalView, title: String)
 
     /**
-     * Invoked when the OSC command 7 for "current directory has changed" command is sent
+     * Invoked when the terminal receives an OSC 7 working directory report
+     * or a full terminal reset (RIS) clears the reported directory.
      * - Parameter source: the sending instance
-     * - Parameter directory: the new working directory
+     * - Parameter directory: the new working directory, or nil after a reset
      */
     func hostCurrentDirectoryUpdate (source: TerminalView, directory: String?)
 
@@ -94,6 +95,28 @@ public protocol LocalProcessTerminalViewDelegate: AnyObject {
     ///   - source: The view that rang the bell.
     ///   - style: The bell style of the view. It is never `.none`.
     func bellRang(source: LocalProcessTerminalView, style: BellStyle)
+
+    // MARK: Session signals
+    //
+    // ``LocalProcessTerminalView`` is its own ``TerminalViewDelegate``, so the
+    // host cannot answer these ``TerminalViewDelegate`` hooks directly. The
+    // view forwards them here, and the defaults do nothing.
+    //
+    // The names are different from the ``TerminalViewDelegate`` hooks, as with
+    // ``bellRang(source:style:)``. Thus a type that conforms to the two
+    // protocols continues to compile, and its hook for a different view does
+    // not become the answer here.
+
+    /// Invoked every time the terminal view handles an OSC 9;4 progress report.
+    ///
+    /// See ``TerminalViewDelegate/progressReport(source:report:)``.
+    func progressReported(source: LocalProcessTerminalView, report: Terminal.ProgressReport)
+
+    /// Invoked when the process posts an OSC 777 or OSC 9 desktop
+    /// notification. The title and body are untrusted plain text.
+    ///
+    /// See ``TerminalViewDelegate/notification(source:title:body:)``.
+    func notificationPosted(source: LocalProcessTerminalView, title: String, body: String)
 
     // MARK: Kitty clipboard protocol, OSC 5522
     //
@@ -146,6 +169,10 @@ public extension LocalProcessTerminalViewDelegate {
             source.playDefaultBell()
         }
     }
+
+    func progressReported(source: LocalProcessTerminalView, report: Terminal.ProgressReport) {}
+
+    func notificationPosted(source: LocalProcessTerminalView, title: String, body: String) {}
 
     func kittyClipboardCapabilities(source: TerminalView) -> KittyClipboardCapabilities {
         []
@@ -235,29 +262,29 @@ private final class LocalProcessTerminalViewProcessAdapter:
     }
 
     func dataReceived(slice: ArraySlice<UInt8>) {
-        frameSignal.markDirty()
-        let parse = Profiling.begin(.ioParse, "bytes=%d", slice.count)
-        _ = renderOwner.feed(bytes: slice)
-        parse.end()
-        diagnosticsState.withLock { diagnostics in
-            diagnostics.bytesFed += slice.count
-            diagnostics.batches += 1
+        frameSignal.withDirtyHold {
+            let parse = Profiling.begin(.ioParse, "bytes=%d", slice.count)
+            _ = renderOwner.feed(bytes: slice)
+            parse.end()
+            diagnosticsState.withLock { diagnostics in
+                diagnostics.bytesFed += slice.count
+                diagnostics.batches += 1
+            }
         }
         outputHandler.call()
-        frameSignal.markDirty()
     }
 
     func dataReceivedBorrowed(_ bytes: Span<UInt8>) {
-        frameSignal.markDirty()
-        let parse = Profiling.begin(.ioParse, "bytes=%d", bytes.count)
-        _ = renderOwner.feed(borrowedBytes: bytes)
-        parse.end()
-        diagnosticsState.withLock { diagnostics in
-            diagnostics.bytesFed += bytes.count
-            diagnostics.batches += 1
+        frameSignal.withDirtyHold {
+            let parse = Profiling.begin(.ioParse, "bytes=%d", bytes.count)
+            _ = renderOwner.feed(borrowedBytes: bytes)
+            parse.end()
+            diagnosticsState.withLock { diagnostics in
+                diagnostics.bytesFed += bytes.count
+                diagnostics.batches += 1
+            }
         }
         outputHandler.call()
-        frameSignal.markDirty()
     }
 
     func getWindowSize() -> winsize {
@@ -283,6 +310,7 @@ private final class LocalProcessTerminalViewProcessAdapter:
  *
  * - the size, the title and the current directory
  * - the bell
+ * - the OSC 9;4 progress reports and the OSC 777 and OSC 9 notifications
  * - the program status and the end of a selection
  * - a failed start and process termination
  * - the Kitty clipboard requests
@@ -453,6 +481,18 @@ open class LocalProcessTerminalView: TerminalView, TerminalViewDelegate {
         processDelegate.bellRang(source: self, style: style)
     }
 
+    // MARK: Session signals, forwarded to the processDelegate
+    //
+    // These are `open` so a subclass can also answer them directly.
+
+    open func progressReport(source: TerminalView, report: Terminal.ProgressReport) {
+        processDelegate?.progressReported(source: self, report: report)
+    }
+
+    open func notification(source: TerminalView, title: String, body: String) {
+        processDelegate?.notificationPosted(source: self, title: title, body: body)
+    }
+
     // MARK: Kitty clipboard protocol, forwarded to the processDelegate
     //
     // These are `open` so a subclass can also answer them directly.
@@ -499,6 +539,9 @@ open class LocalProcessTerminalView: TerminalView, TerminalViewDelegate {
      * to check it with SwiftTerm's policy and open it. The default implementation
      * checks the link and calls ``requestOpenLink(source:link:params:)`` with
      * the approved URL.
+     * If you open links that the default policy blocks, also override
+     * `pointerShowsHand(overLink:isExplicit:)` to return true for them, so
+     * that the pointer and the Command-hover preview agree with your handler.
      */
     open func requestOpenLink (source: TerminalView, request: TerminalLinkRequest)
     {
@@ -554,6 +597,7 @@ open class LocalProcessTerminalView: TerminalView, TerminalViewDelegate {
         // hosts that want options.termName in the child's environment pass
         // Terminal.getEnvironmentVariables(termName:) explicitly
         processAdapter.updateWindowSize(getWindowSize())
+        acceptsProgressReports = true
         process.startProcess(executable: executable, args: args, environment: environment, execName: execName, currentDirectory: currentDirectory)
     }
 
@@ -574,6 +618,13 @@ open class LocalProcessTerminalView: TerminalView, TerminalViewDelegate {
 
     open func processTerminated(_ source: LocalProcess, exitCode: Int32?) {
         programStatusProcessExited()
+        resetMousePointerShapes()
+        // A process that exits mid-report never sends its removal. A drain
+        // that timed out can leave one output batch in flight, and a report in
+        // it arrives after this, so later reports are dropped until the next
+        // process starts.
+        acceptsProgressReports = false
+        endProgressReport()
         processDelegate?.processTerminated(source: self, exitCode: exitCode)
     }
 

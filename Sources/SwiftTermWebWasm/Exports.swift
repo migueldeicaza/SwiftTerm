@@ -121,6 +121,7 @@ public func terminalReset(_ terminal: UInt32) -> Int32 {
         #endif
         entry.host.queueFailure = false
         entry.host.lastMouseModeValues = nil
+        entry.host.lastMousePointerShapeName = nil
         entry.clearSelection()
         entry.terminal.resetToInitialState()
         entry.host.forceFull = true
