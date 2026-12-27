@@ -734,6 +734,91 @@ final class LocalProcessLifecycleTests: XCTestCase {
         try checkCtrlCInterruptsCat(blocked: false, ignored: true)
     }
 
+    func testLookupInPathStartsProgramByName() {
+        XCTAssertEqual(exitCode(of: "sh", args: ["-c", "exit 7"], lookupInPath: true), 7)
+        XCTAssertEqual(exitCode(of: "sh", args: ["-c", "exit 7"]), 127,
+                       "By default, the executable must be a path")
+    }
+
+    func testLookupInPathSearchesTheRightDirectories() throws {
+        let name = "swiftterm-lookup-test"
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let bin = root.appendingPathComponent("bin")
+        let later = root.appendingPathComponent("later")
+        let plain = root.appendingPathComponent("plain")
+        let directory = root.appendingPathComponent("directory")
+        for url in [bin, later, plain, directory.appendingPathComponent(name)] {
+            try files.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        for (url, mode, code) in [(bin, 0o755, 7), (later, 0o755, 8), (plain, 0o644, 9)] {
+            let program = url.appendingPathComponent(name)
+            try Data("#!/bin/sh\nexit \(code)\n".utf8).write(to: program)
+            try files.setAttributes([.posixPermissions: mode], ofItemAtPath: program.path)
+        }
+
+        XCTAssertEqual(exitCode(
+            of: name, environment: ["PATH=\(directory.path):\(plain.path):\(bin.path):\(later.path)"], lookupInPath: true), 7,
+            "The first executable file must be used, not a directory or a file that is not executable")
+        XCTAssertEqual(exitCode(
+            of: name, environment: ["PATH=bin"], currentDirectory: root.path, lookupInPath: true), 7,
+            "A relative entry starts at the child's directory")
+        XCTAssertEqual(exitCode(
+            of: name, environment: ["PATH=/nonexistent:"], currentDirectory: bin.path, lookupInPath: true), 7,
+            "An empty entry is the child's directory")
+        XCTAssertEqual(exitCode(
+            of: name, environment: ["PATH=/nonexistent"], currentDirectory: bin.path, lookupInPath: true), 127,
+            "A name that is not in PATH must not run from the child's directory")
+        XCTAssertEqual(exitCode(
+            of: "./\(name)", environment: ["PATH=/nonexistent"], currentDirectory: bin.path, lookupInPath: true), 7,
+            "A name with a slash is a path")
+        XCTAssertEqual(exitCode(
+            of: "sh", args: ["-c", "exit 7"], environment: ["PATH=bin:/bin"], currentDirectory: "", lookupInPath: true), 7,
+            "An empty directory leaves the child where it is")
+
+        // The default environment has no PATH.
+        let path = getenv("PATH").map { String(cString: $0) }
+        defer { if let path { setenv("PATH", path, 1) } else { unsetenv("PATH") } }
+        setenv("PATH", bin.path, 1)
+        XCTAssertEqual(exitCode(of: name, lookupInPath: true), 7,
+                       "Without a PATH for the child, the PATH of this process is used")
+        unsetenv("PATH")
+        XCTAssertEqual(exitCode(of: "sh", args: ["-c", "exit 7"], lookupInPath: true), 7,
+                       "Without any PATH, the system directories are used")
+    }
+
+    private func exitCode(
+        of executable: String,
+        args: [String] = [],
+        environment: [String]? = nil,
+        currentDirectory: String? = nil,
+        lookupInPath: Bool? = nil
+    ) -> Int32? {
+        let terminated = expectation(description: "\(executable) terminated")
+        let delegate = LifecycleDelegate()
+        delegate.onTermination = { terminated.fulfill() }
+        let process = LocalProcess(
+            delegate: delegate,
+            dispatchQueue: DispatchQueue(label: "SwiftTerm.LocalProcessLifecycle.lookup"))
+        if let lookupInPath {
+            process.startProcess(
+                executable: executable,
+                args: args,
+                environment: environment,
+                currentDirectory: currentDirectory,
+                lookupInPath: lookupInPath)
+        } else {
+            process.startProcess(
+                executable: executable,
+                args: args,
+                environment: environment,
+                currentDirectory: currentDirectory)
+        }
+        withExtendedLifetime(process) { wait(for: [terminated], timeout: 5) }
+        return delegate.exitCode
+    }
+
     private func checkCtrlCInterruptsCat(blocked: Bool, ignored: Bool) throws {
         let delegate = LifecycleDelegate()
         let exited = Locked(false)
