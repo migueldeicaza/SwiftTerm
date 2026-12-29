@@ -1657,43 +1657,82 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     var panStart: Position?
     var panTask: Task<(),Never>?
     
-    @objc func panSelectionHandler (_ gestureRecognizer: UIPanGestureRecognizer) {
-        func near (_ pos1: Position, _ pos2: Position) -> Bool {
-            return abs (pos1.col-pos2.col) < 3 && abs (pos1.row-pos2.row) < 2
+    // Whether the pan in progress picked up one of the selection handles.
+    var panDragsSelectionHandle = false
+    // How far the finger went down from the point the picked up handle
+    // stands for. The handle follows the finger less this offset.
+    var panSelectionHandleOffset = CGPoint.zero
+    // The selection end that the picked up handle stood for.
+    var panSelectionHandleOrigin = Position (col: 0, row: 0)
+
+    func selectionHandleDragHit (_ gestureRecognizer: UIPanGestureRecognizer) -> Position {
+        let location = gestureRecognizer.location (in: self)
+        let point = CGPoint (x: location.x - panSelectionHandleOffset.x,
+                             y: location.y - panSelectionHandleOffset.y)
+        return withTerminal { terminal in
+            // While the drag is in the handle's own cell, the end does not
+            // move. The tap hit can differ from the end there: it stops at the
+            // last column, but an end can be one past it, and it maps the
+            // column through the bidi layout, but the handle is drawn without it.
+            let origin = panSelectionHandleOrigin
+            let col = terminalCellIndex (offset: point.x, cellSize: cellDimension.width,
+                                         minIndex: 0, maxIndex: terminal.cols)
+            let row = terminalCellIndex (offset: point.y, cellSize: cellDimension.height,
+                                         minIndex: -1,
+                                         maxIndex: max (0, terminal.displayBuffer.lines.count - 1))
+            if col == origin.col && row == origin.row {
+                return origin
+            }
+            return calculateTapHitLocked (point: point).grid
         }
-        
+    }
+
+    @objc func panSelectionHandler (_ gestureRecognizer: UIPanGestureRecognizer) {
         switch gestureRecognizer.state {
         case .began:
             isLocalPointerSelectionDrag = true
             invalidatePointerForHiddenOverrideIfNeeded()
             beginUserSelectionGesture()
-            let hit = calculateTapHit(gesture: gestureRecognizer).grid
-            let extended = withTerminal { _ -> Bool in
-                if selection.active {
-                    var extend = false
-                    if near (selection.start, hit) {
-                        selection.pivot = selection.end
-                        extend = true
-                    } else if near (selection.end, hit) {
-                        selection.pivot = selection.start
-                        extend = true
-                    }
-                    if extend {
-                        selection.pivotExtend(bufferPosition: hit)
-                        return true
-                    }
+            // The pan is recognized after the finger has already moved, so
+            // look for the handle where the finger went down.
+            let location = gestureRecognizer.location (in: self)
+            let travel = gestureRecognizer.translation (in: self)
+            let touchDown = CGPoint (x: location.x - travel.x, y: location.y - travel.y)
+            let cellSize = CGSize (width: cellDimension.width, height: cellDimension.height)
+            panDragsSelectionHandle = withTerminal { _ -> Bool in
+                guard selection.active,
+                      let handle = SelectionService.selectionHandle (
+                        at: touchDown, start: selection.start, end: selection.end,
+                        cellSize: cellSize) else {
+                    return false
                 }
-                return false
+                let anchor = SelectionService.selectionHandleAnchor (
+                    handle, start: selection.start, end: selection.end, cellSize: cellSize)
+                panSelectionHandleOffset = CGPoint (x: touchDown.x - anchor.x, y: touchDown.y - anchor.y)
+                let ordered = Position.compare (selection.start, selection.end) == .after
+                    ? (first: selection.end, last: selection.start)
+                    : (first: selection.start, last: selection.end)
+                panSelectionHandleOrigin = handle == .start ? ordered.first : ordered.last
+                // The handle that was not picked up stays where it is.
+                selection.pivot = handle == .start ? ordered.last : ordered.first
+                return true
             }
-            if extended {
+            if panDragsSelectionHandle {
+                let hit = selectionHandleDragHit (gestureRecognizer)
+                withTerminal { _ in selection.pivotExtend(bufferPosition: hit) }
                 requestDisplay()
                 break
             }
-            panStart = hit
+            panStart = calculateTapHit(gesture: gestureRecognizer).grid
         case .changed:
             let absoluteY = gestureRecognizer.location (in: self).y - contentOffset.y
-            let hit = calculateTapHit(gesture: gestureRecognizer).grid
             if withTerminal({ _ in selection.active }) {
+                // A drag that started away from both handles leaves the
+                // selection alone.
+                guard panDragsSelectionHandle else {
+                    break
+                }
+                let hit = selectionHandleDragHit (gestureRecognizer)
                 stopSelectionTimer()
                 withTerminal { _ in selection.pivotExtend(bufferPosition: hit) }
                 gestureRecognizer.setTranslation(CGPoint.zero, in: self)
@@ -1706,6 +1745,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 requestDisplay()
             } else {
                 if let ps = panStart {
+                    let hit = calculateTapHit(gesture: gestureRecognizer).grid
                     let deltaRow = ps.row - hit.row
                     if allowMouseReporting {
                         // TODO: what scenario would have this?
