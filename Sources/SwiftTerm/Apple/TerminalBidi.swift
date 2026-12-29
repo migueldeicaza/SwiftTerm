@@ -39,6 +39,15 @@ struct BidiRowLayout {
     let logicalToVisualCol: [Int]
     /// Maps a visual column back to the logical buffer column.
     let visualToLogicalCol: [Int]
+    /// Whether the cell at each logical column resolved to an RTL run.
+    let logicalIsRTL: [Bool]
+    /// Whether the cell at each visual column resolved to an RTL run.
+    let visualIsRTL: [Bool]
+    /// Leftmost visual column of the cell occupying each visual column (same as
+    /// the index for narrow cells; the leading visual column for wide cells).
+    let visualCellOrigin: [Int]
+    /// Width in columns of the cell occupying each visual column.
+    let visualCellWidth: [Int]
     /// The resolved paragraph base direction.
     let baseDirection: BidiDirection
     /// Changes when any row in the paragraph changes.
@@ -602,6 +611,10 @@ enum TerminalBidi {
                 visualCells: layout.visualCells,
                 logicalToVisualCol: layout.logicalToVisualCol,
                 visualToLogicalCol: layout.visualToLogicalCol,
+                logicalIsRTL: layout.logicalIsRTL,
+                visualIsRTL: layout.visualIsRTL,
+                visualCellOrigin: layout.visualCellOrigin,
+                visualCellWidth: layout.visualCellWidth,
                 baseDirection: layout.baseDirection,
                 paragraphRevision: revision)
         }
@@ -757,11 +770,16 @@ enum TerminalBidi {
             let used = min(cols, usedColumns[row] ?? 0)
             var visualCells: [BidiCell] = []
             visualCells.reserveCapacity(range.count + max(0, cols - used))
+            let defaultIsRTL = baseDirection == .rightToLeft
             var logicalToVisual = [Int](repeating: 0, count: cols)
             var visualToLogical = [Int](repeating: 0, count: cols)
+            var logicalIsRTL = [Bool](repeating: defaultIsRTL, count: cols)
+            var visualIsRTL = [Bool](repeating: defaultIsRTL, count: cols)
+            var visualCellOrigin = [Int](repeating: 0, count: cols)
+            var visualCellWidth = [Int](repeating: 1, count: cols)
             var visualColumn = 0
 
-            func append(logicalColumn: Int, width: Int, displayCharacter: Character?) {
+            func append(logicalColumn: Int, width: Int, displayCharacter: Character?, isRTL: Bool) {
                 visualCells.append(BidiCell(logicalCol: logicalColumn, width: width,
                                             display: displayCharacter))
                 for offset in 0..<width {
@@ -769,9 +787,13 @@ enum TerminalBidi {
                     let visual = visualColumn + offset
                     if logical >= 0 && logical < cols {
                         logicalToVisual[logical] = visual
+                        logicalIsRTL[logical] = isRTL
                     }
                     if visual >= 0 && visual < cols {
                         visualToLogical[visual] = logicalColumn
+                        visualIsRTL[visual] = isRTL
+                        visualCellOrigin[visual] = visualColumn
+                        visualCellWidth[visual] = width
                     }
                 }
                 visualColumn += width
@@ -779,23 +801,28 @@ enum TerminalBidi {
 
             if baseDirection == .rightToLeft && used < cols {
                 for logicalColumn in stride(from: cols - 1, through: used, by: -1) {
-                    append(logicalColumn: logicalColumn, width: 1, displayCharacter: nil)
+                    append(logicalColumn: logicalColumn, width: 1, displayCharacter: nil, isRTL: true)
                 }
             }
             for localIndex in resolved.order {
                 let cellIndex = range.lowerBound + localIndex
                 let cell = cells[cellIndex]
+                let cellIsRTL = localIndex < resolved.rtl.count ? resolved.rtl[localIndex] : defaultIsRTL
                 append(logicalColumn: cell.logicalCol, width: cell.width,
-                       displayCharacter: display[cellIndex])
+                       displayCharacter: display[cellIndex], isRTL: cellIsRTL)
             }
             if baseDirection == .leftToRight && used < cols {
                 for logicalColumn in used..<cols {
-                    append(logicalColumn: logicalColumn, width: 1, displayCharacter: nil)
+                    append(logicalColumn: logicalColumn, width: 1, displayCharacter: nil, isRTL: false)
                 }
             }
             layouts[row] = BidiRowLayout(visualCells: visualCells,
                                          logicalToVisualCol: logicalToVisual,
                                          visualToLogicalCol: visualToLogical,
+                                         logicalIsRTL: logicalIsRTL,
+                                         visualIsRTL: visualIsRTL,
+                                         visualCellOrigin: visualCellOrigin,
+                                         visualCellWidth: visualCellWidth,
                                          baseDirection: baseDirection,
                                          paragraphRevision: revision)
         }
@@ -1074,6 +1101,10 @@ enum TerminalBidi {
         visualCells.reserveCapacity(cols)
         var logicalToVisual = [Int](repeating: 0, count: cols)
         var visualToLogical = [Int](repeating: 0, count: cols)
+        var logicalIsRTL = [Bool](repeating: true, count: cols)
+        var visualIsRTL = [Bool](repeating: true, count: cols)
+        var visualCellOrigin = [Int](repeating: 0, count: cols)
+        var visualCellWidth = [Int](repeating: 1, count: cols)
         var visualColumn = 0
 
         func append(logicalColumn: Int, width: Int, display: Character?) {
@@ -1084,9 +1115,13 @@ enum TerminalBidi {
                 let visual = visualColumn + offset
                 if logical >= 0, logical < cols {
                     logicalToVisual[logical] = visual
+                    logicalIsRTL[logical] = true
                 }
                 if visual >= 0, visual < cols {
                     visualToLogical[visual] = logicalColumn
+                    visualIsRTL[visual] = true
+                    visualCellOrigin[visual] = visualColumn
+                    visualCellWidth[visual] = width
                 }
             }
             visualColumn += width
@@ -1115,6 +1150,10 @@ enum TerminalBidi {
         return BidiRowLayout(visualCells: visualCells,
                              logicalToVisualCol: logicalToVisual,
                              visualToLogicalCol: visualToLogical,
+                             logicalIsRTL: logicalIsRTL,
+                             visualIsRTL: visualIsRTL,
+                             visualCellOrigin: visualCellOrigin,
+                             visualCellWidth: visualCellWidth,
                              baseDirection: .rightToLeft,
                              paragraphRevision: Int(truncatingIfNeeded: line.generation))
     }

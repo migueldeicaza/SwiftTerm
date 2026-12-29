@@ -4342,13 +4342,13 @@ extension CoreGraphicsPaintHost {
             let start, end: Position
 
             @MainActor
-            func drawSelectionHandle (drawStart: Bool, row: Int) {
+            func drawSelectionHandle (drawStart: Bool, col: Int, row: Int) {
                 let lineOffset = calcLineOffset(forRow: row)
                 let lineOrigin = frame.height - lineOffset
                 
                 context.saveGState ()
                 let start = CGPoint (
-                    x: CGFloat (drawStart ? start.col : end.col) * cellDimension.width,
+                    x: CGFloat (col) * cellDimension.width,
                     y: lineOrigin)
                 let end = CGPoint(x: start.x, y: start.y + cellDimension.height)
                 
@@ -4380,9 +4380,19 @@ extension CoreGraphicsPaintHost {
                 start = send
                 end = sstart
             }
-            
-            drawSelectionHandle (drawStart: true, row: start.row)
-            drawSelectionHandle (drawStart: false, row: end.row)
+
+            if let startRow = snapshot.row (atAbsolute: start.row) {
+                let startCol = SelectionService.selectionHandleVisualColumn (
+                    .start, start: start, end: end, cols: renderContext.cols,
+                    rowLayout: startRow.bidiLayout)
+                drawSelectionHandle (drawStart: true, col: startCol, row: start.row)
+            }
+            if let endRow = snapshot.row (atAbsolute: end.row) {
+                let endCol = SelectionService.selectionHandleVisualColumn (
+                    .end, start: start, end: end, cols: renderContext.cols,
+                    rowLayout: endRow.bidiLayout)
+                drawSelectionHandle (drawStart: false, col: endCol, row: end.row)
+            }
         }
 #endif
         }
