@@ -42,6 +42,7 @@ struct SnapshotStyle {
     var selectionStart: Position
     var selectionEnd: Position
     var selectionIsBlock: Bool = false
+    var selectionExclusiveEnd: Bool = false
     var linkHighlightRange: [Terminal.LinkMatch.RowRange]?
     var linkHighlightMode: LinkHighlightMode
     var commandActive: Bool
@@ -60,6 +61,7 @@ struct SnapshotStyle {
         selectionActive == other.selectionActive &&
             selectionStart == other.selectionStart && selectionEnd == other.selectionEnd &&
             selectionIsBlock == other.selectionIsBlock &&
+            selectionExclusiveEnd == other.selectionExclusiveEnd &&
             linkHighlightRange == other.linkHighlightRange &&
             linkHighlightMode.tag == other.linkHighlightMode.tag &&
             commandActive == other.commandActive && textBlinkVisible == other.textBlinkVisible &&
@@ -78,12 +80,14 @@ struct SnapshotSelectionState: Equatable, Sendable {
     let start: Position
     let end: Position
     let isBlock: Bool
+    let exclusiveEnd: Bool
 
     static let empty = SnapshotSelectionState(
         active: false,
         start: Position(col: 0, row: 0),
         end: Position(col: 0, row: 0),
-        isBlock: false)
+        isBlock: false,
+        exclusiveEnd: false)
 
     init (selection: SelectionService?) {
         selection?.terminal.terminalLock.preconditionLocked()
@@ -91,13 +95,15 @@ struct SnapshotSelectionState: Equatable, Sendable {
         start = selection?.start ?? Position(col: 0, row: 0)
         end = selection?.end ?? Position(col: 0, row: 0)
         isBlock = selection?.isBlock == true
+        exclusiveEnd = selection?.usesExclusiveEnd == true
     }
 
-    private init (active: Bool, start: Position, end: Position, isBlock: Bool) {
+    private init (active: Bool, start: Position, end: Position, isBlock: Bool, exclusiveEnd: Bool) {
         self.active = active
         self.start = start
         self.end = end
         self.isBlock = isBlock
+        self.exclusiveEnd = exclusiveEnd
     }
 }
 
@@ -525,6 +531,7 @@ final class TerminalSnapshot {
             selectionStart: selection.start,
             selectionEnd: selection.end,
             selectionIsBlock: selection.isBlock,
+            selectionExclusiveEnd: selection.exclusiveEnd,
             linkHighlightRange: linkHighlightRange,
             linkHighlightMode: viewState.linkHighlightMode,
             commandActive: viewState.commandActive,

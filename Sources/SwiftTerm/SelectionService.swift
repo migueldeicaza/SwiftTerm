@@ -39,6 +39,13 @@ public class SelectionService: CustomDebugStringConvertible {
     /// Use exclusive column endpoints for portable selection clients.
     var exclusiveEnd: Bool
 
+    /// Whether the selection's end column is already an exclusive boundary
+    /// (`0...cols`). True when `exclusiveEnd` is set, or for word selections
+    /// (which compute exclusive end columns directly).
+    var usesExclusiveEnd: Bool {
+        exclusiveEnd || selectionMode == .word
+    }
+
     public init (terminal: Terminal, exclusiveEnd: Bool = false)
     {
         self.terminal = terminal
@@ -261,7 +268,7 @@ public class SelectionService: CustomDebugStringConvertible {
     func selectedColumnsRange (row: Int, cols: Int) -> Range<Int>?
     {
         SelectionService.selectedColumns (row: row, cols: cols, start: start, end: end,
-                                          block: isBlock, exclusiveEnd: exclusiveEnd)
+                                          block: isBlock, exclusiveEnd: usesExclusiveEnd)
     }
 
     /// The columns a selection covers on one row, or nil when it covers none.
@@ -295,7 +302,7 @@ public class SelectionService: CustomDebugStringConvertible {
                 upperColumn = end.col + (!exclusiveEnd && end.col == cols - 1 ? 1 : 0)
             } else if start.col > end.col {
                 lowerColumn = end.col
-                upperColumn = start.col
+                upperColumn = start.col + (!exclusiveEnd && start.col == cols - 1 ? 1 : 0)
             } else {
                 return nil
             }
@@ -1099,9 +1106,9 @@ public class SelectionService: CustomDebugStringConvertible {
         } else {
             (end, start)
         }
-        // A row selection ends in the last column and covers it, so a full
-        // last row is copied whole.
-        if selectionMode == .row {
+        // Match `selectedColumns`: row selections and inclusive-end selections
+        // reaching the last column cover that column, so copy it whole.
+        if selectionMode == .row || (!usesExclusiveEnd && max.col == terminal.cols - 1 && min != max) {
             max.col = terminal.cols
         }
         let r = terminal.getDisplayText(start: min, end: max)

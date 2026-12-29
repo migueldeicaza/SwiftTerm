@@ -532,4 +532,112 @@ final class SelectionTests: TerminalDelegate {
         selection.dragExtend(row: 0, col: 9)
         #expect(selection.getSelectedText() == "bbb ccc")
     }
+
+    @Test func testInclusiveEndCharacterSelectionAtLastColumnHighlightsAndCopiesConsistently() {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 10, rows: 2))
+        let selection = SelectionService(terminal: terminal)
+        terminal.feed(text: "0123456789\r\nabcdefghij")
+
+        // Forward character drag ending in the last column (col 9 == cols - 1).
+        selection.setSelection(start: Position(col: 5, row: 0), end: Position(col: 9, row: 0))
+        #expect(selection.selectedColumnsRange(row: 0, cols: 10) == 5..<10)
+        #expect(selection.getSelectedText() == "56789")
+
+        // Reversed single-row character drag starting at the last column (col 9 -> col 5).
+        selection.setSelection(start: Position(col: 9, row: 0), end: Position(col: 5, row: 0))
+        #expect(selection.selectedColumnsRange(row: 0, cols: 10) == 5..<10)
+        #expect(selection.getSelectedText() == "56789")
+
+        // selectAll() on a full last row includes the final column in both highlight and copy.
+        selection.selectAll()
+        #expect(selection.selectedColumnsRange(row: 1, cols: 10) == 0..<10)
+        #expect(selection.getSelectedText() == "0123456789\nabcdefghij")
+
+        // Empty selection at the last column neither highlights nor copies it.
+        selection.setSelection(start: Position(col: 9, row: 0), end: Position(col: 9, row: 0))
+        #expect(selection.selectedColumnsRange(row: 0, cols: 10) == nil)
+        #expect(selection.getSelectedText() == "")
+    }
+
+    @Test func testWordSelectionEndingBeforeLastColumnDoesNotHighlightLastColumn() {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 6, rows: 1))
+        let selection = SelectionService(terminal: terminal)
+        terminal.feed(text: "hello!")
+
+        // Double-clicking "hello" produces an exclusive end at col 5 == cols - 1.
+        // The trailing "!" at column 5 must not be highlighted or copied.
+        selection.selectWordOrExpression(at: Position(col: 2, row: 0), in: terminal.displayBuffer)
+        #expect(selection.start == Position(col: 0, row: 0))
+        #expect(selection.end == Position(col: 5, row: 0))
+        #expect(selection.usesExclusiveEnd)
+        #expect(selection.selectedColumnsRange(row: 0, cols: 6) == 0..<5)
+        #expect(selection.getSelectedText() == "hello")
+    }
+
+    @Test func testExclusiveEndSelectionDistinguishesColsMinusOneFromCols() {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 10, rows: 1))
+        let selection = SelectionService(terminal: terminal, exclusiveEnd: true)
+        terminal.feed(text: "     hello")
+
+        // end.col == cols - 1 selects "hell" (4 chars) in both highlight and copy.
+        selection.setSelection(start: Position(col: 5, row: 0), end: Position(col: 9, row: 0))
+        #expect(selection.selectedColumnsRange(row: 0, cols: 10) == 5..<9)
+        #expect(selection.getSelectedText() == "hell")
+
+        // end.col == cols selects "hello" (5 chars) in both highlight and copy.
+        selection.setSelection(start: Position(col: 5, row: 0), end: Position(col: 10, row: 0))
+        #expect(selection.selectedColumnsRange(row: 0, cols: 10) == 5..<10)
+        #expect(selection.getSelectedText() == "hello")
+    }
+
+#if os(macOS) || os(iOS) || os(visionOS)
+    @Test func testSnapshotSelectionResolverHonorsExclusiveEnd() {
+        let exclusiveStyle = SnapshotStyle(
+            selectionActive: true,
+            selectionStart: Position(col: 5, row: 0),
+            selectionEnd: Position(col: 9, row: 0),
+            selectionIsBlock: false,
+            selectionExclusiveEnd: true,
+            linkHighlightRange: nil,
+            linkHighlightMode: .hover,
+            commandActive: false,
+            textBlinkVisible: true)
+        let exclusiveResolver = SnapshotSelectionResolver(style: exclusiveStyle, cols: 10)
+        #expect(exclusiveResolver.columns(forRow: 0) == 5..<9)
+
+        var inclusiveStyle = exclusiveStyle
+        inclusiveStyle.selectionExclusiveEnd = false
+        let inclusiveResolver = SnapshotSelectionResolver(style: inclusiveStyle, cols: 10)
+        #expect(inclusiveResolver.columns(forRow: 0) == 5..<10)
+    }
+#endif
+
+#if os(iOS)
+    @MainActor
+    @Test func testIOSTerminalViewUsesExclusiveEndSelection() {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        let cols = view.withTerminal { $0.cols }
+        view.feed(text: String(repeating: " ", count: cols - 5) + "hello")
+
+        view.withTerminal { _ in
+            #expect(view.selection.exclusiveEnd)
+            view.selection.setSelection(start: Position(col: cols - 5, row: 0),
+                                        end: Position(col: cols - 1, row: 0))
+            #expect(view.selection.selectedColumnsRange(row: 0, cols: cols) == (cols - 5)..<(cols - 1))
+            #expect(view.selection.getSelectedText() == "hell")
+
+            view.selection.setSelection(start: Position(col: cols - 5, row: 0),
+                                        end: Position(col: cols, row: 0))
+            #expect(view.selection.selectedColumnsRange(row: 0, cols: cols) == (cols - 5)..<cols)
+            #expect(view.selection.getSelectedText() == "hello")
+
+            view.selection.select(row: 0)
+            #expect(view.selection.end.col == cols)
+            #expect(view.selection.getSelectedText().hasSuffix("hello"))
+
+            view.selection.selectAll()
+            #expect(view.selection.end.col == cols)
+        }
+    }
+#endif
 }
