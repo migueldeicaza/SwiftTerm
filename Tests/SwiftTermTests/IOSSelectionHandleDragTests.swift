@@ -68,6 +68,50 @@ struct IOSSelectionHandleDragTests {
         #expect(ends(view).end == last)
     }
 
+    @Test func aHandlePastTheLastColumnKeepsTheLastCharacter() {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        let cols = view.withTerminal { $0.cols }
+        view.feed(text: String(repeating: " ", count: cols - 5) + "hello")
+        view.withTerminal { terminal in
+            view.selection.selectWordOrExpression(at: Position(col: cols - 2, row: 0), in: terminal.displayBuffer)
+            view.selection.selectionMode = .character
+        }
+        let end = Position(col: cols, row: 0)
+        #expect(ends(view).end == end)
+        let pan = Pan()
+        view.addGestureRecognizer(pan)
+
+        let down = knob(view, end, above: false)
+        drag(view, pan, from: down, by: .zero)
+        #expect(ends(view).end == end)
+        #expect(view.withTerminal { _ in view.selection.getSelectedText() } == "hello")
+
+        // One cell left drops one character, and the way back restores it.
+        pan.point.x = down.x - view.cellDimension.width
+        view.panSelectionHandler(pan)
+        #expect(view.withTerminal { _ in view.selection.getSelectedText() } == "hell")
+        pan.point.x = down.x
+        view.panSelectionHandler(pan)
+        #expect(view.withTerminal { _ in view.selection.getSelectedText() } == "hello")
+    }
+
+    @Test func pickingAHandleUpInRightToLeftTextDoesNotMoveIt() {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        view.feed(text: "\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}\u{5d5}\u{5d6}\u{5d7}\u{5d8}\u{5d9} abc\r\n")
+        let start = Position(col: 1, row: 0), end = Position(col: 7, row: 0)
+        view.withTerminal { _ in view.selection.setSelection(start: start, end: end) }
+        let pan = Pan()
+        view.addGestureRecognizer(pan)
+
+        drag(view, pan, from: knob(view, end, above: false), by: .zero)
+        #expect(ends(view).start == start)
+        #expect(ends(view).end == end)
+
+        drag(view, pan, from: knob(view, start, above: true), by: .zero)
+        #expect(ends(view).start == start)
+        #expect(ends(view).end == end)
+    }
+
     @Test func theHandleIsFoundWhereTheFingerWentDown() {
         let (view, pan) = fixture()
         let cell = view.cellDimension

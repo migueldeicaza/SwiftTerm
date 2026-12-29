@@ -1662,11 +1662,29 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     // How far the finger went down from the point the picked up handle
     // stands for. The handle follows the finger less this offset.
     var panSelectionHandleOffset = CGPoint.zero
+    // The selection end that the picked up handle stood for.
+    var panSelectionHandleOrigin = Position (col: 0, row: 0)
 
     func selectionHandleDragHit (_ gestureRecognizer: UIPanGestureRecognizer) -> Position {
         let location = gestureRecognizer.location (in: self)
-        return calculateTapHit (point: CGPoint (x: location.x - panSelectionHandleOffset.x,
-                                                y: location.y - panSelectionHandleOffset.y)).grid
+        let point = CGPoint (x: location.x - panSelectionHandleOffset.x,
+                             y: location.y - panSelectionHandleOffset.y)
+        return withTerminal { terminal in
+            // While the drag is in the handle's own cell, the end does not
+            // move. The tap hit can differ from the end there: it stops at the
+            // last column, but an end can be one past it, and it maps the
+            // column through the bidi layout, but the handle is drawn without it.
+            let origin = panSelectionHandleOrigin
+            let col = terminalCellIndex (offset: point.x, cellSize: cellDimension.width,
+                                         minIndex: 0, maxIndex: terminal.cols)
+            let row = terminalCellIndex (offset: point.y, cellSize: cellDimension.height,
+                                         minIndex: -1,
+                                         maxIndex: max (0, terminal.displayBuffer.lines.count - 1))
+            if col == origin.col && row == origin.row {
+                return origin
+            }
+            return calculateTapHitLocked (point: point).grid
+        }
     }
 
     @objc func panSelectionHandler (_ gestureRecognizer: UIPanGestureRecognizer) {
@@ -1694,6 +1712,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 let ordered = Position.compare (selection.start, selection.end) == .after
                     ? (first: selection.end, last: selection.start)
                     : (first: selection.start, last: selection.end)
+                panSelectionHandleOrigin = handle == .start ? ordered.first : ordered.last
                 // The handle that was not picked up stays where it is.
                 selection.pivot = handle == .start ? ordered.last : ordered.first
                 return true
