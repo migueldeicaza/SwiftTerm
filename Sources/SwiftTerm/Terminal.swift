@@ -5366,7 +5366,6 @@ open class Terminal {
         setCurrentAttribute(buffer.savedAttr)
         charset = buffer.savedCharset
         originMode = buffer.savedOriginMode
-        setMarginMode(buffer.savedMarginMode)
         setCharacterProtection(buffer.savedCharacterProtection)
     }
 
@@ -5934,7 +5933,6 @@ open class Terminal {
         buffer.savedAttr = curAttr
         buffer.savedCharset = charset
         buffer.savedOriginMode = originMode
-        buffer.savedMarginMode = marginMode
         buffer.savedCharacterProtection = characterProtection
     }
 
@@ -9158,12 +9156,10 @@ open class Terminal {
     //
     // ESC n
     // ESC o
-    // ESC |
-    // ESC }
-    // ESC ~
     //   DEC mnemonic: LS (https://vt100.net/docs/vt510-rm/LS.html)
     //   When you use a locking shift, the character set remains in GL or GR until
-    //   you use another locking shift. (partly supported)
+    //   you use another locking shift. Only GL is supported: the parser ignores
+    //   the shifts into GR (ESC |, ESC } and ESC ~).
     //
     func setgLevel (_ v: UInt8)
     {

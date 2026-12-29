@@ -785,9 +785,9 @@ final class EscapeSequenceParser {
             case 0x63: terminal.cmdReset()                      // c
             case 0x6e: terminal.setgLevel(2)                    // n
             case 0x6f: terminal.setgLevel(3)                    // o
-            case 0x7c: terminal.setgLevel(3)                    // |
-            case 0x7d: terminal.setgLevel(2)                    // }
-            case 0x7e: terminal.setgLevel(1)                    // ~
+            // LS3R, LS2R, LS1R select GR, which is not implemented. They must
+            // not change GL, the set that ASCII text uses.
+            case 0x7c, 0x7d, 0x7e: break                        // | } ~
             case 0x5c: break                                    // \ (ST terminator, no-op)
             default:
                 terminal.log ("SwiftTerm: Unknown ESC Code: ESC + \(Character(Unicode.Scalar (code))) txt=\(collect)")

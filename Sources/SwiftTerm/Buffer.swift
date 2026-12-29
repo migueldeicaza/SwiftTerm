@@ -215,8 +215,6 @@ public final class Buffer {
 
     /// Saved state for the origin mode
     var savedOriginMode: Bool = false
-    /// Saved state for the origin mode
-    var savedMarginMode: Bool = false
     /// The DECSCA or SPA protection saved by DECSC.
     var savedCharacterProtection: Bool = false
     /// The pending-wrap flag saved by DECSC (xterm `wrap_flag`). This field
@@ -1027,7 +1025,6 @@ public final class Buffer {
         marginRight = cols-1
         marginLeft = 0
         savedOriginMode = false
-        savedMarginMode = false
         savedCharacterProtection = false
         savedPendingWrap = false
     }
