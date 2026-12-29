@@ -488,8 +488,15 @@ final class SearchEngine {
             }
         }
 
-        if result == nil && startRow != maxRow {
-            for y in stride(from: maxRow, through: startRow, by: -1) {
+        if result == nil && previousSelection != nil {
+            // A reverse search only matches at the first row of a logical
+            // line, so go up to that row to include the line of the selection.
+            let buffer = terminal.displayBuffer
+            var lastRow = startRow
+            while lastRow > 0 && lastRow <= maxRow && buffer.lines[lastRow].isWrapped {
+                lastRow -= 1
+            }
+            for y in stride(from: maxRow, through: lastRow, by: -1) {
                 searchPosition.startRow = y
                 result = findInLine(term: term, searchPosition: &searchPosition, searchOptions: searchOptions, isReverseSearch: isReverseSearch)
                 if result != nil {

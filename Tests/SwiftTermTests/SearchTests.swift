@@ -364,6 +364,67 @@ final class SearchTests {
         #expect(service.findAll(term: "ab").map(\.row) == [0, 1, 2])
     }
 
+    /// A wide character that ends a wrapped row fills its last two cells. The
+    /// second one is not the empty cell of a wide character that didn't fit.
+    @Test(arguments: ["漢", "👍", "🇩🇪", "👨‍👩‍👧"])
+    func testSearchFindsAWideCharacterAtTheEndOfAWrappedRow(_ wide: String) {
+        let terminal = makeTerminal(cols: 4, rows: 6)
+        let service = SearchService(terminal: terminal)
+
+        terminal.feed(text: "ab\(wide)字cd")
+
+        #expect(service.findAll(term: wide) == [SearchResult(term: wide, col: 2, row: 0, size: 2)])
+        #expect(service.findAll(term: "b\(wide)字") == [SearchResult(term: "b\(wide)字", col: 1, row: 0, size: 5)])
+        #expect(service.findAll(term: "ab") == [SearchResult(term: "ab", col: 0, row: 0, size: 2)])
+        #expect(service.findAll(term: "cd") == [SearchResult(term: "cd", col: 2, row: 1, size: 2)])
+        #expect(visible(terminal, "\(wide)字")[0...1] == [[2..<4], [0..<2]])
+    }
+
+    @Test func testSearchFindsWideCharactersAtRowEndsAfterAResize() {
+        let terminal = makeTerminal(cols: 8, rows: 12)
+        let service = SearchService(terminal: terminal)
+        terminal.feed(text: "今天我们来测试终端\r\n")
+
+        // At an odd width each row ends with an empty cell, at an even one it doesn't.
+        for cols in [4, 5, 6, 3, 8, 7, 4] {
+            terminal.resize(cols: cols, rows: 12)
+            service.invalidate()
+            #expect(service.findAll(term: "今天我们来测试终端").count == 1, "\(cols) columns")
+            #expect("今天我们来测试终端".filter { service.findAll(term: String($0)).isEmpty } == "", "\(cols) columns")
+        }
+    }
+
+    /// The first match of a wrapped line can be on a continuation row. The
+    /// next search in reverse goes around to the last match of that line.
+    @Test(arguments: [
+        ("今天我们来测试终端\r\n$ ", "我", [[1, 0], [1, 0], [1, 0]]),
+        ("一二三火五六七火九十", "火", [[3, 2], [1, 2], [3, 2], [1, 2]]),
+        ("abcdefgh\r\n$ ", "f", [[1, 1], [1, 1], [1, 1]]),
+    ])
+    func testFindPreviousWrapsAroundFromAContinuationRow(_ text: String, _ term: String, _ expected: [[Int]]) {
+        let terminal = makeTerminal(cols: 4, rows: 6)
+        let service = SearchService(terminal: terminal)
+        terminal.feed(text: text)
+
+        for place in expected {
+            let result = service.findPrevious(term: term)
+            #expect(result.map { [$0.row, $0.col] } == place)
+        }
+    }
+
+    /// The line of the selection is also the last line of the buffer.
+    @Test func testFindPreviousWrapsAroundInTheLastRow() {
+        let terminal = makeTerminal(cols: 10, rows: 2)
+        let service = SearchService(terminal: terminal)
+        terminal.feed(text: "top\r\nab ab")
+
+        #expect((0..<3).map { _ in service.findPrevious(term: "ab")?.col } == [3, 0, 3])
+
+        let single = SearchService(terminal: terminal)
+        #expect(single.findPrevious(term: "b a")?.row == 1)
+        #expect(single.findPrevious(term: "b a")?.row == 1)
+    }
+
     /// A line wrapped over a thousand rows is searched once, in a loop. Each
     /// row searched the rest of its line again after recursing up to the
     /// line's start, so a miss took seconds, counting matches restarted that
