@@ -1548,6 +1548,7 @@ open class Terminal {
         cold.moreFix = false
         if isReset {
             savedPrivateModes.removeAll()
+            cold.clearSavedMouseState()
 #if !SWIFTTERM_EMBEDDED
             kittyClipboardProtocol?.clear()
 #endif
@@ -4065,6 +4066,19 @@ open class Terminal {
         var foregroundOverride: (host: Color, osc: Color)? = nil
         /// As `foregroundOverride`, for OSC 11 and OSC 111.
         var backgroundOverride: (host: Color, osc: Color)? = nil
+        /// The mouse state that XTSAVE stored. As in xterm, the tracking modes
+        /// 1000 to 1003 share one value, the coordinate encodings share one,
+        /// and X10 tracking (9) has its own. Each holds the full state and not
+        /// one mode, so the order of the parameters has no effect.
+        var savedX10MouseMode: MouseMode? = nil
+        var savedMouseMode: MouseMode? = nil
+        var savedMouseProtocol: MouseProtocolEncoding? = nil
+
+        func clearSavedMouseState() {
+            savedX10MouseMode = nil
+            savedMouseMode = nil
+            savedMouseProtocol = nil
+        }
     }
 
     // As `reportedOnly`, this is after the hot fields. Internal, so that
@@ -6173,27 +6187,92 @@ open class Terminal {
         }
     }
 
+    // XTSAVE - Save DEC private mode values: CSI ? Pm s
+    //
+    // The alternate screen (47, 1047, 1049), the saved cursor (1048) and
+    // DECCOLM (3) are not supported here or in XTRESTORE.
     func cmdSavePrivateModes(_ pars: CsiParameters) {
         for mode in pars {
-            if let value = readDECPrivateMode(mode) {
-                savedPrivateModes[mode] = value
+            switch mode {
+            case 9:
+                cold.savedX10MouseMode = mouseMode
+            case 1000, 1001, 1002, 1003:
+                // 1001 (highlight tracking) is not implemented, but programs
+                // such as mc use it to save and restore the tracking state.
+                cold.savedMouseMode = mouseMode
+            case 1005, 1006, 1015, 1016:
+                cold.savedMouseProtocol = mouseProtocol
+            default:
+                if let value = readDECPrivateMode(mode) {
+                    savedPrivateModes[mode] = value
+                }
             }
         }
     }
 
+    // XTRESTORE - Restore DEC private mode values: CSI ? Pm r
+    //
+    // A mode that was not saved goes to its initial value. As in Ghostty, a
+    // restore does all that DECSET or DECRST does, such as the cursor move of DECOM.
     func cmdRestorePrivateModes(_ pars: CsiParameters) {
         for mode in pars {
-            guard let initialValue = defaultDECPrivateModeValue(mode) else { continue }
-            _ = applyDECPrivateMode(
-                mode,
-                value: savedPrivateModes[mode] ?? initialValue)
+            switch mode {
+            case 9:
+                restoreMouseMode(cold.savedX10MouseMode ?? .off)
+            case 1000, 1001, 1002, 1003:
+                restoreMouseMode(cold.savedMouseMode ?? .off)
+            case 1005, 1006, 1015, 1016:
+                mouseProtocol = cold.savedMouseProtocol ?? .x10
+            default:
+                guard let initialValue = defaultDECPrivateModeValue(mode) else { continue }
+                if savedPrivateModes[mode] ?? initialValue {
+                    setMode(mode, [UInt8 (ascii: "?")])
+                } else {
+                    resetMode(mode, [UInt8 (ascii: "?")])
+                }
+            }
+        }
+    }
+
+    private func restoreMouseMode(_ mode: MouseMode) {
+        // The setter always tells the delegate.
+        if mouseMode != mode {
+            mouseMode = mode
         }
     }
 
     private func readDECPrivateMode(_ mode: Int) -> Bool? {
         switch mode {
+        case 1:
+            return applicationCursor
+        case 4:
+            return smoothScroll
+        case 5:
+            return reverseColors
+        case 6:
+            return originMode
         case 7:
             return wraparound
+        case 12:
+            return cursorBlink
+        case 25:
+            return !cursorHidden
+        case 40:
+            return allow80To132
+        case 45:
+            return reverseWraparound
+        case 66:
+            return applicationKeypad
+        case 69:
+            return marginMode
+        case 95:
+            return noClearOnColumnChange
+        case 1004:
+            return sendFocus
+        case 1007:
+            return alternateScrollMode
+        case 1045:
+            return reverseWraparoundExtended
         case 41:
             return cold.moreFix
         case 67:
@@ -6225,9 +6304,9 @@ open class Terminal {
 
     private func defaultDECPrivateModeValue(_ mode: Int) -> Bool? {
         switch mode {
-        case 7:
+        case 7, 25, 1007:
             return true
-        case 41, 67:
+        case 1, 4, 5, 6, 12, 40, 41, 45, 66, 67, 69, 95, 1004, 1045:
             return false
         case _ where Terminal.reportedOnlyDECModes.contains(mode):
             return false
