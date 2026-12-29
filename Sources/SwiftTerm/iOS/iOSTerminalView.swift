@@ -488,8 +488,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
-    func sendCountedBackspaceKeys(_ count: Int) {
-        sendCountedBackspaces(count) { sendBackspaceKey() }
+    func sendCountedBackspaceKeys(_ count: Int, applyModifiers: Bool = false) {
+        sendCountedBackspaces(count) { sendBackspaceKey(applyModifiers: applyModifiers) }
     }
 
     /// A raw DEL, as `replace` has always sent, without the key encoding.
@@ -3491,8 +3491,19 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                              composing: kittyIsComposing)
     }
 
+    private func kittyReturnOrBackspaceKey(for keyCode: UIKeyboardHIDUsage) -> KittyFunctionalKey? {
+        switch keyCode {
+        case .keyboardReturnOrEnter:
+            return .enter
+        case .keyboardDeleteOrBackspace:
+            return .backspace
+        default:
+            return nil
+        }
+    }
+
     private func kittyKeyEvent(from key: UIKey, eventType: KittyKeyboardEventType, text: String? = nil) -> KittyKeyEvent? {
-        if let functionKey = kittyFunctionalKey(for: key.keyCode) {
+        if let functionKey = kittyFunctionalKey(for: key.keyCode) ?? kittyReturnOrBackspaceKey(for: key.keyCode) {
             let includeOption = optionAsMetaKey || functionKey == .leftAlt || functionKey == .rightAlt
             let modifiers = kittyModifiers(from: key, includeOption: includeOption)
             return KittyKeyEvent(key: .functional(functionKey),
@@ -3552,10 +3563,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
         if text == "\n" {
             resetInputBuffer()
-            if flags.contains(.reportAllKeys) {
-                var modifiers: KittyKeyboardModifiers = []
-                if controlActive { modifiers.insert(.ctrl) }
-                if metaActive { modifiers.insert(.alt) }
+            var modifiers: KittyKeyboardModifiers = []
+            if let pendingEvent, pendingEvent.key.keyCode == .keyboardReturnOrEnter {
+                modifiers = kittyModifiers(from: pendingEvent.key, includeOption: optionAsMetaKey)
+            }
+            if controlActive { modifiers.insert(.ctrl) }
+            if metaActive { modifiers.insert(.alt) }
+            let hasRealModifiers = !modifiers.subtracting([.capsLock, .numLock]).isEmpty
+            if flags.contains(.reportAllKeys) ||
+                (hasRealModifiers && !flags.isDisjoint(with: [.disambiguate, .reportEvents])) {
                 let sent = sendKittyEvent(KittyKeyEvent(key: .functional(.enter),
                                                         modifiers: modifiers,
                                                         eventType: .press,
@@ -3613,16 +3629,36 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         reportedKittyPresses.record(keyCode)
     }
 
-    private func sendBackspaceKey() {
+    private func sendBackspaceKey(applyModifiers: Bool = false) {
         let flags = withTerminal { $0.keyboardEnhancementFlags }
+        let controlActive = applyModifiers && (terminalAccessory?.controlModifier ?? controlModifier)
+        let metaActive = applyModifiers && metaModifier
+        if controlActive {
+            terminalAccessory?.controlModifier = false
+            controlModifier = false
+        }
+        if metaActive {
+            metaModifier = false
+        }
         if flags.isEmpty {
-            send([backspaceKeySendsControlH ? 8 : 0x7f])
+            let base: UInt8 = controlActive ? ControlCodes.BS : (backspaceKeySendsControlH ? 8 : 0x7f)
+            if metaActive {
+                send([0x1b, base])
+            } else {
+                send([base])
+            }
             return
         }
         let pendingEvent = pendingKittyKeyEvent
         pendingKittyKeyEvent = nil
+        var modifiers: KittyKeyboardModifiers = []
+        if let pendingEvent, pendingEvent.key.keyCode == .keyboardDeleteOrBackspace {
+            modifiers = kittyModifiers(from: pendingEvent.key, includeOption: optionAsMetaKey)
+        }
+        if controlActive { modifiers.insert(.ctrl) }
+        if metaActive { modifiers.insert(.alt) }
         let sent = sendKittyEvent(KittyKeyEvent(key: .functional(.backspace),
-                                                modifiers: [],
+                                                modifiers: modifiers,
                                                 eventType: .press,
                                                 text: nil,
                                                 shiftedKey: nil,
@@ -3790,6 +3826,12 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         var rangeStartIndex = rangeStartPosition.offset
         if rangeToDelete.isEmpty {
             resetKoreanResyllabificationTransaction()
+            if (terminalAccessory?.controlModifier ?? controlModifier) || metaModifier {
+                resetInputBuffer()
+                sendCountedBackspaceKeys(1, applyModifiers: true)
+                seedTextInputPlaceholder()
+                return
+            }
             // If there is no selected text, delete the character before the cursor
 
             if rangeStartIndex == 0 {
@@ -4074,6 +4116,48 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                         }
                     }
                     continue
+                }
+                if let specialKey = kittyReturnOrBackspaceKey(for: key.keyCode) {
+                    var modifiers = kittyModifiers(from: key, includeOption: optionAsMetaKey)
+                    let controlActive = terminalAccessory?.controlModifier ?? controlModifier
+                    let metaActive = metaModifier
+                    if controlActive { modifiers.insert(.ctrl) }
+                    if metaActive { modifiers.insert(.alt) }
+                    let hasRealModifiers = !modifiers.subtracting([.capsLock, .numLock]).isEmpty
+                    let handlesDirectly =
+                        (hasRealModifiers && !kittyFlags.isDisjoint(with: [.disambiguate, .reportEvents, .reportAllKeys]))
+                        || (kittyFlags.contains([.reportAllKeys, .reportEvents]) && !isKoreanTextInput)
+                    if handlesDirectly {
+                        if controlActive {
+                            terminalAccessory?.controlModifier = false
+                            controlModifier = false
+                        }
+                        if metaActive {
+                            metaModifier = false
+                        }
+                        resetInputBuffer()
+                        let pressEvent = KittyKeyEvent(key: .functional(specialKey),
+                                                       modifiers: modifiers,
+                                                       eventType: .press,
+                                                       text: nil,
+                                                       shiftedKey: nil,
+                                                       baseLayoutKey: nil,
+                                                       composing: kittyIsComposing)
+                        if sendKittyEvent(pressEvent) {
+                            didHandleEvent = true
+                            if kittyFlags.contains(.reportEvents) {
+                                reportedKittyPresses.record(key.keyCode)
+                            }
+                            startKeyRepeat(for: key.keyCode) { view in
+                                let repeatEvent = IOSKittyInputPolicy.repeatEvent(
+                                    from: pressEvent,
+                                    eventType: repeatEventType,
+                                    composing: view.kittyIsComposing)
+                                _ = view.sendKittyEvent(repeatEvent)
+                            }
+                        }
+                        continue
+                    }
                 }
                 if key.modifierFlags.contains(.control) || (optionAsMetaKey && key.modifierFlags.contains(.alternate)) {
                     if let kittyEvent = kittyTextEvent(from: key, eventType: .press),
