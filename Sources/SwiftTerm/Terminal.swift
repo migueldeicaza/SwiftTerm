@@ -5370,7 +5370,9 @@ open class Terminal {
         // After the moves above, which cancel it (xterm CursorRestore).
         buffer.pendingWrap = buffer.savedPendingWrap
         setCurrentAttribute(buffer.savedAttr)
-        charset = buffer.savedCharset
+        // As xterm and Ghostty: G0 to G3 and the active set, not only the active mapping.
+        gCharsets = buffer.savedGCharsets
+        setgLevel (buffer.savedGLevel)
         originMode = buffer.savedOriginMode
         setCharacterProtection(buffer.savedCharacterProtection)
     }
@@ -5937,7 +5939,8 @@ open class Terminal {
         buffer.savedY = buffer.y
         buffer.savedPendingWrap = buffer.pendingWrap
         buffer.savedAttr = curAttr
-        buffer.savedCharset = charset
+        buffer.savedGCharsets = gCharsets
+        buffer.savedGLevel = gLevel
         buffer.savedOriginMode = originMode
         buffer.savedCharacterProtection = characterProtection
     }
