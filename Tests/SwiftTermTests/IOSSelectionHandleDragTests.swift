@@ -8,14 +8,16 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct IOSSelectionHandleDragTests {
-    private final class Pan: UIPanGestureRecognizer {
+    private final class Pan: TerminalSelectionPanGestureRecognizer {
         var point = CGPoint.zero
+        var testTouchDown: CGPoint?
         var testTranslation = CGPoint.zero
         var testState: UIGestureRecognizer.State = .began
         override var state: UIGestureRecognizer.State {
             get { testState }
             set { testState = newValue }
         }
+        override var touchDownLocation: CGPoint? { testTouchDown ?? point }
         override func location(in view: UIView?) -> CGPoint { point }
         override func translation(in view: UIView?) -> CGPoint { testTranslation }
         override func setTranslation(_ translation: CGPoint, in view: UIView?) {
@@ -48,6 +50,7 @@ struct IOSSelectionHandleDragTests {
     }
 
     private func drag(_ view: TerminalView, _ pan: Pan, from: CGPoint, by: CGSize) {
+        pan.testTouchDown = from
         pan.point = from
         pan.testTranslation = .zero
         pan.testState = .began
@@ -55,6 +58,31 @@ struct IOSSelectionHandleDragTests {
         pan.point = CGPoint(x: from.x + by.width, y: from.y + by.height)
         pan.testState = .changed
         view.panSelectionHandler(pan)
+    }
+
+    @Test func handleFollowsRealTravelWhenTranslationDropsHysteresis() {
+        let (view, pan) = fixture()
+        let cell = view.cellDimension
+        let down = knob(view, last, above: false)
+
+        // UIKit removes ~10 points of pan hysteresis from translation at .began:
+        // real travel is 13 points left, while reported translation is only 3 points.
+        pan.testTouchDown = down
+        pan.point = CGPoint(x: down.x - 13, y: down.y)
+        pan.testTranslation = CGPoint(x: -3, y: 0)
+        pan.testState = .began
+        view.panSelectionHandler(pan)
+
+        let expectedAtBegan = Int((13 + cell.width / 2) / cell.width)
+        #expect(ends(view).start == first)
+        #expect(ends(view).end == Position(col: last.col - expectedAtBegan, row: 2))
+
+        // Continuing to 2 cells left from touch-down moves the end by 2 cells.
+        pan.point = CGPoint(x: down.x - 2 * cell.width, y: down.y)
+        pan.testState = .changed
+        view.panSelectionHandler(pan)
+        #expect(ends(view).start == first)
+        #expect(ends(view).end == Position(col: last.col - 2, row: 2))
     }
 
     @Test func pickingAHandleUpDoesNotMoveIt() {
@@ -95,6 +123,32 @@ struct IOSSelectionHandleDragTests {
         #expect(view.withTerminal { _ in view.selection.getSelectedText() } == "hello")
     }
 
+    @Test func aHandleCanDragBackPastTheLastColumnAfterLifting() {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        let cols = view.withTerminal { $0.cols }
+        view.feed(text: String(repeating: " ", count: cols - 5) + "hello")
+        view.withTerminal { terminal in
+            view.selection.selectWordOrExpression(at: Position(col: cols - 2, row: 0), in: terminal.displayBuffer)
+            view.selection.selectionMode = .character
+        }
+        let pan = Pan()
+        view.addGestureRecognizer(pan)
+
+        // Drag two cells left to "hel" and lift.
+        let rightEdge = Position(col: cols, row: 0)
+        drag(view, pan, from: knob(view, rightEdge, above: false), by: CGSize(width: -2 * view.cellDimension.width, height: 0))
+        pan.testState = .ended
+        view.panSelectionHandler(pan)
+        #expect(ends(view).end == Position(col: cols - 2, row: 0))
+        #expect(view.withTerminal { _ in view.selection.getSelectedText() } == "hel")
+
+        // A new drag from cols - 2 back right must reach col == cols and restore "hello".
+        let shrunkEnd = Position(col: cols - 2, row: 0)
+        drag(view, pan, from: knob(view, shrunkEnd, above: false), by: CGSize(width: 2 * view.cellDimension.width, height: 0))
+        #expect(ends(view).end == rightEdge)
+        #expect(view.withTerminal { _ in view.selection.getSelectedText() } == "hello")
+    }
+
     @Test func pickingAHandleUpInRightToLeftTextDoesNotMoveIt() {
         let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
         view.feed(text: "\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}\u{5d5}\u{5d6}\u{5d7}\u{5d8}\u{5d9} abc\r\n")
@@ -119,6 +173,7 @@ struct IOSSelectionHandleDragTests {
         // The pan is recognized 60 points to the right of the end knob,
         // too far to find the handle from there.
         let down = knob(view, last, above: false)
+        pan.testTouchDown = down
         pan.point = CGPoint(x: down.x + 60, y: down.y)
         pan.testTranslation = CGPoint(x: 60, y: 0)
         pan.testState = .began
@@ -126,6 +181,29 @@ struct IOSSelectionHandleDragTests {
 
         #expect(ends(view).start == first)
         #expect(ends(view).end == Position(col: last.col + Int((60 + cell.width / 2) / cell.width), row: 2))
+    }
+
+    @Test func twoNearHandlesPickTheOneAtTheRecordedTouchDownPoint() {
+        let (view, pan) = fixture()
+        let cell = view.cellDimension
+        let start = Position(col: 10, row: 2)
+        let end = Position(col: 12, row: 2)
+        view.withTerminal { _ in view.selection.setSelection(start: start, end: end) }
+
+        // Finger went down on the start knob, then moved down-right by (14, cellHeight)
+        // before recognition while UIKit reported translation (4, 0).
+        // `location - translation` lands right next to the end handle, but the recorded
+        // touch-down is on the start knob, so the start handle must be picked up
+        // (leaving the original end as the fixed pivot).
+        let down = knob(view, start, above: true)
+        pan.testTouchDown = down
+        pan.point = CGPoint(x: down.x + 14, y: down.y + cell.height)
+        pan.testTranslation = CGPoint(x: 4, y: 0)
+        pan.testState = .began
+        view.panSelectionHandler(pan)
+
+        #expect(ends(view).start == end)
+        #expect(ends(view).end.row == 3)
     }
 
     @Test func eachHandleMovesItsOwnEndAfterTheOtherWasDragged() {
@@ -158,6 +236,72 @@ struct IOSSelectionHandleDragTests {
 
         #expect(ends(view).start == before.start)
         #expect(ends(view).end == before.end)
+    }
+
+    @Test func aMissedDragEndedLeavesSelectionAndDoesNotShowMenu() {
+        let (view, pan) = fixture()
+        let cell = view.cellDimension
+        let before = ends(view)
+        view.lastLongSelect = nil
+        UIMenuController.shared.hideMenu()
+
+        let middle = CGPoint(x: 12 * cell.width, y: 2.5 * cell.height)
+        drag(view, pan, from: middle, by: CGSize(width: -3 * cell.width, height: cell.height))
+        pan.testState = .ended
+        view.panSelectionHandler(pan)
+
+        #expect(view.selectionActive)
+        #expect(ends(view).start == before.start)
+        #expect(ends(view).end == before.end)
+        #expect(view.lastLongSelect == nil)
+        #expect(!UIMenuController.shared.isMenuVisible)
+    }
+
+    @Test func aMissedDragCancelledKeepsSelectionActive() {
+        let (view, pan) = fixture()
+        let cell = view.cellDimension
+        let before = ends(view)
+
+        let middle = CGPoint(x: 12 * cell.width, y: 2.5 * cell.height)
+        drag(view, pan, from: middle, by: CGSize(width: -3 * cell.width, height: cell.height))
+        pan.testState = .cancelled
+        view.panSelectionHandler(pan)
+
+        #expect(view.selectionActive)
+        #expect(ends(view).start == before.start)
+        #expect(ends(view).end == before.end)
+    }
+
+    @Test func aHandleDragCancelledClearsSelection() {
+        let (view, pan) = fixture()
+        let cell = view.cellDimension
+
+        drag(view, pan, from: knob(view, last, above: false), by: CGSize(width: -2 * cell.width, height: 0))
+        pan.testState = .cancelled
+        view.panSelectionHandler(pan)
+
+        #expect(!view.selectionActive)
+    }
+
+    @Test func selectionPanGestureUsesSingleTouchAndDefersMissedDragsToScrollView() {
+        let (view, _) = fixture()
+        let cell = view.cellDimension
+        view.enableSelectionPanGesture()
+
+        let gesture = view.panSelectionGesture
+        #expect(gesture != nil)
+        #expect(gesture?.maximumNumberOfTouches == 1)
+        #expect(view.selectionPanShouldBeRequiredToFailBy(view.panGestureRecognizer))
+
+        let onEndKnob = knob(view, last, above: false)
+        let away = CGPoint(x: 12 * cell.width, y: 2.5 * cell.height)
+        #expect(view.shouldTrackSelectionPanTouch(at: onEndKnob))
+        #expect(!view.shouldTrackSelectionPanTouch(at: away))
+
+        // When no selection is active, the pan recognizer stays enabled for the
+        // non-selection path.
+        view.withTerminal { _ in view.selection.selectNone() }
+        #expect(view.shouldTrackSelectionPanTouch(at: away))
     }
 }
 #endif

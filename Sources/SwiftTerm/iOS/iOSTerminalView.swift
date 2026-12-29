@@ -1683,6 +1683,17 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             if col == origin.col && row == origin.row {
                 return origin
             }
+            if row >= 0 && col == terminal.cols {
+                let displayBuffer = terminal.displayBuffer
+                let hasBidi = row < displayBuffer.lines.count &&
+                    TerminalBidi.layout(row: row, buffer: displayBuffer,
+                                        cols: terminal.cols, terminal: terminal,
+                                        font: fontSet.normal,
+                                        hostPolicy: bidiHostPolicy) != nil
+                if !hasBidi {
+                    return Position (col: terminal.cols, row: row)
+                }
+            }
             return calculateTapHitLocked (point: point).grid
         }
     }
@@ -1690,21 +1701,21 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     @objc func panSelectionHandler (_ gestureRecognizer: UIPanGestureRecognizer) {
         switch gestureRecognizer.state {
         case .began:
-            isLocalPointerSelectionDrag = true
-            invalidatePointerForHiddenOverrideIfNeeded()
-            beginUserSelectionGesture()
-            // The pan is recognized after the finger has already moved, so
-            // look for the handle where the finger went down.
-            let location = gestureRecognizer.location (in: self)
-            let travel = gestureRecognizer.translation (in: self)
-            let touchDown = CGPoint (x: location.x - travel.x, y: location.y - travel.y)
+            // The pan is recognized after the finger has already moved, and
+            // UIKit removes its recognition hysteresis from `translation(in:)`.
+            // Use the touch-down location recorded in `touchesBegan` so the
+            // handle stays under the finger.
+            let touchDown = (gestureRecognizer as? TerminalSelectionPanGestureRecognizer)?.touchDownLocation
+                ?? gestureRecognizer.location (in: self)
             let cellSize = CGSize (width: cellDimension.width, height: cellDimension.height)
-            panDragsSelectionHandle = withTerminal { _ -> Bool in
-                guard selection.active,
-                      let handle = SelectionService.selectionHandle (
-                        at: touchDown, start: selection.start, end: selection.end,
-                        cellSize: cellSize) else {
-                    return false
+            let (selectionWasActive, pickedHandle) = withTerminal { _ -> (Bool, Bool) in
+                guard selection.active else {
+                    return (false, false)
+                }
+                guard let handle = SelectionService.selectionHandle (
+                    at: touchDown, start: selection.start, end: selection.end,
+                    cellSize: cellSize) else {
+                    return (true, false)
                 }
                 let anchor = SelectionService.selectionHandleAnchor (
                     handle, start: selection.start, end: selection.end, cellSize: cellSize)
@@ -1715,14 +1726,26 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 panSelectionHandleOrigin = handle == .start ? ordered.first : ordered.last
                 // The handle that was not picked up stays where it is.
                 selection.pivot = handle == .start ? ordered.last : ordered.first
-                return true
+                return (true, true)
             }
-            if panDragsSelectionHandle {
+            panDragsSelectionHandle = pickedHandle
+            if pickedHandle {
+                isLocalPointerSelectionDrag = true
+                invalidatePointerForHiddenOverrideIfNeeded()
+                beginUserSelectionGesture()
+                panStart = nil
                 let hit = selectionHandleDragHit (gestureRecognizer)
                 withTerminal { _ in selection.pivotExtend(bufferPosition: hit) }
                 requestDisplay()
                 break
             }
+            if selectionWasActive {
+                panStart = nil
+                break
+            }
+            isLocalPointerSelectionDrag = true
+            invalidatePointerForHiddenOverrideIfNeeded()
+            beginUserSelectionGesture()
             panStart = calculateTapHit(gesture: gestureRecognizer).grid
         case .changed:
             let absoluteY = gestureRecognizer.location (in: self).y - contentOffset.y
@@ -1735,7 +1758,6 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 let hit = selectionHandleDragHit (gestureRecognizer)
                 stopSelectionTimer()
                 withTerminal { _ in selection.pivotExtend(bufferPosition: hit) }
-                gestureRecognizer.setTranslation(CGPoint.zero, in: self)
                 if absoluteY < 0 || absoluteY > bounds.height {
                     startSelectionTimer {
                         let newPlace = CGRect (x: 0, y: max (0, self.contentOffset.y+absoluteY), width: self.bounds.width, height: self.bounds.height)
@@ -1758,24 +1780,34 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 }
             }
         case .ended:
+            let draggedHandle = panDragsSelectionHandle
+            panDragsSelectionHandle = false
+            panStart = nil
             if isLocalPointerSelectionDrag {
                 isLocalPointerSelectionDrag = false
                 invalidatePointerForHiddenOverrideIfNeeded()
             }
             stopSelectionTimer()
-            if withTerminal({ _ in selection.active }) {
+            if draggedHandle, withTerminal({ _ in selection.active }) {
                 endUserSelectionGesture()
                 showContextMenu (forRegion: makeContextMenuRegionForSelection(), pos: calculateTapHit(gesture: gestureRecognizer).grid)
             }
             break
         case .cancelled:
+            let draggedHandle = panDragsSelectionHandle
+            panDragsSelectionHandle = false
+            panStart = nil
             if isLocalPointerSelectionDrag {
                 isLocalPointerSelectionDrag = false
                 invalidatePointerForHiddenOverrideIfNeeded()
             }
             stopSelectionTimer()
-            withTerminal { _ in selection.active = false }
+            if draggedHandle {
+                withTerminal { _ in selection.active = false }
+            }
         case .failed:
+            panDragsSelectionHandle = false
+            panStart = nil
             if isLocalPointerSelectionDrag {
                 isLocalPointerSelectionDrag = false
                 invalidatePointerForHiddenOverrideIfNeeded()
@@ -1810,17 +1842,44 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         panGestureRecognizer.minimumNumberOfTouches = 1
     }
     
-    var panSelectionGesture: UIPanGestureRecognizer?
+    func shouldTrackSelectionPanTouch (at point: CGPoint) -> Bool {
+        guard terminal != nil else { return false }
+        let cellSize = CGSize (width: cellDimension.width, height: cellDimension.height)
+        return withTerminal { _ in
+            guard selection.active else {
+                // Keep the non-selection pan path working when no selection is active.
+                return true
+            }
+            return SelectionService.selectionHandle (
+                at: point, start: selection.start, end: selection.end,
+                cellSize: cellSize) != nil
+        }
+    }
+
+    func selectionPanShouldBeRequiredToFailBy (_ otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        otherGestureRecognizer === panGestureRecognizer || otherGestureRecognizer === panMouseGesture
+    }
+
+    var panSelectionGesture: TerminalSelectionPanGestureRecognizer?
+    private var selectionPanDelegate: SelectionPanGestureDelegate?
     func enableSelectionPanGesture () {
         guard panSelectionGesture == nil else {
             return
         }
-        let gesture = UIPanGestureRecognizer (target: self, action: #selector(panSelectionHandler))
+        let gesture = TerminalSelectionPanGestureRecognizer (target: self, action: #selector(panSelectionHandler))
+        gesture.shouldTrackTouch = { [weak self] point in
+            self?.shouldTrackSelectionPanTouch (at: point) ?? false
+        }
+        let delegate = SelectionPanGestureDelegate (terminalView: self)
+        selectionPanDelegate = delegate
+        gesture.delegate = delegate
         addGestureRecognizer(gesture)
         self.panSelectionGesture = gesture
     }
     
     func disableSelectionPanGesture() {
+        panDragsSelectionHandle = false
+        panStart = nil
         if isLocalPointerSelectionDrag {
             isLocalPointerSelectionDrag = false
             invalidatePointerForHiddenOverrideIfNeeded()
@@ -1830,6 +1889,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
         removeGestureRecognizer(gesture)
         panSelectionGesture = nil
+        selectionPanDelegate = nil
     }
     
     func setupGestures ()
@@ -4900,6 +4960,20 @@ private final class SingleTapGestureDelegate: NSObject, UIGestureRecognizerDeleg
                            shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         guard otherGestureRecognizer === doubleTap else { return false }
         return !(terminalView?.singleTapSkipsDoubleTapWait(gestureRecognizer) ?? false)
+    }
+}
+
+@MainActor
+private final class SelectionPanGestureDelegate: NSObject, UIGestureRecognizerDelegate {
+    private weak var terminalView: TerminalView?
+
+    init(terminalView: TerminalView) {
+        self.terminalView = terminalView
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        terminalView?.selectionPanShouldBeRequiredToFailBy(otherGestureRecognizer) ?? false
     }
 }
 
