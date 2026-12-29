@@ -149,6 +149,36 @@ struct IOSSelectionHandleDragTests {
         #expect(view.withTerminal { _ in view.selection.getSelectedText() } == "hello")
     }
 
+    @Test func startHandleAtRightEdgeOfEarlierRowStaysOnLastColumn() {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        let cols = view.withTerminal { $0.cols }
+        let row0 = String(repeating: "a", count: cols)
+        view.feed(text: row0 + "\r\nsecond\r\n")
+        let start = Position(col: 2, row: 0)
+        let end = Position(col: 6, row: 1)
+        view.withTerminal { _ in view.selection.setSelection(start: start, end: end) }
+        let pan = Pan()
+        view.addGestureRecognizer(pan)
+
+        // Drag the start handle past the right edge of row 0: start must stop at
+        // cols - 1 so row 0 keeps its last character instead of producing a leading "\n".
+        let down = knob(view, start, above: true)
+        drag(view, pan, from: down, by: CGSize(width: CGFloat(cols) * view.cellDimension.width, height: 0))
+        #expect(ends(view).start == Position(col: cols - 1, row: 0))
+        #expect(ends(view).end == end)
+        #expect(view.withTerminal { _ in view.selection.getSelectedText() } == "a\nsecond")
+    }
+
+    @Test func disableSelectionPanGestureStopsAutoscrollTimer() {
+        let (view, _) = fixture()
+        view.enableSelectionPanGesture()
+        view.startSelectionTimer {}
+        #expect(view.panTask != nil)
+
+        view.disableSelectionPanGesture()
+        #expect(view.panTask == nil)
+    }
+
     @Test func pickingAHandleUpInRightToLeftTextDoesNotMoveIt() {
         let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
         view.feed(text: "\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}\u{5d5}\u{5d6}\u{5d7}\u{5d8}\u{5d9} abc\r\n")

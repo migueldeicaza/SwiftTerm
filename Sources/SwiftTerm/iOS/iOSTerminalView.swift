@@ -1684,14 +1684,17 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 return origin
             }
             if row >= 0 && col == terminal.cols {
-                let displayBuffer = terminal.displayBuffer
-                let hasBidi = row < displayBuffer.lines.count &&
-                    TerminalBidi.layout(row: row, buffer: displayBuffer,
-                                        cols: terminal.cols, terminal: terminal,
-                                        font: fontSet.normal,
-                                        hostPolicy: bidiHostPolicy) != nil
-                if !hasBidi {
-                    return Position (col: terminal.cols, row: row)
+                let candidate = Position (col: terminal.cols, row: row)
+                if let pivot = selection.pivot, Position.compare (candidate, pivot) == .after {
+                    let displayBuffer = terminal.displayBuffer
+                    let hasBidi = row < displayBuffer.lines.count &&
+                        TerminalBidi.layout(row: row, buffer: displayBuffer,
+                                            cols: terminal.cols, terminal: terminal,
+                                            font: fontSet.normal,
+                                            hostPolicy: bidiHostPolicy) != nil
+                    if !hasBidi {
+                        return candidate
+                    }
                 }
             }
             return calculateTapHitLocked (point: point).grid
@@ -1880,6 +1883,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     func disableSelectionPanGesture() {
         panDragsSelectionHandle = false
         panStart = nil
+        stopSelectionTimer()
         if isLocalPointerSelectionDrag {
             isLocalPointerSelectionDrag = false
             invalidatePointerForHiddenOverrideIfNeeded()
