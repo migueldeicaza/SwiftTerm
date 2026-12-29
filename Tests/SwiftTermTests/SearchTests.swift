@@ -394,6 +394,37 @@ final class SearchTests {
         }
     }
 
+    /// The first match of a wrapped line can be on a continuation row. The
+    /// next search in reverse goes around to the last match of that line.
+    @Test(arguments: [
+        ("今天我们来测试终端\r\n$ ", "我", [[1, 0], [1, 0], [1, 0]]),
+        ("一二三火五六七火九十", "火", [[3, 2], [1, 2], [3, 2], [1, 2]]),
+        ("abcdefgh\r\n$ ", "f", [[1, 1], [1, 1], [1, 1]]),
+    ])
+    func testFindPreviousWrapsAroundFromAContinuationRow(_ text: String, _ term: String, _ expected: [[Int]]) {
+        let terminal = makeTerminal(cols: 4, rows: 6)
+        let service = SearchService(terminal: terminal)
+        terminal.feed(text: text)
+
+        for place in expected {
+            let result = service.findPrevious(term: term)
+            #expect(result.map { [$0.row, $0.col] } == place)
+        }
+    }
+
+    /// The line of the selection is also the last line of the buffer.
+    @Test func testFindPreviousWrapsAroundInTheLastRow() {
+        let terminal = makeTerminal(cols: 10, rows: 2)
+        let service = SearchService(terminal: terminal)
+        terminal.feed(text: "top\r\nab ab")
+
+        #expect((0..<3).map { _ in service.findPrevious(term: "ab")?.col } == [3, 0, 3])
+
+        let single = SearchService(terminal: terminal)
+        #expect(single.findPrevious(term: "b a")?.row == 1)
+        #expect(single.findPrevious(term: "b a")?.row == 1)
+    }
+
     /// A line wrapped over a thousand rows is searched once, in a loop. Each
     /// row searched the rest of its line again after recursing up to the
     /// line's start, so a miss took seconds, counting matches restarted that
