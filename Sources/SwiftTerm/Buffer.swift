@@ -2069,7 +2069,7 @@ public final class Buffer {
                     if self.y < newRows - 1 {
                         self.y += 1
                         lines.pop ()
-                    } else {
+                    } else if yBase < lines.maxLength - newRows {
                         yBase += 1
                         yDisp += 1
                     }
