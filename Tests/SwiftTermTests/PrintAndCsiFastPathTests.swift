@@ -157,6 +157,33 @@ struct PrintAndCsiFastPathTests {
         #expect(terminal.buffer.x == 2)
     }
 
+    @Test(arguments: [
+        // The wide character does not fit with DECAWM reset, so it is dropped.
+        ["\u{1b}[1;9H\u{1F590}", "\u{1b}[?7l\u{1b}[1;10H", "\u{4E2D}", "\u{1F3FE}"],
+        ["\u{1b}[1;9H\u{1F590}", "\u{1b}[?7l", "\u{4E2D}", "\u{1F3FE}"],
+        ["\u{1b}[1;9H\u{1F590}", "\u{1b}[?7l", "\u{4E2D}\u{4E2D}", "\u{1F3FE}"],
+        ["\u{1b}[1;9H\u{1F590}", "\u{1b}[?7l", "\u{4E2D}\u{1F3FE}"]
+    ])
+    func aModifierAfterADroppedScalarDoesNotJoinTheCellBefore(feeds: [String]) {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 2)
+        for feed in feeds { terminal.feed(text: feed) }
+        #expect(terminal.buffer.lines[0].packedView(at: 8).getScalarValues() == [0x1F590])
+    }
+
+    // Each move ends to the right of a hand in column 1 that the last print
+    // did not write. The skin tone in the next feed must not join that hand.
+    @Test(arguments: [
+        "\u{1b}[?45h\u{1b}[D", "\u{1b}[?1045h\u{1b}[D", "\u{1b}[?45h\u{8}", "\u{1b}[D", "\u{8}",
+        "\u{1b}[2G", "\u{1b}[2`", "\u{1b}[1;2H", "\u{1b}[1;2f", "\r\u{1b}[C", "\r\u{1b}[a"
+    ])
+    func aModifierAfterACursorMoveDoesNotJoinTheCellBefore(move: String) {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 2)
+        for feed in ["\r", "\u{1F590}", "\u{1b}[2G", "\u{1F590}", move, "\u{1F3FE}"] {
+            terminal.feed(text: feed)
+        }
+        #expect(terminal.buffer.lines[0].packedView(at: 0).getScalarValues() == [0x1F590])
+    }
+
     private func expectSameState(_ lhs: Terminal, _ rhs: Terminal, _ label: Comment) {
         #expect(lhs.buffer.x == rhs.buffer.x, label)
         #expect(lhs.buffer.y == rhs.buffer.y, label)

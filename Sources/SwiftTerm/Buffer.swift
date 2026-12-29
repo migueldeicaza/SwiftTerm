@@ -2422,7 +2422,9 @@ public final class Buffer {
         return consumed
     }
 
-    func insertCharacter(_ inputCell: PackedCell) {
+    /// Returns false when it dropped the character and wrote no cell.
+    @discardableResult
+    func insertCharacter(_ inputCell: PackedCell) -> Bool {
         // D.1: stamp the OSC 133 role once, here at the insertion funnel, from
         // the buffer's own classification. No caller can forget to stamp, and
         // during ordinary output `semanticContent` is `.none` (a no-op).
@@ -2453,7 +2455,7 @@ public final class Buffer {
                 wrapCursorToNextLine(screenEdge: screenEdge)
                 // row changed, get it again
             } else if _x + chWidth - 1 > right {
-                return
+                return false
             }
         }
         // A wide glyph in a region of one column on the last column has no
@@ -2461,7 +2463,7 @@ public final class Buffer {
         // reset: a head without a tail makes the line seem one cell longer
         // than it is, and reflow then reads past the line.
         if _x + chWidth > _cols {
-            return
+            return false
         }
         let bufferRow = _lines[_y+_yBase]
 
@@ -2508,6 +2510,7 @@ public final class Buffer {
         } else {
             _x = last + 1
         }
+        return true
     }
     
 #if !SWIFTTERM_EMBEDDED
