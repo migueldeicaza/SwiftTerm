@@ -146,6 +146,17 @@ struct PrintAndCsiFastPathTests {
         expectSameState(whole, single, "byte at a time")
     }
 
+    @Test(arguments: ["\r", "\u{1b}[1;1H", "\u{1b}8"])
+    func aModifierInTheNextFeedJoinsTheScalarAfterACursorMove(move: String) {
+        // The cursor move starts a new grapheme for the hand only. The skin
+        // tone in the next feed belongs to the hand.
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 2)
+        terminal.feed(text: move + "\u{1F590}")
+        terminal.feed(text: "\u{1F3FE}")
+        #expect(terminal.buffer.lines[0].packedView(at: 0).getScalarValues() == [0x1F590, 0x1F3FE])
+        #expect(terminal.buffer.x == 2)
+    }
+
     private func expectSameState(_ lhs: Terminal, _ rhs: Terminal, _ label: Comment) {
         #expect(lhs.buffer.x == rhs.buffer.x, label)
         #expect(lhs.buffer.y == rhs.buffer.y, label)

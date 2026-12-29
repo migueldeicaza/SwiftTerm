@@ -2258,6 +2258,8 @@ open class Terminal {
         buffer.insertCharacter(makePackedCell(styleID: curStyleID, scalar: scalar, width: Int8(width),
                                               payloadCode: resolveActiveHyperlinkPayloadCode()))
         updateRange(borrowing: buffer, buffer.y)
+        // As every other print path: the next scalar can join this one.
+        cursorStartsNewGrapheme = false
         readingBuffer.repeatGraphic = .scalar(value, Int8(width))
         return true
     }
