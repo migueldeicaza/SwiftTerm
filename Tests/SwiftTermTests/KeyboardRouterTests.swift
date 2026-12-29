@@ -245,6 +245,29 @@ struct KeyboardRouterTests {
         #expect(String(decoding: capture.sent, as: UTF8.self) == "\u{1b}[D\u{1b}[1;1:3D")
     }
 
+    /// The release of Shift-Tab reports Tab, as its press does. AppKit gives
+    /// U+0019 (back tab) as the character of the key.
+    @Test(arguments: [NSEvent.ModifierFlags.shift, []]) func tabReleaseMatchesItsPress(modifiers: NSEvent.ModifierFlags) throws {
+        let host = RecordingHost(frame: .zero)
+        // All flags but the associated text (alternate keys included).
+        host.keyboardModes = TerminalKeyboardModes(kittyFlags: [.disambiguate, .reportEvents, .reportAlternates, .reportAllKeys])
+        let router = TerminalKeyboardRouter(host: host)
+        let shifted = modifiers.contains(.shift)
+        host.interpret = { _ in
+            router.doCommand(shifted ? #selector(NSResponder.insertBacktab(_:)) : #selector(NSResponder.insertTab(_:)))
+        }
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            let characters = shifted ? "\u{19}" : "\t"
+            let event = try #require(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                                                      windowNumber: 0, context: nil, characters: characters,
+                                                      charactersIgnoringModifiers: characters, isARepeat: false,
+                                                      keyCode: 48))
+            if type == .keyDown { router.keyDown(event) } else { router.keyUp(event) }
+        }
+        let sent = (host.keys.map(\.bytes) + host.bytes).map { String(decoding: $0, as: UTF8.self) }
+        #expect(sent == (shifted ? ["\u{1b}[9;2u", "\u{1b}[9;2:3u"] : ["\u{1b}[9u", "\u{1b}[9;1:3u"]))
+    }
+
     /// Records the events that go to the input system.
     private final class RecordingView: TerminalView {
         var interpreted: [NSEvent] = []

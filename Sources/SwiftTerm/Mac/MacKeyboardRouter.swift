@@ -439,8 +439,11 @@ public final class TerminalKeyboardRouter {
                 }
             }
 
-            if optionIsMeta(for: event) && eventFlags.contains(.option),
-               sendMetaTextlessKey(event, eventType: repeatEventType) {
+            if eventFlags.contains(.control) || (optionIsMeta(for: event) && eventFlags.contains(.option)),
+               let key = textlessKey(for: event),
+               sendKittyFunctionalKey(key,
+                                      modifiers: kittyModifiers(from: event, includeOption: optionIsMeta(for: event)),
+                                      eventType: repeatEventType) {
                 return
             }
 
@@ -677,43 +680,46 @@ public final class TerminalKeyboardRouter {
         }
         if !isComposing {
             let mods: KittyKeyboardModifiers
+            let eventType: KittyKeyboardEventType
             if let pending = pendingKittyKeyEvent {
                 mods = kittyModifiers(from: pending.event, includeOption: optionIsMeta(for: pending.event))
+                eventType = (pending.event.isARepeat && keyboardEnhancementFlags.contains(.reportEvents)) ? .repeatPress : .press
             } else {
                 mods = []
+                eventType = .press
             }
             switch selector {
             case #selector(NSResponder.insertNewline(_:)):
-                if sendKittyFunctionalKey(.enter, modifiers: mods) { return }
+                if sendKittyFunctionalKey(.enter, modifiers: mods, eventType: eventType) { return }
             case #selector(NSResponder.cancelOperation(_:)):
-                if sendKittyFunctionalKey(.escape, modifiers: mods) { return }
+                if sendKittyFunctionalKey(.escape, modifiers: mods, eventType: eventType) { return }
             case #selector(NSResponder.deleteBackward(_:)):
-                if sendKittyFunctionalKey(.backspace, modifiers: mods) { return }
+                if sendKittyFunctionalKey(.backspace, modifiers: mods, eventType: eventType) { return }
             case #selector(NSResponder.moveUp(_:)):
-                if sendKittyFunctionalKey(.up, modifiers: mods) { return }
+                if sendKittyFunctionalKey(.up, modifiers: mods, eventType: eventType) { return }
             case #selector(NSResponder.moveDown(_:)):
-                if sendKittyFunctionalKey(.down, modifiers: mods) { return }
+                if sendKittyFunctionalKey(.down, modifiers: mods, eventType: eventType) { return }
             case #selector(NSResponder.moveLeft(_:)):
-                if sendKittyFunctionalKey(.left, modifiers: mods) { return }
+                if sendKittyFunctionalKey(.left, modifiers: mods, eventType: eventType) { return }
             case #selector(NSResponder.moveRight(_:)):
-                if sendKittyFunctionalKey(.right, modifiers: mods) { return }
+                if sendKittyFunctionalKey(.right, modifiers: mods, eventType: eventType) { return }
             case #selector(NSResponder.insertTab(_:)):
-                if sendKittyFunctionalKey(.tab, modifiers: mods) { return }
+                if sendKittyFunctionalKey(.tab, modifiers: mods, eventType: eventType) { return }
             case #selector(NSResponder.insertBacktab(_:)):
-                if sendKittyFunctionalKey(.tab, modifiers: mods.union([.shift])) { return }
+                if sendKittyFunctionalKey(.tab, modifiers: mods.union([.shift]), eventType: eventType) { return }
             case #selector(NSResponder.moveToBeginningOfLine(_:)):
-                if sendKittyFunctionalKey(.home, modifiers: mods) { return }
+                if sendKittyFunctionalKey(.home, modifiers: mods, eventType: eventType) { return }
             case #selector(NSResponder.scrollToBeginningOfDocument(_:)):
-                if sendKittyFunctionalKey(.home, modifiers: mods) { return }
+                if sendKittyFunctionalKey(.home, modifiers: mods, eventType: eventType) { return }
             case #selector(NSResponder.moveToEndOfLine(_:)):
-                if sendKittyFunctionalKey(.end, modifiers: mods) { return }
+                if sendKittyFunctionalKey(.end, modifiers: mods, eventType: eventType) { return }
             case #selector(NSResponder.scrollToEndOfDocument(_:)):
-                if sendKittyFunctionalKey(.end, modifiers: mods) { return }
+                if sendKittyFunctionalKey(.end, modifiers: mods, eventType: eventType) { return }
             case #selector(NSResponder.scrollPageUp(_:)):
                 fallthrough
             case #selector(NSResponder.pageUp(_:)):
                 if host.keyboardModes.applicationCursor {
-                    if sendKittyFunctionalKey(.pageUp, modifiers: mods) { return }
+                    if sendKittyFunctionalKey(.pageUp, modifiers: mods, eventType: eventType) { return }
                 } else {
                     host.keyboardRouterScrollPage(up: true)
                     return
@@ -722,7 +728,7 @@ public final class TerminalKeyboardRouter {
                 fallthrough
             case #selector(NSResponder.pageDown(_:)):
                 if host.keyboardModes.applicationCursor {
-                    if sendKittyFunctionalKey(.pageDown, modifiers: mods) { return }
+                    if sendKittyFunctionalKey(.pageDown, modifiers: mods, eventType: eventType) { return }
                 } else {
                     host.keyboardRouterScrollPage(up: false)
                     return
@@ -1357,7 +1363,7 @@ public final class TerminalKeyboardRouter {
     }
 
     private func kittyKeyEvent(from event: NSEvent, eventType: KittyKeyboardEventType, text: String? = nil) -> KittyKeyEvent? {
-        if let functionKey = kittyFunctionalKey(from: event) {
+        if let functionKey = kittyFunctionalKey(from: event) ?? textlessKey(for: event) {
             let modifiers = kittyModifiers(from: event, includeOption: optionIsMeta(for: event))
             return KittyKeyEvent(key: .functional(functionKey),
                                  modifiers: modifiers,
