@@ -223,6 +223,9 @@ public final class Buffer {
     /// uses padding after the previous one, so no other field moves.
     var savedPendingWrap: Bool = false
 
+    /// The active set (GL) that DECSC saved: an index into `savedGCharsets`.
+    var savedGLevel: UInt8 = 0
+
     /**
      * The left margin, 0-indexed, used when marginMode is turned on
      */
@@ -254,10 +257,16 @@ public final class Buffer {
      */
     public var savedAttr = CharData.defaultAttr
     
+    /// The G0 to G3 designations that DECSC saved.
+    var savedGCharsets: [[UInt8:String]?] = [CharSets.defaultCharset, nil, nil, nil]
+
     /**
-     * This tracks the current charset
+     * The saved charset that DECRC makes active: the saved designation of the saved active set.
      */
-    public var savedCharset: [UInt8:String]? = nil
+    public var savedCharset: [UInt8:String]? {
+        get { savedGCharsets[Int(savedGLevel)] }
+        set { savedGCharsets[Int(savedGLevel)] = newValue }
+    }
     
     var hasScrollback : Bool
     var cols: Int {
@@ -1023,7 +1032,8 @@ public final class Buffer {
         savedAttr = CharData.defaultAttr
         savedY = 0
         savedX = 0
-        savedCharset = CharSets.defaultCharset
+        savedGCharsets = [CharSets.defaultCharset, nil, nil, nil]
+        savedGLevel = 0
         marginRight = cols-1
         marginLeft = 0
         savedOriginMode = false
