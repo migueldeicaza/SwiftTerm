@@ -70,22 +70,22 @@ struct IOSKittyInputPolicyTests {
 
     @Test func reportedPressesFinishOnlyTheMatchingKey() {
         var presses = IOSKittyReportedPresses<Int>()
-        presses.record(4)
-        presses.record(7)
+        presses.record(4, reported: .unicode(106))
+        presses.record(7, reported: .functional(.enter))
 
         let finishedUnknown = presses.finish(9)
         let finishedFirst = presses.finish(4)
         let finishedFirstAgain = presses.finish(4)
         let finishedSecond = presses.finish(7)
-        #expect(!finishedUnknown)
-        #expect(finishedFirst)
-        #expect(!finishedFirstAgain)
-        #expect(finishedSecond)
+        #expect(finishedUnknown == nil)
+        guard case .unicode(106)? = finishedFirst else { Issue.record("Expected J"); return }
+        #expect(finishedFirstAgain == nil)
+        guard case .functional(.enter)? = finishedSecond else { Issue.record("Expected Enter"); return }
 
-        presses.record(11)
+        presses.record(11, reported: .unicode(99))
         presses.removeAll()
         let finishedAfterReset = presses.finish(11)
-        #expect(!finishedAfterReset)
+        #expect(finishedAfterReset == nil)
     }
 }
 #endif

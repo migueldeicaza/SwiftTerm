@@ -263,7 +263,7 @@ extension TerminalView: UITextInput {
 
         beginTextInputEdit()
 
-        if let newText = markedText {
+        if let newText = markedText, !newText.isEmpty {
             textInputStorage.replaceSubrange(rangeToReplace.fullRange(in: textInputStorage), with: newText)
             // Figure out the new selection range
             let rangeStartIndex = rangeStartPosition.offset
@@ -288,17 +288,23 @@ extension TerminalView: UITextInput {
         endTextInputEdit()
     }
 
-    func resetInputBuffer (_ loc: String = #function)
+    func resetInputBuffer (_ loc: String = #function, deferDelegateNotification: Bool = false)
     {
         uitiLog("resetInputBuffer() from \(loc) \(textInputStateDescription())")
-        beginTextInputEdit()
+        if !deferDelegateNotification { beginTextInputEdit() }
         pendingAutoPeriodDeleteWasSpace = false
         resetKoreanResyllabificationTransaction()
         textInputStorage = ""
         textInputStorageIsPlaceholder = false
         _selectedTextRange = TextRange (from: TextPosition(offset: 0), to: TextPosition(offset: 0))
         _markedTextRange = nil
-        endTextInputEdit()
+        if deferDelegateNotification {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.textInputStorage.isEmpty, self._markedTextRange == nil else { return }
+                self.beginTextInputEdit()
+                self.endTextInputEdit()
+            }
+        } else { endTextInputEdit() }
     }
 
     /// The keyboard repeats delete only while the text before the cursor is not empty. That
@@ -344,25 +350,6 @@ extension TerminalView: UITextInput {
         resetInputBuffer()
     }
 
-    public func unmarkText() {
-        uitiLog("unmarkText() \(textInputStateDescription())")
-        if let previouslyMarkedRange = _markedTextRange {
-            // Ensure that multi-char input (Chinese-Japanese keyboards) works:
-            if let previouslyMarkedText = text(in: previouslyMarkedRange) {
-                if previouslyMarkedText.count > 0 {
-                    uitiLog("unmarkText commit:\(previouslyMarkedText.debugDescription) range:\(previouslyMarkedRange)")
-                    insertText(previouslyMarkedText)
-                    return
-                }
-            }
-            beginTextInputEdit()
-            let rangeEndPosition = previouslyMarkedRange.endPosition
-            _selectedTextRange = TextRange(from: rangeEndPosition, to: rangeEndPosition)
-            _markedTextRange = nil
-            endTextInputEdit()
-        }        
-    }
-    
     public var beginningOfDocument: UITextPosition {
         return TextPosition(offset: 0)
     }
