@@ -84,6 +84,25 @@ struct ColumnModeTests {
         #expect(margins(terminal.buffer) == [0, 4, 0, 131])
     }
 
+    @Test func columnChangeOnTheAlternateScreenKeepsTheNormalMarginsInItsGrid() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 80, rows: 24)
+        terminal.feed(text: "\u{1b}[?1049h\u{1b}[?40h\u{1b}[?3h\u{1b}[?69h")
+        // The normal buffer keeps its grid until it is active again, so the
+        // margins must agree with that grid and not with the terminal size.
+        #expect(terminal.normalBuffer.marginRight == terminal.normalBuffer.cols - 1)
+        #expect(terminal.normalBuffer.scrollBottom == terminal.normalBuffer.rows - 1)
+        terminal.resize(cols: 80, rows: 24)
+        terminal.feed(text: "\u{1b}[?1049l")
+        #expect(terminal.marginMode)
+        #expect(terminal.buffer.marginRight == 79)
+        #expect(terminal.buffer.scrollBottom == 23)
+        // The wrong margin stopped the process here.
+        guard terminal.buffer.marginRight == 79 else { return }
+        terminal.feed(text: "\r" + String(repeating: "x", count: 100))
+        #expect(TerminalTestHarness.lineText(buffer: terminal.buffer, row: 0) == String(repeating: "x", count: 80))
+        #expect(TerminalTestHarness.lineText(buffer: terminal.buffer, row: 1) == String(repeating: "x", count: 20))
+    }
+
     @Test func columnChangeDropsCellsPastTheNewWidth() {
         let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 80, rows: 5)
         terminal.feed(text: "\(esc)[?40h\(esc)[?1049h\(esc)[?3h\(esc)[1;100Hstale\(esc)[?3l")

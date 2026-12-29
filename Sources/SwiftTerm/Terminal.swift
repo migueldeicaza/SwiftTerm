@@ -2255,9 +2255,13 @@ open class Terminal {
         }
         guard previous != 0x200D, !UnicodeUtil.isGraphemePrepend(previous) else { return false }
         updateRange(borrowing: buffer, buffer.y)
-        buffer.insertCharacter(makePackedCell(styleID: curStyleID, scalar: scalar, width: Int8(width),
-                                              payloadCode: resolveActiveHyperlinkPayloadCode()))
+        let inserted = buffer.insertCharacter(
+            makePackedCell(styleID: curStyleID, scalar: scalar, width: Int8(width),
+                           payloadCode: resolveActiveHyperlinkPayloadCode()))
         updateRange(borrowing: buffer, buffer.y)
+        // The next scalar can join this one. If this one was dropped, the next
+        // must not join the unrelated cell before the cursor.
+        cursorStartsNewGrapheme = !inserted
         readingBuffer.repeatGraphic = .scalar(value, Int8(width))
         return true
     }
@@ -2824,10 +2828,13 @@ open class Terminal {
                 //if screenReaderMode {
                 //    emitChar (ch)
                 //}
-                buffer.insertCharacter(makePackedCell(styleID: curStyleID,
-                                                      scalar: firstScalar,
-                                                      width: Int8(chWidth),
-                                                      payloadCode: hyperlinkPayloadCode))
+                if !buffer.insertCharacter(makePackedCell(styleID: curStyleID,
+                                                          scalar: firstScalar,
+                                                          width: Int8(chWidth),
+                                                          payloadCode: hyperlinkPayloadCode)) {
+                    // Dropped: see insertPlainScalar.
+                    cursorStartsNewGrapheme = true
+                }
                 if !hasNext() { readingBuffer.repeatGraphic = .scalar(firstScalarValue, Int8(chWidth)) }
                 previousScalar = firstScalarValue
             }
@@ -4749,6 +4756,7 @@ open class Terminal {
     /// the current row wrapped from.
     func reverseWrapBackward (count: Int)
     {
+        cursorStartsNewGrapheme = true
         let buffer = self.buffer
         let wasPendingWrap = buffer.pendingWrap
         restrictCursor()
@@ -5364,7 +5372,6 @@ open class Terminal {
         setCurrentAttribute(buffer.savedAttr)
         charset = buffer.savedCharset
         originMode = buffer.savedOriginMode
-        setMarginMode(buffer.savedMarginMode)
         setCharacterProtection(buffer.savedCharacterProtection)
     }
 
@@ -5932,7 +5939,6 @@ open class Terminal {
         buffer.savedAttr = curAttr
         buffer.savedCharset = charset
         buffer.savedOriginMode = originMode
-        buffer.savedMarginMode = marginMode
         buffer.savedCharacterProtection = characterProtection
     }
 
@@ -7242,11 +7248,12 @@ open class Terminal {
         resize(cols: columns, rows: rows)
         setMarginMode(false)
         // As in xterm, DECCOLM resets the margins of the two buffers, not only the active buffer.
+        // While the alternate screen is active, the normal buffer keeps its old grid. Use the size of each page.
         for page in [normalBuffer, altBuffer] {
             page.scrollTop = 0
-            page.scrollBottom = rows - 1
+            page.scrollBottom = page.rows - 1
             page.marginLeft = 0
-            page.marginRight = cols - 1
+            page.marginRight = page.cols - 1
         }
         buffer.x = 0
         buffer.y = 0
@@ -9156,12 +9163,10 @@ open class Terminal {
     //
     // ESC n
     // ESC o
-    // ESC |
-    // ESC }
-    // ESC ~
     //   DEC mnemonic: LS (https://vt100.net/docs/vt510-rm/LS.html)
     //   When you use a locking shift, the character set remains in GL or GR until
-    //   you use another locking shift. (partly supported)
+    //   you use another locking shift. Only GL is supported: the parser ignores
+    //   the shifts into GR (ESC |, ESC } and ESC ~).
     //
     func setgLevel (_ v: UInt8)
     {
