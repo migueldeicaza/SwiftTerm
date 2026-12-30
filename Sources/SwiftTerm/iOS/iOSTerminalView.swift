@@ -4217,16 +4217,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 }
                 continue
             }
-            // Option+Enter and Option+Backspace when only the functional keys
-            // take Option as Meta. With `optionAsMetaKey` on, the switch below
-            // handles them.
+            // Meta+Enter and Meta+Backspace. The encoder selects the bytes:
+            // UIKit supplies U+0008 as the characters of Backspace, but the
+            // key sends DEL unless `backspaceSendsControlH` or DECBKM is set.
             if kittyFlags.isEmpty,
-               !optionAsMetaKey,
-               key.modifierFlags.contains(.alternate),
                !key.modifierFlags.contains(.command),
-               optionIsMeta(for: key.keyCode),
+               metaModifier || (key.modifierFlags.contains(.alternate) && optionIsMeta(for: key.keyCode)),
                let specialKey = kittyReturnOrBackspaceKey(for: key.keyCode) {
-                var modifiers = kittyModifiers(from: key, includeOption: true)
+                var modifiers = kittyModifiers(from: key, includeOption: false)
+                modifiers.insert(.alt)
                 if terminalAccessory?.controlModifier ?? controlModifier {
                     modifiers.insert(.ctrl)
                     terminalAccessory?.controlModifier = false
