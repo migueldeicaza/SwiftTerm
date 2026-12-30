@@ -107,11 +107,11 @@ final class SelectionScrollTests: XCTestCase {
         XCTAssertEqual (selectedText (fixedSelection), "LINE_10")
     }
 
-    /// Full-screen scrolls push lines into the scrollback and advance yDisp, so
-    /// absolute rows stay valid and no translation should happen.
+    /// Full-screen scrolls on the normal screen push lines into the scrollback and
+    /// advance yDisp, so absolute rows stay valid and no translation should happen.
+    /// (The alternate screen has no scrollback; see the next test.)
     func testFullScreenScrollLeavesSelectionAlone () {
         let terminal = makeTerminal ()
-        terminal.feed (text: "\u{1b}[?1049h")
         paintLines (terminal, count: 9)
 
         let selection = SelectionService (terminal: terminal)
@@ -121,6 +121,25 @@ final class SelectionScrollTests: XCTestCase {
         terminal.feed (text: "\u{1b}[1;10r\u{1b}[10;1H\r\n\u{1b}[1;10r")
 
         XCTAssertEqual (terminal.buffer.yDisp, 1)
+        XCTAssertEqual (selectedText (selection), "LINE_5")
+    }
+
+    /// The alternate screen has no scrollback, so a full-screen scroll drops the
+    /// top line and moves the other rows up. The selection must move with its text.
+    func testSelectionFollowsTextOnAlternateFullScreenScroll () {
+        let terminal = makeTerminal ()
+        terminal.feed (text: "\u{1b}[?1049h")
+        paintLines (terminal, count: 9)
+
+        let selection = SelectionService (terminal: terminal)
+        selection.setSelection (start: Position (col: 0, row: 4), end: Position (col: 10, row: 4))
+        XCTAssertEqual (selectedText (selection), "LINE_5")
+
+        terminal.feed (text: "\u{1b}[10;1H\r\n")
+
+        XCTAssertEqual (terminal.buffer.yBase, 0)
+        XCTAssertEqual (terminal.buffer.yDisp, 0)
+        XCTAssertEqual (selection.start.row, 3)
         XCTAssertEqual (selectedText (selection), "LINE_5")
     }
 
