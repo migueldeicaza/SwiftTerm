@@ -2768,7 +2768,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     
     func getImageScale () -> CGFloat {
         #if os(visionOS)
-        backingScaleFactor()
+        if let windowScale = self.window?.contentScaleFactor, windowScale > 0 {
+            return windowScale
+        }
+        let traitScale = traitCollection.displayScale
+        return traitScale > 0 ? traitScale : 2.0
         #else
         self.window?.contentScaleFactor ?? backingScaleFactor()
         #endif

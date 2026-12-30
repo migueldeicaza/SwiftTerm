@@ -689,6 +689,8 @@ struct KittyCacheStamp: Hashable {
     let imagesCount: Int
     let placementsCount: Int
     let generation: UInt64
+    let cellWidth: Int
+    let cellHeight: Int
 }
 
 /// Frame-wide inputs to every row's draw data. A change drops the row cache.
@@ -1860,7 +1862,9 @@ final class MetalTerminalRenderer {
         let kittyStamp = KittyCacheStamp(
             imagesCount: snapshot.kitty.renderSnapshot.imagesById.count,
             placementsCount: snapshot.kitty.renderSnapshot.placements.count,
-            generation: snapshot.kitty.renderSnapshot.storageGeneration)
+            generation: snapshot.kitty.renderSnapshot.storageGeneration,
+            cellWidth: snapshot.kitty.renderSnapshot.cellWidth,
+            cellHeight: snapshot.kitty.renderSnapshot.cellHeight)
         let linkModifierActive: Bool
         switch context.linkHighlightMode {
         case .hoverWithModifier, .alwaysWithModifier:
@@ -2873,32 +2877,39 @@ final class MetalTerminalRenderer {
             }
         }
 
+        let kittySnapshot = snapshot.kitty.renderSnapshot
+        let kittyProtocolScaleX = (kittySnapshot.cellWidth > 0 && cellWidth > 0)
+            ? CGFloat(kittySnapshot.cellWidth) / cellWidth
+            : context.backingScale
+        let kittyProtocolScaleY = (kittySnapshot.cellHeight > 0 && cellHeight > 0)
+            ? CGFloat(kittySnapshot.cellHeight) / cellHeight
+            : context.backingScale
+
         // Skipped whole on a frame with no image, which is the common case:
         // the clip rectangle and the loop below produce nothing then.
-        if !snapshot.kitty.renderSnapshot.placements.isEmpty {
+        if !kittySnapshot.placements.isEmpty {
             let kittyLineClip = ClipRect(
                 minX: 0,
                 minY: Float(lineOriginPx.y),
                 maxX: Float(viewWidthPx),
                 maxY: Float(lineOriginPx.y + cellHeightPx))
-            for placement in snapshot.kitty.renderSnapshot.placements where !placement.isVirtual {
+            for placement in kittySnapshot.placements where !placement.isVirtual {
                 let geometry = placement.geometry
                 let rowEndAdd = geometry.row.addingReportingOverflow(geometry.rows)
                 let rowEnd = rowEndAdd.overflow ? Int.max : rowEndAdd.partialValue
                 guard screenRow >= geometry.row,
                       screenRow < rowEnd,
-                      let image = snapshot.kitty.renderSnapshot.imagesById[placement.imageId],
+                      let image = kittySnapshot.imagesById[placement.imageId],
                       let texture = kittyTexture(
                         imageId: placement.imageId,
-                        renderSnapshot: snapshot.kitty.renderSnapshot) else { continue }
-                let protocolScale = context.renderingScale
-                let offsetX = CGFloat(placement.pixelOffsetX) / protocolScale
-                let offsetY = CGFloat(placement.pixelOffsetY) / protocolScale
+                        renderSnapshot: kittySnapshot) else { continue }
+                let offsetX = CGFloat(placement.pixelOffsetX) / kittyProtocolScaleX
+                let offsetY = CGFloat(placement.pixelOffsetY) / kittyProtocolScaleY
                 let destWidth = placement.pixelWidth > 0
-                    ? CGFloat(placement.pixelWidth) / protocolScale
+                    ? CGFloat(placement.pixelWidth) / kittyProtocolScaleX
                     : max(0, CGFloat(geometry.columns) * cellWidth - offsetX)
                 let destHeight = placement.pixelHeight > 0
-                    ? CGFloat(placement.pixelHeight) / protocolScale
+                    ? CGFloat(placement.pixelHeight) / kittyProtocolScaleY
                     : max(0, CGFloat(geometry.rows) * cellHeight - offsetY)
                 let placementTopY = lineOrigin.y + CGFloat(screenRow - geometry.row + 1) * cellHeight
                 let rect = CGRect(
@@ -3016,9 +3027,8 @@ final class MetalTerminalRenderer {
                     continue
                 }
 
-                let offsetScale = context.renderingScale
-                let offsetX = CGFloat(record.pixelOffsetX) / offsetScale
-                let offsetY = CGFloat(record.pixelOffsetY) / offsetScale
+                let offsetX = CGFloat(record.pixelOffsetX) / kittyProtocolScaleX
+                let offsetY = CGFloat(record.pixelOffsetY) / kittyProtocolScaleY
                 let placementOriginX = lineOrigin.x + CGFloat(placeholder.col - placeholder.placeholderCol) * cellWidth + offsetX
                 let placementTopY = lineOrigin.y + CGFloat(placeholder.placeholderRow) * cellHeight
                 let placementOriginY = placementTopY - CGFloat(record.geometry.rows - 1) * cellHeight - offsetY

@@ -10,6 +10,7 @@
 #if !SWIFTTERM_EMBEDDED
 #if os(macOS) || os(iOS) || os(visionOS)
 import Foundation
+import CoreGraphics
 
 /// A selection in the line numbering of a `TerminalExternalFrame`.
 public struct TerminalExternalSelection: Equatable, Sendable {
@@ -60,6 +61,9 @@ public final class TerminalExternalImage: @unchecked Sendable {
     public let width: Int
     /// The height of the slice, in points.
     public let height: Int
+    /// Cached upright CGImage extracted once at initialization so per-frame
+    /// snapshots do not reconvert `TTImage` on every frame.
+    let cgImage: CGImage?
 
     /// Creates the slice of an image on one line.
     public init (image: TTImage, column: Int, width: Int, height: Int) {
@@ -67,6 +71,7 @@ public final class TerminalExternalImage: @unchecked Sendable {
         self.column = column
         self.width = width
         self.height = height
+        self.cgImage = TerminalView.cgImage(from: image)
     }
 }
 

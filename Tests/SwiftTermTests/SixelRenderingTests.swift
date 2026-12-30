@@ -65,6 +65,18 @@ struct SixelRenderingTests {
         #expect(image.0 == Array(repeating: [UInt8(0), 255, 0, 255], count: 6).flatMap { $0 })
     }
 
+    @Test func p2OneUndefinedZeroDoesNotEraseEarlierPassPixels() {
+        let host = HeadlessTerminal { _ in }
+        // First pass paints red at col 0..1; carriage return ($) + undefined #0~ under P2=1
+        // must paint nothing and keep the earlier red pixels intact.
+        host.terminal.feed(text: "\u{1b}P9;1q#1;2;100;0;0#1~~$#0~~\u{1b}\\")
+        #expect(host.images.count == 1)
+        guard let image = host.images.first else { return }
+        #expect(image.1 == 2)
+        #expect(image.2 == 6)
+        #expect(image.0 == Array(repeating: [UInt8(255), 0, 0, 255], count: 12).flatMap { $0 })
+    }
+
     @Test func p2ZeroKeepsDefaultAnsiColorForUndefinedZero() {
         let host = HeadlessTerminal { _ in }
         host.terminal.feed(text: "\u{1b}P9;0q#0~\u{1b}\\")
@@ -258,6 +270,64 @@ struct SixelRenderingTests {
             rowTop: 0,
             stripeHeight: 20,
             scale: 1) == nil)
+    }
+
+    @Test func effectiveScaleCapsAggregateStripeBytesAndWideTextureDimensions() throws {
+        let budget64MiB = 64 * 1024 * 1024
+        // Finding 8: 4096x4096 pt at 2x or 3x must step down so aggregate stripe memory
+        // stays within the 64 MiB decoded budget instead of allocating 256/576 MiB.
+        for requestedScale in [CGFloat(2), CGFloat(3)] {
+            let scale = try #require(ImageStripes.effectiveScale(
+                boxWidth: 4096,
+                boxHeight: 4096,
+                cellHeight: 16,
+                rows: 256,
+                requestedScale: requestedScale,
+                maximumTotalBytes: budget64MiB))
+            #expect(scale <= 1.0)
+            let bytes = try #require(ImageStripes.totalStripeBytes(
+                boxWidth: 4096,
+                boxHeight: 4096,
+                cellHeight: 16,
+                rows: 256,
+                scale: scale))
+            #expect(bytes <= budget64MiB)
+        }
+
+        // Finding 10: a host raising maximumDisplayDimension past 16,384 device pixels
+        // steps stripe scale down to fit within Metal's 16,384 px texture limit.
+        let wideScale = try #require(ImageStripes.effectiveScale(
+            boxWidth: 20_000,
+            boxHeight: 100,
+            cellHeight: 20,
+            rows: 5,
+            requestedScale: 2,
+            maximumTotalBytes: budget64MiB))
+        let wideDims = try #require(ImageStripes.backingDimensions(
+            width: 20_000,
+            height: 20,
+            scale: wideScale))
+        #expect(wideDims.width <= ImageStripes.maximumTextureDimension)
+        #expect(wideDims.height <= ImageStripes.maximumTextureDimension)
+    }
+
+    @Test func externalImageCachesHighestResolutionCGImageRepresentation() throws {
+        // Finding 13: NSImage with both 1x and 2x NSBitmapImageReps must pick the 2x rep
+        // and cache it once on TerminalExternalImage.
+        let lowRes = try makeRGBAImage(width: 20, height: 10) { _, _ in (255, 0, 0, 255) }
+        let highRes = try makeRGBAImage(width: 40, height: 20) { _, _ in (0, 255, 0, 255) }
+        let nsImage = NSImage(size: NSSize(width: 20, height: 10))
+        nsImage.addRepresentation(NSBitmapImageRep(cgImage: lowRes))
+        nsImage.addRepresentation(NSBitmapImageRep(cgImage: highRes))
+
+        let external = TerminalExternalImage(image: nsImage, column: 0, width: 20, height: 10)
+        let cached = try #require(external.cgImage)
+        #expect(cached.width == 40)
+        #expect(cached.height == 20)
+        let snap1 = SnapshotImage(external: external)
+        let snap2 = SnapshotImage(external: external)
+        #expect(snap1.cgImage === cached)
+        #expect(snap2.cgImage === cached)
     }
 
     @Test @MainActor func windowlessViewsUseBackingScaleFactorForImageScale() {

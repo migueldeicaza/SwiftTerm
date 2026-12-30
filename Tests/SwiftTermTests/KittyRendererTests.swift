@@ -456,12 +456,94 @@ struct KittyRendererTests {
         #expect((cgBottom - cgTop + 1) == expectedPx)
 
         if let metal = try renderMetal(view) {
-            let expectedMetalPx = Int((6.0 / view.metalRenderingScaleFactor() * metal.scale).rounded())
+            let expectedMetalPx = Int((6.0 / view.backingScaleFactor() * metal.scale).rounded())
             let metalTop = try #require(firstRedRow(in: metal.bytes, width: metal.width, height: metal.height, maxX: metal.width))
             let metalBottom = try #require(lastRedRow(in: metal.bytes, width: metal.width, height: metal.height, maxX: metal.width))
             #expect(metalTop == 0)
             #expect((metalBottom - metalTop + 1) == expectedMetalPx)
         }
+    }
+
+    @Test func metalScaleFactorOverrideDoesNotChangeKittyDestinationPointSize() throws {
+        // Finding 6: setting metalScaleFactorOverride must not distort Kitty placement size.
+        let view = makeView()
+        view.nativeBackgroundColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        view.feed(text: "\u{1b}[?25l")
+        let backing = view.backingScaleFactor()
+        let cellH = Int(round(view.cellDimension.height * backing))
+        let cellW = Int(round(view.cellDimension.width * backing))
+        let targetH = max(4, cellH / 2)
+        let targetW = max(4, cellW / 2)
+        let red: [UInt8] = Array(repeating: [UInt8(255), UInt8(0), UInt8(0), UInt8(255)], count: targetW * targetH).flatMap { $0 }
+        send(view, control: "a=T,f=32,s=\(targetW),v=\(targetH),i=1,C=1", payload: red)
+
+        // Override Metal rendering scale to 1 (different from 2x backing scale on Retina).
+        view.metalScaleFactorOverride = 1
+        if let metal = try renderMetal(view) {
+            let expectedMetalPx = Int((CGFloat(targetH) / backing * metal.scale).rounded())
+            let metalTop = try #require(firstRedRow(in: metal.bytes, width: metal.width, height: metal.height, maxX: metal.width))
+            let metalBottom = try #require(lastRedRow(in: metal.bytes, width: metal.width, height: metal.height, maxX: metal.width))
+            #expect(metalTop == 0)
+            #expect(abs((metalBottom - metalTop + 1) - expectedMetalPx) <= 1)
+        }
+    }
+
+    @Test func terminalRenderViewScalesKittyPixelsBySourceSnapshotCellSize() throws {
+        // Finding 7: TerminalRenderView must convert Kitty protocol pixels using the
+        // source snapshot's cellWidth/cellHeight rather than only the local backing scale.
+        @MainActor
+        final class StaticKittyFrameSource: TerminalExternalFrameSource {
+            var frame: TerminalExternalFrame
+            let store = TerminalRowStore()
+            init(frame: TerminalExternalFrame) { self.frame = frame }
+            func withFrame(_ body: (TerminalExternalFrame, TerminalRowStore, (Int) -> BufferLine?) -> Void) {
+                body(frame, store) { _ in self.store.makeLine(columns: self.frame.columns) }
+            }
+        }
+
+        let renderView = TerminalRenderView(frame: NSRect(x: 0, y: 0, width: 240, height: 120))
+        renderView.nativeBackgroundColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        renderView.setFrameSize(NSSize(
+            width: renderView.cellDimension.width * 10,
+            height: renderView.cellDimension.height * 4))
+
+        // Source terminal has huge 100x200 protocol cell pixels; placement is 50x100 px
+        // (exactly half of one cell in width and height).
+        let image = KittyGraphicsRenderImage(
+            imageId: 1, imageNumber: nil, width: 2, height: 2,
+            rgba: [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255],
+            contentGeneration: 1)
+        let placement = KittyGraphicsRenderPlacement(
+            token: 1, placementId: 1, imageId: 1,
+            visibleSource: KittyGraphicsPixelRect(x: 0, y: 0, width: 2, height: 2),
+            geometry: KittyGraphicsCellGeometry(column: 0, row: 0, columns: 1, rows: 1),
+            pixelOffsetX: 0, pixelOffsetY: 0,
+            pixelWidth: 50, pixelHeight: 100,
+            zIndex: 0, isVirtual: false, insertionOrder: 1)
+        let kitty = KittyGraphicsRenderSnapshot(
+            storageGeneration: 1,
+            imagesById: [1: image],
+            placements: [placement],
+            cellWidth: 100,
+            cellHeight: 200)
+        var frame = TerminalExternalFrame(
+            columns: 10, rows: 4, topLine: 0,
+            cursorLine: 0, cursorColumn: 0, cursorVisible: false,
+            cursorStyle: .steadyBlock, isAlternateBuffer: false,
+            palette: [], selection: nil)
+        frame.kitty = kitty
+        let source = StaticKittyFrameSource(frame: frame)
+        renderView.frameSource = source
+        renderView.frameTick()
+
+        let bitmap = try #require(renderView.bitmapImageRepForCachingDisplay(in: renderView.bounds))
+        renderView.cacheDisplay(in: renderView.bounds, to: bitmap)
+        let cgScale = CGFloat(bitmap.pixelsHigh) / renderView.bounds.height
+        let expectedHeightPx = Int((renderView.cellDimension.height * 0.5 * cgScale).rounded())
+        let cgTop = try #require(firstRedRow(in: bitmap, maxX: bitmap.pixelsWide))
+        let cgBottom = try #require(lastRedRow(in: bitmap, maxX: bitmap.pixelsWide))
+        #expect(cgTop == 0)
+        #expect(abs((cgBottom - cgTop + 1) - expectedHeightPx) <= 1)
     }
 }
 #endif

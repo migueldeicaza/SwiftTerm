@@ -159,15 +159,23 @@ public struct KittyGraphicsRenderSnapshot: Sendable, Hashable {
     public let imagesById: [UInt32: KittyGraphicsRenderImage]
     /// Placements sorted by z-index and insertion order.
     public let placements: [KittyGraphicsRenderPlacement]
+    /// Cell width in protocol pixels used to compute placement geometry, or `0` when unknown.
+    public let cellWidth: Int
+    /// Cell height in protocol pixels used to compute placement geometry, or `0` when unknown.
+    public let cellHeight: Int
 
     public init(
         storageGeneration: UInt64,
         imagesById: [UInt32: KittyGraphicsRenderImage],
-        placements: [KittyGraphicsRenderPlacement]
+        placements: [KittyGraphicsRenderPlacement],
+        cellWidth: Int = 0,
+        cellHeight: Int = 0
     ) {
         self.storageGeneration = storageGeneration
         self.imagesById = imagesById
         self.placements = placements
+        self.cellWidth = cellWidth
+        self.cellHeight = cellHeight
     }
 }
 

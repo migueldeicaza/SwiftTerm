@@ -309,20 +309,26 @@ class SixelDcsHandler : DcsHandler {
         // determine color to write
         let transparent: UInt32 = 0
         let rgba: UInt32
+        let skipPaint: Bool
         if let known = palette[color] {
             rgba = known
+            skipPaint = false
         } else if transparentBackground && color == 0 {
             // Compatibility rule for encoders such as yazi that emit P2=1 and use
             // undefined color register #0 to represent fully transparent pixels.
+            // Paint nothing so pixels written by earlier passes on this band are preserved.
             rgba = transparent
+            skipPaint = true
         } else if color < terminal.defaultAnsiColors.count {
             let standard = terminal.defaultAnsiColors[color]
             rgba = (UInt32(standard.red >> 8) << 24) |
                 (UInt32(standard.green >> 8) << 16) |
                 (UInt32(standard.blue >> 8) << 8) |
                 UInt32 (0xff)
+            skipPaint = false
         } else {
             rgba = transparent
+            skipPaint = false
         }
         
         func write(sixel: Int) {
@@ -366,8 +372,9 @@ class SixelDcsHandler : DcsHandler {
                 x = 0
                 
             case 63...126:
-                // Transparent padding changes the column but paints no pixels.
-                if c == 63 {
+                // Transparent padding (or P2=1 undefined #0) changes the column
+                // without overwriting pixels painted by earlier passes.
+                if c == 63 || skipPaint {
                     x += reps
                     reps = 1
                     continue

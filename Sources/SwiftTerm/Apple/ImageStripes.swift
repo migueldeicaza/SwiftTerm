@@ -7,6 +7,7 @@
 #if !SWIFTTERM_EMBEDDED
 #if os(macOS) || os(iOS) || os(visionOS) || os(macCatalyst)
 import CoreGraphics
+import Foundation
 
 /// Draws individual terminal rows of an inline or Sixel image into upright
 /// backing-scale bitmaps.
@@ -20,6 +21,84 @@ enum ImageStripes {
     /// `scale` fits within ``maximumTextureDimension`` and byte-count bounds.
     static func canAllocate(boxWidth: CGFloat, maxStripeHeight: CGFloat, scale: CGFloat) -> Bool {
         backingDimensions(width: boxWidth, height: maxStripeHeight, scale: scale) != nil
+    }
+
+    /// Computes the aggregate RGBA byte size of all stripes for a display box of
+    /// `boxWidth` × `boxHeight` sliced into `rows` rows of height `cellHeight` at `scale`.
+    static func totalStripeBytes(
+        boxWidth: CGFloat,
+        boxHeight: CGFloat,
+        cellHeight: CGFloat,
+        rows: Int,
+        scale: CGFloat
+    ) -> Int? {
+        guard rows > 0,
+              boxWidth.isFinite, boxHeight.isFinite, cellHeight.isFinite, scale.isFinite,
+              boxWidth > 0, boxHeight > 0, cellHeight > 0, scale > 0 else {
+            return nil
+        }
+        let maxStripeHeight = min(cellHeight, boxHeight)
+        guard let fullDims = backingDimensions(width: boxWidth, height: maxStripeHeight, scale: scale) else {
+            return nil
+        }
+        var totalHeight = 0
+        for row in 0..<rows {
+            let rowTop = CGFloat(row) * cellHeight
+            let stripeHeight = min(cellHeight, boxHeight - rowTop)
+            guard stripeHeight > 0 else { continue }
+            guard let dims = backingDimensions(width: boxWidth, height: stripeHeight, scale: scale) else {
+                return nil
+            }
+            let (nextH, hOverflow) = totalHeight.addingReportingOverflow(dims.height)
+            guard !hOverflow else { return nil }
+            totalHeight = nextH
+        }
+        let (totalBytes, overflow) = fullDims.bytesPerRow.multipliedReportingOverflow(by: totalHeight)
+        guard !overflow else { return nil }
+        return totalBytes
+    }
+
+    /// Returns a stripe backing scale `<= requestedScale` such that every stripe
+    /// fits within ``maximumTextureDimension`` (16,384 px) and aggregate stripe
+    /// memory across all `rows` stays within `maximumTotalBytes`.
+    static func effectiveScale(
+        boxWidth: CGFloat,
+        boxHeight: CGFloat,
+        cellHeight: CGFloat,
+        rows: Int,
+        requestedScale: CGFloat,
+        maximumTotalBytes: Int
+    ) -> CGFloat? {
+        guard rows > 0, maximumTotalBytes > 0,
+              boxWidth.isFinite, boxHeight.isFinite, cellHeight.isFinite, requestedScale.isFinite,
+              boxWidth > 0, boxHeight > 0, cellHeight > 0, requestedScale > 0 else {
+            return nil
+        }
+        let maxStripeHeight = min(cellHeight, boxHeight)
+        let maxDim = CGFloat(maximumTextureDimension)
+        var scale = min(requestedScale, maxDim / boxWidth, maxDim / maxStripeHeight)
+        let estimatedTotalArea = Double(boxWidth) * Double(boxHeight) * 4.0
+        if estimatedTotalArea > 0 {
+            let budgetScale = CGFloat(sqrt(Double(maximumTotalBytes) / estimatedTotalArea))
+            if budgetScale.isFinite && budgetScale > 0 {
+                scale = min(scale, budgetScale)
+            }
+        }
+        guard scale.isFinite, scale > 0 else { return nil }
+        for _ in 0..<8 {
+            if let totalBytes = totalStripeBytes(
+                boxWidth: boxWidth,
+                boxHeight: boxHeight,
+                cellHeight: cellHeight,
+                rows: rows,
+                scale: scale),
+               totalBytes <= maximumTotalBytes {
+                return scale
+            }
+            scale *= 0.95
+            guard scale > 0 else { return nil }
+        }
+        return nil
     }
 
     /// Computes backing pixel dimensions for a point-sized stripe at `scale`,

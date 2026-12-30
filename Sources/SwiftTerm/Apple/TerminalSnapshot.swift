@@ -29,7 +29,7 @@ final class SnapshotImage: TerminalImage {
 
     init (external source: TerminalExternalImage) {
         externalImage = source.image
-        cgImage = TerminalView.cgImage(from: source.image)
+        cgImage = source.cgImage
         size = CGSize(width: source.width, height: source.height)
         col = source.column
     }

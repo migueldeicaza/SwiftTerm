@@ -97,8 +97,18 @@ struct KittyPlacementRecord {
     var requestedCols: Int = 0
     /// Client-requested rows (`0` when omitted).
     var requestedRows: Int = 0
-    /// Fixed displayed width in pixels locked when clipping an `r=`-only placement (`0` when unlocked).
-    var lockedPixelWidth: Int = 0
+    /// Original unclipped row count for a clipped `r=`-only placement (`0` when unclipped).
+    var unclippedRows: Int = 0
+    /// Cumulative cell rows clipped off the top for a clipped `c=`-only placement (`0` when unclipped).
+    var clippedTopRows: Int = 0
+    /// Original unclipped vertical pixel offset before first clip.
+    var unclippedOffsetY: Int = 0
+    /// Original unclipped source Y before first clip.
+    var unclippedSourceY: Int = 0
+    /// Original unclipped source width before first clip (`0` when unclipped).
+    var unclippedSourceWidth: Int = 0
+    /// Original unclipped source height before first clip (`0` when unclipped).
+    var unclippedSourceHeight: Int = 0
 
     var key: KittyPlacementKey {
         KittyPlacementKey(
@@ -1868,7 +1878,11 @@ extension Terminal {
         let metrics = kittyPlacementMetrics(
             requestedCols: control.columns,
             requestedRows: control.rows,
-            lockedPixelWidth: 0,
+            unclippedRows: 0,
+            clippedTopRows: 0,
+            unclippedOffsetY: 0,
+            unclippedSourceWidth: 0,
+            unclippedSourceHeight: 0,
             rawOffsetX: rawOffsetX,
             rawOffsetY: rawOffsetY,
             fallbackCols: max(1, control.columns),
@@ -2095,14 +2109,26 @@ extension Terminal {
     }
 
     private func currentKittyCellSize() -> (width: Int, height: Int)? {
+        if hasExplicitPixelGeometry, let pixelGeometry,
+           pixelGeometry.cellWidth > 0, pixelGeometry.cellHeight > 0 {
+            return (pixelGeometry.cellWidth, pixelGeometry.cellHeight)
+        }
+        if let cellSize = tdel?.cellSizeInPixels(source: self),
+           cellSize.width > 0, cellSize.height > 0 {
+            return (cellSize.width, cellSize.height)
+        }
         if let pixelGeometry, pixelGeometry.cellWidth > 0, pixelGeometry.cellHeight > 0 {
             return (pixelGeometry.cellWidth, pixelGeometry.cellHeight)
         }
-        guard let cellSize = tdel?.cellSizeInPixels(source: self),
-              cellSize.width > 0, cellSize.height > 0 else {
-            return nil
+        return nil
+    }
+
+    private func saturatingMultiply(_ a: Int, _ b: Int) -> Int {
+        let (product, overflow) = a.multipliedReportingOverflow(by: b)
+        if overflow {
+            return (a < 0) == (b < 0) ? Int.max : Int.min
         }
-        return (cellSize.width, cellSize.height)
+        return product
     }
 
     private func kittyImageDimensions(
@@ -2137,7 +2163,11 @@ extension Terminal {
     private func kittyPlacementMetrics(
         requestedCols: Int,
         requestedRows: Int,
-        lockedPixelWidth: Int,
+        unclippedRows: Int,
+        clippedTopRows: Int,
+        unclippedOffsetY: Int,
+        unclippedSourceWidth: Int,
+        unclippedSourceHeight: Int,
         rawOffsetX: Int,
         rawOffsetY: Int,
         fallbackCols: Int,
@@ -2165,8 +2195,8 @@ extension Terminal {
         let offsetY = min(max(0, rawOffsetY), max(0, cellH - 1))
 
         if requestedCols > 0 && requestedRows > 0 {
-            let w = max(1, Int(clamping: Int64(requestedCols) * Int64(cellW) - Int64(offsetX)))
-            let h = max(1, Int(clamping: Int64(requestedRows) * Int64(cellH) - Int64(offsetY)))
+            let w = max(1, saturatingMultiply(requestedCols, cellW) - offsetX)
+            let h = max(1, saturatingMultiply(requestedRows, cellH) - offsetY)
             return KittyPlacementMetrics(
                 cols: requestedCols,
                 rows: requestedRows,
@@ -2178,10 +2208,22 @@ extension Terminal {
                 snapshotPixelHeight: 0)
         }
         if requestedCols > 0 {
-            let w = max(1, Int(clamping: Int64(requestedCols) * Int64(cellW) - Int64(offsetX)))
-            let hDouble = (Double(w) * Double(srcH) / Double(srcW)).rounded(.up)
-            let h = (hDouble.isFinite && hDouble >= 1) ? Int(clamping: Int64(hDouble)) : 1
-            let derivedRows = ceil((Double(h) + Double(offsetY)) / Double(cellH))
+            let w = max(1, saturatingMultiply(requestedCols, cellW) - offsetX)
+            let h: Int
+            let effectiveOffsetY: Int
+            if clippedTopRows > 0 && unclippedSourceWidth > 0 && unclippedSourceHeight > 0 {
+                let fullHDouble = (Double(w) * Double(unclippedSourceHeight) / Double(unclippedSourceWidth)).rounded(.up)
+                let fullH = (fullHDouble.isFinite && fullHDouble >= 1) ? Int(clamping: Int64(fullHDouble)) : 1
+                let origOffsetY = min(max(0, unclippedOffsetY), max(0, cellH - 1))
+                let clippedPx = max(0, saturatingMultiply(clippedTopRows, cellH) - origOffsetY)
+                h = max(1, fullH - clippedPx)
+                effectiveOffsetY = 0
+            } else {
+                let hDouble = (Double(w) * Double(srcH) / Double(srcW)).rounded(.up)
+                h = (hDouble.isFinite && hDouble >= 1) ? Int(clamping: Int64(hDouble)) : 1
+                effectiveOffsetY = offsetY
+            }
+            let derivedRows = ceil((Double(h) + Double(effectiveOffsetY)) / Double(cellH))
             let rows = (derivedRows.isFinite && derivedRows >= 1)
                 ? Int(clamping: Int64(derivedRows))
                 : max(1, fallbackRows)
@@ -2196,10 +2238,13 @@ extension Terminal {
                 snapshotPixelHeight: h)
         }
         if requestedRows > 0 {
-            let h = max(1, Int(clamping: Int64(requestedRows) * Int64(cellH) - Int64(offsetY)))
+            let h = max(1, saturatingMultiply(requestedRows, cellH) - offsetY)
             let w: Int
-            if lockedPixelWidth > 0 {
-                w = lockedPixelWidth
+            if unclippedRows > 0 && unclippedSourceWidth > 0 && unclippedSourceHeight > 0 {
+                let origOffsetY = min(max(0, unclippedOffsetY), max(0, cellH - 1))
+                let unclippedH = max(1, saturatingMultiply(unclippedRows, cellH) - origOffsetY)
+                let wDouble = (Double(unclippedH) * Double(unclippedSourceWidth) / Double(unclippedSourceHeight)).rounded(.up)
+                w = (wDouble.isFinite && wDouble >= 1) ? Int(clamping: Int64(wDouble)) : 1
             } else {
                 let wDouble = (Double(h) * Double(srcW) / Double(srcH)).rounded(.up)
                 w = (wDouble.isFinite && wDouble >= 1) ? Int(clamping: Int64(wDouble)) : 1
@@ -2249,7 +2294,11 @@ extension Terminal {
         return kittyPlacementMetrics(
             requestedCols: record.requestedCols,
             requestedRows: record.requestedRows,
-            lockedPixelWidth: record.lockedPixelWidth,
+            unclippedRows: record.unclippedRows,
+            clippedTopRows: record.clippedTopRows,
+            unclippedOffsetY: record.unclippedOffsetY,
+            unclippedSourceWidth: record.unclippedSourceWidth,
+            unclippedSourceHeight: record.unclippedSourceHeight,
             rawOffsetX: record.pixelOffsetX,
             rawOffsetY: record.pixelOffsetY,
             fallbackCols: max(1, record.cols),
@@ -2304,7 +2353,11 @@ extension Terminal {
             let metrics = kittyPlacementMetrics(
                 requestedCols: original.requestedCols,
                 requestedRows: original.requestedRows,
-                lockedPixelWidth: original.lockedPixelWidth,
+                unclippedRows: original.unclippedRows,
+                clippedTopRows: original.clippedTopRows,
+                unclippedOffsetY: original.unclippedOffsetY,
+                unclippedSourceWidth: original.unclippedSourceWidth,
+                unclippedSourceHeight: original.unclippedSourceHeight,
                 rawOffsetX: original.pixelOffsetX,
                 rawOffsetY: original.pixelOffsetY,
                 fallbackCols: max(1, original.cols),
@@ -2337,42 +2390,116 @@ extension Terminal {
             var curOffsetY = metrics.offsetY
 
             if topClip > 0 {
-                if record.requestedCols == 0 && record.requestedRows > 0 && record.lockedPixelWidth == 0 && metrics.displayedWidth > 0 {
-                    record.lockedPixelWidth = metrics.displayedWidth
-                }
-                let crop: Int
-                if let cellSize, curDisplayedH > 0 {
-                    let clipped = max(0, topClip * cellSize.height - curOffsetY)
-                    if record.requestedRows == 0 {
+                if record.requestedCols > 0 && record.requestedRows == 0 {
+                    // c=-only placement: track cumulative top-clipped rows so a scaled-up
+                    // image shrinks by exactly topClip rows per scroll (matching text).
+                    if let cellSize {
+                        if record.clippedTopRows == 0 {
+                            record.unclippedSourceY = srcY
+                            record.unclippedSourceWidth = srcW
+                            record.unclippedSourceHeight = srcH
+                            record.unclippedOffsetY = record.pixelOffsetY
+                        }
+                        record.clippedTopRows += topClip
+                        let w = max(1, saturatingMultiply(record.requestedCols, cellSize.width) - metrics.offsetX)
+                        let fullHDouble = (Double(w) * Double(record.unclippedSourceHeight) / Double(record.unclippedSourceWidth)).rounded(.up)
+                        let fullH = (fullHDouble.isFinite && fullHDouble >= 1) ? Int(clamping: Int64(fullHDouble)) : 1
+                        let origOffsetY = min(max(0, record.unclippedOffsetY), max(0, cellSize.height - 1))
+                        let totalClippedPx = max(0, saturatingMultiply(record.clippedTopRows, cellSize.height) - origOffsetY)
+                        if totalClippedPx >= fullH {
+                            removals.insert(key)
+                            contentChanged = true
+                            continue
+                        }
+                        let cropDouble = (Double(record.unclippedSourceHeight) * Double(totalClippedPx) / Double(fullH)).rounded(.down)
+                        let cropFromOrig = min(
+                            max(0, record.unclippedSourceHeight - 1),
+                            max(0, cropDouble.isFinite ? Int(clamping: Int64(cropDouble)) : 0))
+                        srcY = record.unclippedSourceY + cropFromOrig
+                        srcH = max(1, record.unclippedSourceHeight - cropFromOrig)
+                        curDisplayedH = max(1, fullH - totalClippedPx)
+                    } else {
+                        let crop = srcH * topClip / max(1, curSpan)
+                        if crop >= srcH {
+                            removals.insert(key)
+                            contentChanged = true
+                            continue
+                        }
+                        srcY += crop
+                        srcH = max(1, srcH - crop)
+                    }
+                    record.sourceX = srcX
+                    record.sourceY = srcY
+                    record.sourceWidth = srcW
+                    record.sourceHeight = srcH
+                    record.pixelOffsetY = 0
+                    curOffsetY = 0
+                    curSpan = max(1, curSpan - topClip)
+                    record.rows = curSpan
+                    record.row = top
+                    contentChanged = true
+                } else if record.requestedCols == 0 && record.requestedRows == 0 {
+                    // Native-size placement: 1:1 display pixels to source pixels.
+                    let crop: Int
+                    if let cellSize, curDisplayedH > 0 {
+                        let clipped = max(0, saturatingMultiply(topClip, cellSize.height) - curOffsetY)
                         let cropDouble = (Double(clipped) * Double(srcH) / Double(curDisplayedH)).rounded(.up)
                         crop = max(1, cropDouble.isFinite ? Int(clamping: Int64(cropDouble)) : srcH)
+                        curDisplayedH = max(0, curDisplayedH - clipped)
                     } else {
-                        crop = srcH * clipped / curDisplayedH
+                        crop = srcH * topClip / max(1, curSpan)
                     }
-                    curDisplayedH = max(0, curDisplayedH - clipped)
-                } else {
-                    crop = srcH * topClip / max(1, curSpan)
-                }
-                if crop >= srcH {
-                    removals.insert(key)
+                    if crop >= srcH {
+                        removals.insert(key)
+                        contentChanged = true
+                        continue
+                    }
+                    srcY += crop
+                    srcH -= crop
+                    record.sourceX = srcX
+                    record.sourceY = srcY
+                    record.sourceWidth = srcW
+                    record.sourceHeight = srcH
+                    record.pixelOffsetY = 0
+                    curOffsetY = 0
+                    curSpan = max(1, curSpan - topClip)
+                    record.rows = curSpan
+                    record.row = top
                     contentChanged = true
-                    continue
-                }
-                srcY += crop
-                srcH -= crop
-                record.sourceX = srcX
-                record.sourceY = srcY
-                record.sourceWidth = srcW
-                record.sourceHeight = srcH
-                record.pixelOffsetY = 0
-                curOffsetY = 0
-                if record.requestedRows > 0 {
+                } else {
+                    // Explicit r= (or c= and r=): keep scale-invariant unclipped aspect ratio
+                    // for r=-only placements so font zoom never distorts clipped width.
+                    if record.requestedCols == 0 && record.unclippedRows == 0 {
+                        record.unclippedRows = record.requestedRows
+                        record.unclippedOffsetY = record.pixelOffsetY
+                        record.unclippedSourceY = srcY
+                        record.unclippedSourceWidth = srcW
+                        record.unclippedSourceHeight = srcH
+                    }
+                    let rawCrop: Int
+                    if let cellSize, curDisplayedH > 0 {
+                        let clipped = max(0, saturatingMultiply(topClip, cellSize.height) - curOffsetY)
+                        let cropDouble = (Double(srcH) * Double(clipped) / Double(curDisplayedH)).rounded(.down)
+                        rawCrop = cropDouble.isFinite ? Int(clamping: Int64(cropDouble)) : srcH
+                        curDisplayedH = max(0, curDisplayedH - clipped)
+                    } else {
+                        rawCrop = srcH * topClip / max(1, curSpan)
+                    }
+                    let crop = min(max(0, rawCrop), max(0, srcH - 1))
+                    srcY += crop
+                    srcH = max(1, srcH - crop)
+                    record.sourceX = srcX
+                    record.sourceY = srcY
+                    record.sourceWidth = srcW
+                    record.sourceHeight = srcH
+                    record.pixelOffsetY = 0
+                    curOffsetY = 0
                     record.requestedRows = max(1, record.requestedRows - topClip)
+                    curSpan = max(1, curSpan - topClip)
+                    record.rows = curSpan
+                    record.row = top
+                    contentChanged = true
                 }
-                curSpan = max(1, curSpan - topClip)
-                record.rows = curSpan
-                record.row = top
-                contentChanged = true
             } else {
                 record.row = newRow
                 contentChanged = contentChanged || newRow != original.row
@@ -2383,21 +2510,26 @@ extension Terminal {
                     contentChanged = true
                     continue
                 }
-                if record.requestedCols == 0 && record.requestedRows > 0 && record.lockedPixelWidth == 0 && metrics.displayedWidth > 0 {
-                    record.lockedPixelWidth = metrics.displayedWidth
+                if record.requestedCols == 0 && record.requestedRows > 0 && record.unclippedRows == 0 {
+                    record.unclippedRows = record.requestedRows
+                    record.unclippedOffsetY = record.pixelOffsetY
+                    record.unclippedSourceY = srcY
+                    record.unclippedSourceWidth = srcW
+                    record.unclippedSourceHeight = srcH
                 }
                 let remainingRows = curSpan - bottomClip
                 let newSourceHeight: Int
                 if let cellSize, curDisplayedH > 0 {
-                    let newDisplayedHeight = max(0, remainingRows * cellSize.height - curOffsetY)
-                    newSourceHeight = srcH * newDisplayedHeight / curDisplayedH
+                    let newDisplayedHeight = max(0, saturatingMultiply(remainingRows, cellSize.height) - curOffsetY)
+                    if newDisplayedHeight <= 0 {
+                        removals.insert(key)
+                        contentChanged = true
+                        continue
+                    }
+                    let hDouble = (Double(srcH) * Double(newDisplayedHeight) / Double(curDisplayedH)).rounded(.down)
+                    newSourceHeight = max(1, hDouble.isFinite ? Int(clamping: Int64(hDouble)) : 1)
                 } else {
-                    newSourceHeight = srcH * remainingRows / max(1, curSpan)
-                }
-                if newSourceHeight <= 0 {
-                    removals.insert(key)
-                    contentChanged = true
-                    continue
+                    newSourceHeight = max(1, srcH * remainingRows / max(1, curSpan))
                 }
                 srcH = min(newSourceHeight, srcH)
                 record.sourceX = srcX
@@ -2406,6 +2538,10 @@ extension Terminal {
                 record.sourceHeight = srcH
                 if record.requestedRows > 0 {
                     record.requestedRows = max(1, record.requestedRows - bottomClip)
+                } else if record.requestedCols > 0 {
+                    // Bottom-clipped c=-only placement now fills its remaining cell rows.
+                    record.requestedRows = max(1, remainingRows)
+                    record.clippedTopRows = 0
                 }
                 record.rows = max(1, remainingRows)
                 contentChanged = true
@@ -2473,8 +2609,7 @@ extension Terminal {
                                 sourceWidth: Int = 0,
                                 sourceHeight: Int = 0,
                                 requestedCols: Int = 0,
-                                requestedRows: Int = 0,
-                                lockedPixelWidth: Int = 0) {
+                                requestedRows: Int = 0) {
         let resolvedClientPlacementId = clientPlacementId ?? placementId
         let key = KittyPlacementKey(
             imageId: imageId,
@@ -2509,8 +2644,7 @@ extension Terminal {
                                           sourceHeight: sourceHeight,
                                           insertionOrder: insertionOrder,
                                           requestedCols: requestedCols,
-                                          requestedRows: requestedRows,
-                                          lockedPixelWidth: lockedPixelWidth)
+                                          requestedRows: requestedRows)
         // Through the screen state, not through the forwarding property on
         // KittyGraphicsState: the forwarder is a computed get/set pair, so a
         // subscript assignment through it copies the whole dictionary.
@@ -3303,7 +3437,11 @@ extension Terminal {
             let metrics = kittyPlacementMetrics(
                 requestedCols: record.requestedCols,
                 requestedRows: record.requestedRows,
-                lockedPixelWidth: record.lockedPixelWidth,
+                unclippedRows: record.unclippedRows,
+                clippedTopRows: record.clippedTopRows,
+                unclippedOffsetY: record.unclippedOffsetY,
+                unclippedSourceWidth: record.unclippedSourceWidth,
+                unclippedSourceHeight: record.unclippedSourceHeight,
                 rawOffsetX: record.pixelOffsetX,
                 rawOffsetY: record.pixelOffsetY,
                 fallbackCols: max(1, record.cols),
@@ -3343,7 +3481,9 @@ extension Terminal {
         return KittyGraphicsRenderSnapshot(
             storageGeneration: store.generation,
             imagesById: images,
-            placements: placements)
+            placements: placements,
+            cellWidth: cellSize?.width ?? 0,
+            cellHeight: cellSize?.height ?? 0)
     }
 
     /// The largest inflated payload that can still be used, which bounds the
