@@ -6,6 +6,31 @@ do. Read the entries that are newer than the version that you use now.
 
 The newest entry is first.
 
+## 2026-12-30: Exact size for external images
+
+### What changed
+
+- **New: `TerminalExternalImage.init(image:column:size:)` and `size`.** An
+  inline image slice in a `TerminalExternalFrame` can now have a size with a
+  fraction, for example 20.5 points for 41 device pixels on a display with two
+  pixels per point. Before, the size was in whole points, and the renderers
+  scaled such a slice.
+
+### What you must do
+
+Nothing. `init(image:column:width:height:)`, `width` and `height` still work.
+
+### What you can do
+
+If you calculate the size of a slice from device pixels, give the exact size
+and do not round it:
+
+```swift
+let size = CGSize(width: CGFloat(pixelWidth) / displayScale,
+                  height: CGFloat(pixelHeight) / displayScale)
+let slice = TerminalExternalImage(image: image, column: column, size: size)
+```
+
 ## 2026-12-07: Host resolution of local links (macOS)
 
 Pull request: [#856](https://github.com/migueldeicaza/SwiftTerm/pull/856)
