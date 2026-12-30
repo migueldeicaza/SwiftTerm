@@ -3385,18 +3385,19 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         return kittyFunctionalKey(for: keyCode) != nil || kittyReturnOrBackspaceKey(for: keyCode) != nil
     }
 
-    /// Whether this is an arrow with Option as its only modifier, while Option
-    /// is not Meta on every key. As on macOS, these keep their legacy bindings
-    /// (word movement for Left and Right) whatever the value of
-    /// `optionAsMetaKeyForFunctionalKeys`.
+    /// Whether this is an arrow with Option as its only modifier that keeps its
+    /// legacy binding instead of the xterm encoding. Left and Right always move
+    /// by word (`ESC b` and `ESC f`), as on macOS. Up and Down send the plain
+    /// arrow only while `optionAsMetaKey` is off; with it on, they report Option.
     private func usesLegacyOptionArrow(_ key: UIKey) -> Bool {
-        guard !optionAsMetaKey,
-              key.modifierFlags.intersection([.shift, .control, .alternate, .command]) == .alternate else {
+        guard key.modifierFlags.intersection([.shift, .control, .alternate, .command]) == .alternate else {
             return false
         }
         switch key.keyCode {
-        case .keyboardLeftArrow, .keyboardRightArrow, .keyboardUpArrow, .keyboardDownArrow:
+        case .keyboardLeftArrow, .keyboardRightArrow:
             return true
+        case .keyboardUpArrow, .keyboardDownArrow:
+            return !optionAsMetaKey
         default:
             return false
         }

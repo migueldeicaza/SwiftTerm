@@ -138,8 +138,9 @@ private final class KeyboardTestViewController: UIViewController, TerminalViewDe
             Check(name: "Opt+Backspace", code: .keyboardDeleteOrBackspace, expected: "\u{1b}\u{7f}", note: "#948"),
             Check(name: "Opt+Enter", code: .keyboardReturnOrEnter, expected: "\u{1b}\r"),
             Check(name: "Opt+Tab", code: .keyboardTab, expected: "\u{1b}\t"),
-            Check(name: "Opt+Left", code: .keyboardLeftArrow, expected: "\u{1b}[1;3D", note: "#949, macOS: ^[b"),
-            Check(name: "Opt+Right", code: .keyboardRightArrow, expected: "\u{1b}[1;3C", note: "#949, macOS: ^[f"),
+            Check(name: "Opt+Left", code: .keyboardLeftArrow, expected: "\u{1b}b", note: "#949"),
+            Check(name: "Opt+Right", code: .keyboardRightArrow, expected: "\u{1b}f", note: "#949"),
+            Check(name: "Opt+Up", code: .keyboardUpArrow, expected: "\u{1b}[1;3A"),
         ]),
         Mode(title: "Meta off", optionAsMeta: false, functionalMeta: false, checks: [
             Check(name: "Opt+Left", code: .keyboardLeftArrow, expected: "\u{1b}b"),
