@@ -2051,6 +2051,13 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         return modifiers
     }
 
+    /// Option+Left and Option+Right, without other modifiers, move by word
+    /// (`ESC b` and `ESC f`) instead of sending the xterm encoding.
+    private func isOptionWordMovement(_ functionKey: KittyFunctionalKey, _ key: UIKey) -> Bool {
+        (functionKey == .left || functionKey == .right)
+            && key.modifierFlags.intersection([.shift, .control, .alternate, .command]) == .alternate
+    }
+
     private func kittyFunctionalKey(for keyCode: UIKeyboardHIDUsage) -> KittyFunctionalKey? {
         switch keyCode {
         case .keyboardCapsLock, .keyboardLockingCapsLock:
@@ -2702,7 +2709,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                !key.modifierFlags.contains(.command),
                (!key.modifierFlags.contains(.alternate) || optionAsMetaKey),
                let functionKey = kittyFunctionalKey(for: key.keyCode),
-               !isKittyModifierKey(functionKey) {
+               !isKittyModifierKey(functionKey),
+               !isOptionWordMovement(functionKey, key) {
                 let modifiers = kittyModifiers(from: key, includeOption: optionAsMetaKey)
                 let isUnmodifiedPageKey = (functionKey == .pageUp || functionKey == .pageDown)
                     && modifiers.intersection([.shift, .alt, .ctrl]).isEmpty

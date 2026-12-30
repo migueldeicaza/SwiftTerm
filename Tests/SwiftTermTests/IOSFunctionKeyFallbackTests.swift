@@ -50,6 +50,27 @@ struct IOSFunctionKeyFallbackTests {
         override var key: UIKey? { mockKey }
     }
 
+    @Test func optionLeftAndRightMoveByWord() {
+        let cases: [(UIKeyboardHIDUsage, UIKeyModifierFlags, String, String)] = [
+            (.keyboardLeftArrow, .alternate, "", "\u{1b}b"),
+            (.keyboardRightArrow, .alternate, "", "\u{1b}f"),
+            (.keyboardUpArrow, .alternate, "", "\u{1b}[1;3A"),
+            (.keyboardLeftArrow, [.alternate, .shift], "", "\u{1b}[1;4D"),
+            (.keyboardLeftArrow, [], "", "\u{1b}[D"),
+            (.keyboardLeftArrow, .alternate, "\u{1b}[>1u", "\u{1b}[1;3D")
+        ]
+        for (code, flags, setup, expected) in cases {
+            let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+            let capture = Capture()
+            view.terminalDelegate = capture
+            view.feed(text: setup)
+            let press = MockPress(MockKey(code, "", flags))
+            view.pressesBegan([press], with: nil)
+            view.pressesEnded([press], with: nil)
+            #expect(String(decoding: capture.sent, as: UTF8.self) == expected)
+        }
+    }
+
     @Test func optionFunctionKeysSendTheirOwnSequence() {
         let keys: [(UIKeyboardHIDUsage, String)] = [
             (.keyboardF1, "\u{1b}OP"), (.keyboardF2, "\u{1b}OQ"),
