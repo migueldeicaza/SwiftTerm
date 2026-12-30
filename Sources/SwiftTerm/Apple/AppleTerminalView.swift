@@ -6273,8 +6273,27 @@ extension TerminalView {
     /// end in the last column includes that column. Positions outside the
     /// buffer are clamped to it.
     public func setSelectionRange(start: Position, end: Position) {
-        withTerminal { _ in
-            selection.setSelection(start: start, end: end)
+        withTerminal { terminal in
+            var adjustedStart = start
+            var adjustedEnd = end
+            #if os(iOS) || os(visionOS)
+            if selection.exclusiveEnd {
+                let cols = terminal.displayBuffer.cols
+                if cols > 0 {
+                    let clampedStart = selection.clamp(terminal.displayBuffer, start)
+                    let clampedEnd = selection.clamp(terminal.displayBuffer, end)
+                    switch Position.compare(clampedStart, clampedEnd) {
+                    case .before where clampedEnd.col == cols - 1:
+                        adjustedEnd = Position(col: cols, row: clampedEnd.row)
+                    case .after where clampedStart.col == cols - 1:
+                        adjustedStart = Position(col: cols, row: clampedStart.row)
+                    default:
+                        break
+                    }
+                }
+            }
+            #endif
+            selection.setSelection(start: adjustedStart, end: adjustedEnd)
         }
     }
 
