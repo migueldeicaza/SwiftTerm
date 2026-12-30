@@ -550,10 +550,22 @@ internal final class CircularBufferLineList {
 
     func trimStart (count: Int)
     {
-        let c = count > self.count ? self.count : count
-        startIndex = startIndex + c
+        precondition(count >= 0 && count <= self.count)
+        // The ring keeps its capacity, but discarded history no longer owns
+        // cells or images. These slots are filled again only as output grows.
+        for index in 0..<count {
+            let slot = getCyclicIndex(index)
+            if isLive, storage[slot]?.images != nil {
+#if SWIFTTERM_EMBEDDED
+                owner?.lineWillRecycle(hadImages: true)
+#else
+                owner.lineWillRecycle(hadImages: true)
+#endif
+            }
+            storage[slot] = nil
+        }
         if capacity != 0 {
-            startIndex %= capacity
+            startIndex = getCyclicIndex(count)
         }
         self.count -= count
     }

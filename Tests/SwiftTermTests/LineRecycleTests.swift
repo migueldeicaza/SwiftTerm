@@ -398,6 +398,25 @@ import Testing
         #expect(lines[lines.count - 1] === oldest)
     }
 
+    @Test func trimmingWrappedHistoryReleasesRowsAndTheirImages() {
+        let (buffer, clearCell) = makeFullBuffer()
+        rotateStartIndexToLastSlot(buffer, clearCell: clearCell)
+        let lines = buffer.lines
+        weak var oldest = lines[0]
+        weak var next = lines[1]
+        let kept = lines[2]
+        buffer.attachImage(TestImage(), toLineAt: 1)
+        #expect(buffer.hasAnyImages)
+
+        lines.trimStart(count: 2)
+
+        #expect(oldest == nil)
+        #expect(next == nil)
+        #expect(!buffer.hasAnyImages)
+        #expect(lines[0] === kept)
+        #expect(lines.maxLength == 6)
+    }
+
     @Test func trimStartNormalizesStartIndexBeforeSubsequentRecycle() {
         let (buffer, clearCell) = makeFullBuffer()
         let lines = buffer.lines
