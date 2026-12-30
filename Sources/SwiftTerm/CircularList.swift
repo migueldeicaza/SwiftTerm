@@ -495,8 +495,24 @@ internal final class CircularBufferLineList {
         }
     }
 
+    /// Tells a live list's owner about each counted row in `rows` that has
+    /// images. Call this before the rows leave the list or are overwritten.
+    private func reportDroppedRows(_ rows: Range<Int>)
+    {
+        guard isLive else { return }
+        for index in rows.clamped(to: 0..<count)
+        where storage[getCyclicIndex(index)]?.images != nil {
+#if SWIFTTERM_EMBEDDED
+            owner?.lineWillRecycle(hadImages: true)
+#else
+            owner.lineWillRecycle(hadImages: true)
+#endif
+        }
+    }
+
     @discardableResult
     func pop () -> BufferLine {
+        reportDroppedRows(count - 1..<count)
         let v = storage [getCyclicIndex(count-1)]!
         count = count - 1
         return v
@@ -505,6 +521,7 @@ internal final class CircularBufferLineList {
     func splice (start: Int, deleteCount: Int, items: [BufferLine], change: (Int) -> Void)
     {
         if deleteCount > 0 {
+            reportDroppedRows(start..<start + deleteCount)
             var i = start
             let limit = count-deleteCount
             while i < limit {
@@ -517,6 +534,8 @@ internal final class CircularBufferLineList {
         // add items
         var i = count-1
         let ic = items.count
+        // Rows that do not fit push the oldest rows out of the ring.
+        reportDroppedRows(0..<max(0, count + ic - capacity))
         while i >= start {
 #if DEBUG
             // print("Moving line \(i) to \(i + ic): \(storage[getCyclicIndex(i)].debugDescription)")
@@ -553,16 +572,9 @@ internal final class CircularBufferLineList {
         precondition(count >= 0 && count <= self.count)
         // The ring keeps its capacity, but discarded history no longer owns
         // cells or images. These slots are filled again only as output grows.
+        reportDroppedRows(0..<count)
         for index in 0..<count {
-            let slot = getCyclicIndex(index)
-            if isLive, storage[slot]?.images != nil {
-#if SWIFTTERM_EMBEDDED
-                owner?.lineWillRecycle(hadImages: true)
-#else
-                owner.lineWillRecycle(hadImages: true)
-#endif
-            }
-            storage[slot] = nil
+            storage[getCyclicIndex(index)] = nil
         }
         if capacity != 0 {
             startIndex = getCyclicIndex(count)
@@ -590,6 +602,7 @@ internal final class CircularBufferLineList {
             return dumpState ("start+offset <= 0")
         }
         if offset > 0 {
+            reportDroppedRows(start + count..<start + count + offset)
             for i in (0..<count).reversed() {
                 storage[getCyclicIndex(start + i + offset)] = storage[getCyclicIndex(start + i)]
             }
@@ -606,6 +619,7 @@ internal final class CircularBufferLineList {
                 }
             }
         } else {
+            reportDroppedRows(start + offset..<start)
             for i in 0..<count {
                 storage[getCyclicIndex(start + i + offset)] = storage[getCyclicIndex(start + i)]
             }
