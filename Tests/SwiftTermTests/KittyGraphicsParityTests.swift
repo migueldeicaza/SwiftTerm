@@ -615,4 +615,256 @@ struct KittyGraphicsParityTests {
         send(terminal, control: "a=c,i=1,c=2,r=1,C=1")
         #expect(terminal.getUpdateRange() != nil)
     }
+
+    @Test func dynamicSizingReturnsExactPixelsForOmittedAxesAndZeroForExplicitAxes() throws {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 20, rows: 10)
+        terminal.updatePixelGeometry(cellWidth: 10, cellHeight: 20)
+        let pixels = [UInt8](repeating: 255, count: 30 * 50 * 4)
+        send(terminal, control: "a=t,f=32,s=30,v=50,i=1", payload: pixels)
+
+        // Native size (c=0, r=0): exact 30x50 pixels across 3x3 cells.
+        send(terminal, control: "a=p,i=1,p=1,C=1")
+        // Explicit c=2, omitted r: fill cols (0), exact aspect-ratio height ceil(20*50/30) = 34.
+        send(terminal, control: "a=p,i=1,p=2,c=2,C=1")
+        // Omitted c, explicit r=2: exact aspect-ratio width ceil(40*30/50) = 24, fill rows (0).
+        send(terminal, control: "a=p,i=1,p=3,r=2,C=1")
+        // Both explicit c=2, r=2: fill cells on both axes (0, 0).
+        send(terminal, control: "a=p,i=1,p=4,c=2,r=2,C=1")
+
+        let byId = Dictionary(
+            uniqueKeysWithValues: terminal.kittyGraphicsRenderSnapshot().placements.map { ($0.placementId, $0) })
+
+        let native = try #require(byId[1])
+        #expect(native.geometry.columns == 3)
+        #expect(native.geometry.rows == 3)
+        #expect(native.pixelWidth == 30)
+        #expect(native.pixelHeight == 50)
+
+        let colsOnly = try #require(byId[2])
+        #expect(colsOnly.geometry.columns == 2)
+        #expect(colsOnly.geometry.rows == 2)
+        #expect(colsOnly.pixelWidth == 0)
+        #expect(colsOnly.pixelHeight == 34)
+
+        let rowsOnly = try #require(byId[3])
+        #expect(rowsOnly.geometry.columns == 3)
+        #expect(rowsOnly.geometry.rows == 2)
+        #expect(rowsOnly.pixelWidth == 24)
+        #expect(rowsOnly.pixelHeight == 0)
+
+        let bothExplicit = try #require(byId[4])
+        #expect(bothExplicit.geometry.columns == 2)
+        #expect(bothExplicit.geometry.rows == 2)
+        #expect(bothExplicit.pixelWidth == 0)
+        #expect(bothExplicit.pixelHeight == 0)
+    }
+
+    @Test func fontZoomAndScaleChangeRecomputeGridOffsetsAndBumpStorageGeneration() throws {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 20, rows: 12)
+        terminal.updatePixelGeometry(cellWidth: 10, cellHeight: 20)
+        let pixels = [UInt8](repeating: 255, count: 50 * 50 * 4)
+        send(terminal, control: "a=t,f=32,s=50,v=50,i=1", payload: pixels)
+        send(terminal, control: "a=p,i=1,p=1,X=15,Y=25,C=1")
+        send(terminal, control: "a=p,i=1,p=2,c=2,r=2,C=1")
+
+        let initial = terminal.kittyGraphicsRenderSnapshot()
+        let initialNative = try #require(initial.placements.first { $0.placementId == 1 })
+        #expect(initialNative.pixelOffsetX == 9)
+        #expect(initialNative.pixelOffsetY == 19)
+        #expect(initialNative.geometry.columns == 6)
+        #expect(initialNative.geometry.rows == 4)
+        #expect(initialNative.pixelWidth == 50)
+        #expect(initialNative.pixelHeight == 50)
+
+        // Zoom / scale up: raw X=15, Y=25 are now within the 20x40 cell, grid shrinks cleanly,
+        // and storageGeneration bumps.
+        terminal.updatePixelGeometry(cellWidth: 20, cellHeight: 40)
+        let zoomedIn = terminal.kittyGraphicsRenderSnapshot()
+        #expect(zoomedIn.storageGeneration != initial.storageGeneration)
+        let zoomedInNative = try #require(zoomedIn.placements.first { $0.placementId == 1 })
+        #expect(zoomedInNative.pixelOffsetX == 15)
+        #expect(zoomedInNative.pixelOffsetY == 25)
+        #expect(zoomedInNative.geometry.columns == 4)
+        #expect(zoomedInNative.geometry.rows == 2)
+        #expect(zoomedInNative.pixelWidth == 50)
+        #expect(zoomedInNative.pixelHeight == 50)
+        let zoomedInExplicit = try #require(zoomedIn.placements.first { $0.placementId == 2 })
+        #expect(zoomedInExplicit.geometry.columns == 2)
+        #expect(zoomedInExplicit.geometry.rows == 2)
+        #expect(zoomedInExplicit.pixelWidth == 0)
+        #expect(zoomedInExplicit.pixelHeight == 0)
+
+        // Zoom down to 5x10: native-size image expands to 6 rows instead of losing bottom rows.
+        terminal.updatePixelGeometry(cellWidth: 5, cellHeight: 10)
+        let zoomedOut = terminal.kittyGraphicsRenderSnapshot()
+        #expect(zoomedOut.storageGeneration != zoomedIn.storageGeneration)
+        let zoomedOutNative = try #require(zoomedOut.placements.first { $0.placementId == 1 })
+        #expect(zoomedOutNative.pixelOffsetX == 4)
+        #expect(zoomedOutNative.pixelOffsetY == 9)
+        #expect(zoomedOutNative.geometry.rows == 6)
+        #expect(zoomedOutNative.pixelHeight == 50)
+    }
+
+    @Test func marginScrollTopClipRemovesExactCellPixelsForNativeImage() throws {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 20, rows: 10)
+        terminal.updatePixelGeometry(cellWidth: 10, cellHeight: 20)
+        let pixels = [UInt8](repeating: 255, count: 50 * 50 * 4)
+        send(terminal, control: "a=T,f=32,s=50,v=50,i=1,p=1,C=1", payload: pixels)
+        send(terminal, control: "a=p,i=1,p=2,Y=7,C=1")
+
+        // Scroll 1 row off the top of margin rows 0...4.
+        terminal.scrollKittyPlacementsInMargins(top: 0, bottom: 4, left: 0, right: 19, delta: -1)
+
+        let byId = Dictionary(
+            uniqueKeysWithValues: terminal.kittyGraphicsRenderSnapshot().placements.map { ($0.placementId, $0) })
+
+        // 50 px native image on 20 px cells (3 rows) removes 20 px (not 16 px).
+        let noOffset = try #require(byId[1])
+        #expect(noOffset.visibleSource.y == 20)
+        #expect(noOffset.visibleSource.height == 30)
+        #expect(noOffset.pixelHeight == 30)
+        #expect(noOffset.geometry.rows == 2)
+        #expect(noOffset.pixelOffsetY == 0)
+
+        // 50 px native image with Y=7 has 13 px in row 0, so top clip removes 13 px and clears Y.
+        let withOffset = try #require(byId[2])
+        #expect(withOffset.visibleSource.y == 13)
+        #expect(withOffset.visibleSource.height == 37)
+        #expect(withOffset.pixelHeight == 37)
+        #expect(withOffset.geometry.rows == 2)
+        #expect(withOffset.pixelOffsetY == 0)
+    }
+
+    @Test func marginScrollBottomClipWithRowsAndYOffsetPreservesDisplayedWidth() throws {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 20, rows: 10)
+        terminal.updatePixelGeometry(cellWidth: 20, cellHeight: 20)
+        let pixels = [UInt8](repeating: 255, count: 30 * 30 * 4)
+        // Place at row 0..1 inside a 2-row margin (rows 0...1) with r=2, Y=10.
+        // Displayed size is 30x30 px (2*20 - 10 = 30).
+        send(terminal, control: "a=T,f=32,s=30,v=30,i=1,p=1,r=2,Y=10,C=1", payload: pixels)
+
+        let before = try #require(terminal.kittyGraphicsRenderSnapshot().placements.first)
+        #expect(before.pixelWidth == 30)
+        #expect(before.pixelHeight == 0)
+        #expect(before.pixelOffsetY == 10)
+
+        // Scroll down 1 row inside margin 0...1 -> clips bottom row (remaining 1*20 - 10 = 10 px).
+        terminal.scrollKittyPlacementsInMargins(top: 0, bottom: 1, left: 0, right: 19, delta: 1)
+
+        let after = try #require(terminal.kittyGraphicsRenderSnapshot().placements.first)
+        #expect(after.visibleSource.height == 10)
+        #expect(after.geometry.rows == 1)
+        #expect(after.pixelWidth == 30)
+        #expect(after.pixelHeight == 0)
+        #expect(after.pixelOffsetY == 10)
+    }
+
+    @Test func marginScrollClipOnSmallImageKeepsDisplayedWidthFixed() throws {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 20, rows: 15)
+        terminal.updatePixelGeometry(cellWidth: 20, cellHeight: 20)
+        let pixels = [UInt8](repeating: 255, count: 5 * 5 * 4)
+        // 5x5 image at r=10 on 20 px cells -> 200x200 px displayed.
+        send(terminal, control: "a=T,f=32,s=5,v=5,i=1,p=1,r=10,C=1", payload: pixels)
+        send(terminal, control: "a=p,i=1,p=2,r=10,C=1")
+
+        let before = try #require(terminal.kittyGraphicsRenderSnapshot().placements.first { $0.placementId == 1 })
+        #expect(before.pixelWidth == 200)
+
+        // Top clip 1 row on p=1 and bottom clip 1 row on p=2 (both inside rows 0...9).
+        terminal.scrollKittyPlacementsInMargins(top: 0, bottom: 9, left: 0, right: 19, delta: -1)
+        let afterTop = try #require(terminal.kittyGraphicsRenderSnapshot().placements.first { $0.placementId == 1 })
+        #expect(afterTop.geometry.rows == 9)
+        #expect(afterTop.pixelWidth == 200)
+
+        // Reset a fresh 5x5 at r=10 and clip 1 row off the bottom.
+        send(terminal, control: "a=p,i=1,p=3,r=10,C=1")
+        terminal.scrollKittyPlacementsInMargins(top: 0, bottom: 9, left: 0, right: 19, delta: 1)
+        let afterBottom = try #require(terminal.kittyGraphicsRenderSnapshot().placements.first { $0.placementId == 3 })
+        #expect(afterBottom.geometry.rows == 9)
+        #expect(afterBottom.pixelWidth == 200)
+
+        // Finding 3: zooming the font after clipping an r=-only placement scales width
+        // proportionally with cell height rather than distorting at a fixed pixel width.
+        terminal.updatePixelGeometry(cellWidth: 40, cellHeight: 40)
+        let afterZoom = try #require(terminal.kittyGraphicsRenderSnapshot().placements.first { $0.placementId == 1 })
+        #expect(afterZoom.geometry.rows == 9)
+        #expect(afterZoom.pixelWidth == 400)
+    }
+
+    @Test func marginScrollBottomClipOnScaledUpLowResImageDoesNotDeletePlacement() throws {
+        // Finding 1: a 1x1 image scaled to r=4 clipped 1 row off the bottom must keep
+        // sourceHeight >= 1 while 3 rows remain instead of rounding down to 0 and vanishing.
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 20, rows: 10)
+        terminal.updatePixelGeometry(cellWidth: 10, cellHeight: 20)
+        send(terminal, control: "a=T,f=32,s=1,v=1,i=1,p=1,r=4,C=1", payload: [255, 0, 0, 255])
+
+        terminal.scrollKittyPlacementsInMargins(top: 0, bottom: 3, left: 0, right: 19, delta: 1)
+
+        let surviving = try #require(terminal.kittyGraphicsRenderSnapshot().placements.first { $0.placementId == 1 })
+        #expect(surviving.geometry.rows == 3)
+        #expect(surviving.visibleSource.height == 1)
+    }
+
+    @Test func marginScrollTopClipOnColsOnlyPlacementShrinksByExactScrollRows() throws {
+        // Finding 2: a 1x4 image placed with c=20 on 10x20 cells is 200x800 px (40 rows).
+        // Scrolling 1 row off the top must remove 1 row (39 rows, 780 px), not 10 rows.
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 30, rows: 45)
+        terminal.updatePixelGeometry(cellWidth: 10, cellHeight: 20)
+        let pixels = [UInt8](repeating: 255, count: 1 * 4 * 4)
+        send(terminal, control: "a=T,f=32,s=1,v=4,i=1,p=1,c=20,C=1", payload: pixels)
+
+        let before = try #require(terminal.kittyGraphicsRenderSnapshot().placements.first)
+        #expect(before.geometry.rows == 40)
+        #expect(before.pixelHeight == 800)
+
+        terminal.scrollKittyPlacementsInMargins(top: 0, bottom: 44, left: 0, right: 29, delta: -1)
+        let after1 = try #require(terminal.kittyGraphicsRenderSnapshot().placements.first)
+        #expect(after1.geometry.rows == 39)
+        #expect(after1.pixelHeight == 780)
+        #expect(after1.visibleSource.y == 0)
+
+        for _ in 0..<9 {
+            terminal.scrollKittyPlacementsInMargins(top: 0, bottom: 44, left: 0, right: 29, delta: -1)
+        }
+        let after10 = try #require(terminal.kittyGraphicsRenderSnapshot().placements.first)
+        #expect(after10.geometry.rows == 30)
+        #expect(after10.pixelHeight == 600)
+        #expect(after10.visibleSource.y == 1)
+        #expect(after10.visibleSource.height == 3)
+    }
+
+    @Test func cellSizeInPixelsOnlyHostDoesNotFreezeOnStaleMode2048Geometry() throws {
+        // Finding 4: enabling Mode 2048 must not pin Kitty placements to an outdated
+        // cellSizeInPixels value after the delegate reports a new cell size.
+        let (terminal, delegate) = TerminalTestHarness.makeTerminal(cols: 20, rows: 10)
+        delegate.cellSizeInPixelsValue = (width: 10, height: 20)
+        terminal.feed(text: "\u{1b}[?2048h")
+
+        let pixels = [UInt8](repeating: 255, count: 40 * 40 * 4)
+        send(terminal, control: "a=T,f=32,s=40,v=40,i=1,p=1,C=1", payload: pixels)
+        let before = terminal.kittyGraphicsRenderSnapshot()
+        #expect(before.cellWidth == 10)
+        #expect(before.cellHeight == 20)
+        #expect(before.placements.first?.geometry.columns == 4)
+        #expect(before.placements.first?.geometry.rows == 2)
+
+        delegate.cellSizeInPixelsValue = (width: 20, height: 40)
+        terminal.resize(cols: 20, rows: 10)
+        let after = terminal.kittyGraphicsRenderSnapshot()
+        #expect(after.cellWidth == 20)
+        #expect(after.cellHeight == 40)
+        #expect(after.placements.first?.geometry.columns == 2)
+        #expect(after.placements.first?.geometry.rows == 1)
+    }
+
+    @Test func extremeCellPixelDimensionsDoNotTrap() throws {
+        // Finding 5: Int.max cell pixel dimensions must saturate instead of trapping.
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 20, rows: 10)
+        terminal.updatePixelGeometry(cellWidth: Int.max, cellHeight: Int.max)
+        send(terminal, control: "a=T,f=32,s=2,v=2,i=1,p=1,c=2,r=2,C=1",
+             payload: [UInt8](repeating: 255, count: 16))
+        let snapshot = terminal.kittyGraphicsRenderSnapshot()
+        #expect(snapshot.placements.count == 1)
+        terminal.scrollKittyPlacementsInMargins(top: 0, bottom: 9, left: 0, right: 19, delta: -1)
+    }
 }

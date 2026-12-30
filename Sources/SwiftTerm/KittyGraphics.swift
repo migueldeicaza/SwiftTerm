@@ -93,6 +93,22 @@ struct KittyPlacementRecord {
     var sourceWidth: Int
     var sourceHeight: Int
     let insertionOrder: UInt64
+    /// Client-requested columns (`0` when omitted).
+    var requestedCols: Int = 0
+    /// Client-requested rows (`0` when omitted).
+    var requestedRows: Int = 0
+    /// Original unclipped row count for a clipped `r=`-only placement (`0` when unclipped).
+    var unclippedRows: Int = 0
+    /// Cumulative cell rows clipped off the top for a clipped `c=`-only placement (`0` when unclipped).
+    var clippedTopRows: Int = 0
+    /// Original unclipped vertical pixel offset before first clip.
+    var unclippedOffsetY: Int = 0
+    /// Original unclipped source Y before first clip.
+    var unclippedSourceY: Int = 0
+    /// Original unclipped source width before first clip (`0` when unclipped).
+    var unclippedSourceWidth: Int = 0
+    /// Original unclipped source height before first clip (`0` when unclipped).
+    var unclippedSourceHeight: Int = 0
 
     var key: KittyPlacementKey {
         KittyPlacementKey(
@@ -995,8 +1011,12 @@ extension Terminal {
         var selectedImageIds = Set<UInt32>()
         switch String(mode).lowercased() {
         case "a":
-            selectedImageIds = imageIdsForPlacements { !$0.isVirtual && recordIntersectsScreen($0) }
-            deletePlacementsVisibleOnScreen()
+            let cellSize = currentKittyCellSize()
+            let store = kittyGraphicsStore
+            selectedImageIds = imageIdsForPlacements {
+                !$0.isVirtual && recordIntersectsScreen($0, in: store, cellSize: cellSize)
+            }
+            deletePlacementsVisibleOnScreen(cellSize: cellSize)
         case "i":
             guard let imageId = control.imageId else { return }
             selectedImageIds.insert(imageId)
@@ -1008,27 +1028,38 @@ extension Terminal {
             }
             deletePlacementsByImageNumber(imageNumber: imageNumber, placementId: control.placementId)
         case "c":
-            selectedImageIds = imageIdsAtCell(col: buffer.x + 1, row: buffer.y + 1, zIndex: nil)
-            deletePlacementsAtCell(col: buffer.x + 1, row: buffer.y + 1, zIndex: nil)
+            let cellSize = currentKittyCellSize()
+            selectedImageIds = imageIdsAtCell(col: buffer.x + 1, row: buffer.y + 1, zIndex: nil, cellSize: cellSize)
+            deletePlacementsAtCell(col: buffer.x + 1, row: buffer.y + 1, zIndex: nil, cellSize: cellSize)
         case "p":
             guard control.cropX > 0, control.cropY > 0 else { return }
-            selectedImageIds = imageIdsAtCell(col: control.cropX, row: control.cropY, zIndex: nil)
-            deletePlacementsAtCell(col: control.cropX, row: control.cropY, zIndex: nil)
+            let cellSize = currentKittyCellSize()
+            selectedImageIds = imageIdsAtCell(col: control.cropX, row: control.cropY, zIndex: nil, cellSize: cellSize)
+            deletePlacementsAtCell(col: control.cropX, row: control.cropY, zIndex: nil, cellSize: cellSize)
         case "q":
             guard control.cropX > 0, control.cropY > 0 else { return }
-            selectedImageIds = imageIdsAtCell(col: control.cropX, row: control.cropY, zIndex: control.zIndex)
-            deletePlacementsAtCell(col: control.cropX, row: control.cropY, zIndex: control.zIndex)
+            let cellSize = currentKittyCellSize()
+            selectedImageIds = imageIdsAtCell(col: control.cropX, row: control.cropY, zIndex: control.zIndex, cellSize: cellSize)
+            deletePlacementsAtCell(col: control.cropX, row: control.cropY, zIndex: control.zIndex, cellSize: cellSize)
         case "x":
             guard control.cropX > 0 else { return }
-            selectedImageIds = imageIdsForPlacements { !$0.isVirtual && recordIntersectsColumn($0, col: control.cropX - 1) }
-            deletePlacementsInColumn(control.cropX)
+            let cellSize = currentKittyCellSize()
+            let store = kittyGraphicsStore
+            selectedImageIds = imageIdsForPlacements {
+                !$0.isVirtual && recordIntersectsColumn($0, col: control.cropX - 1, in: store, cellSize: cellSize)
+            }
+            deletePlacementsInColumn(control.cropX, cellSize: cellSize)
         case "y":
             guard control.cropY > 0 else { return }
             let rowAdd = (control.cropY - 1).addingReportingOverflow(buffer.yBase)
             guard !rowAdd.overflow else { return }
             let row = rowAdd.partialValue
-            selectedImageIds = imageIdsForPlacements { !$0.isVirtual && recordIntersectsRow($0, row: row) }
-            deletePlacementsInRow(control.cropY)
+            let cellSize = currentKittyCellSize()
+            let store = kittyGraphicsStore
+            selectedImageIds = imageIdsForPlacements {
+                !$0.isVirtual && recordIntersectsRow($0, row: row, in: store, cellSize: cellSize)
+            }
+            deletePlacementsInRow(control.cropY, cellSize: cellSize)
         case "z":
             selectedImageIds = imageIdsForPlacements { !$0.isVirtual && $0.zIndex == control.zIndex }
             deletePlacementsWithZIndex(control.zIndex)
@@ -1841,44 +1872,29 @@ extension Terminal {
             return false
         }
 
-        let cellSize = tdel?.cellSizeInPixels(source: self)
-        let pixelOffsetX = cellSize.map { min(max(0, control.pixelOffsetX), max(0, $0.width - 1)) } ?? 0
-        let pixelOffsetY = cellSize.map { min(max(0, control.pixelOffsetY), max(0, $0.height - 1)) } ?? 0
-        let grid: (cols: Int, rows: Int)
-        if control.columns > 0 && control.rows > 0 {
-            grid = (control.columns, control.rows)
-        } else if let cellSize, cellSize.width > 0, cellSize.height > 0 {
-            if control.columns > 0 {
-                let widthPixels = max(1.0, Double(control.columns) * Double(cellSize.width) - Double(pixelOffsetX))
-                let heightPixels = max(1.0, (widthPixels * Double(sourceHeight) / Double(sourceWidth)).rounded(.up))
-                let derivedRows = ceil((heightPixels + Double(pixelOffsetY)) / Double(cellSize.height))
-                guard derivedRows.isFinite, derivedRows <= Double(maxCells) else {
-                    sendKittyError(control: control, message: "EINVAL: placement dimensions too large")
-                    return false
-                }
-                grid = (control.columns, max(1, Int(derivedRows)))
-            } else if control.rows > 0 {
-                let heightPixels = max(1.0, Double(control.rows) * Double(cellSize.height) - Double(pixelOffsetY))
-                let widthPixels = max(1.0, (heightPixels * Double(sourceWidth) / Double(sourceHeight)).rounded(.up))
-                let derivedCols = ceil((widthPixels + Double(pixelOffsetX)) / Double(cellSize.width))
-                guard derivedCols.isFinite, derivedCols <= Double(maxCells) else {
-                    sendKittyError(control: control, message: "EINVAL: placement dimensions too large")
-                    return false
-                }
-                grid = (max(1, Int(derivedCols)), control.rows)
-            } else {
-                let derivedCols = ceil((Double(sourceWidth) + Double(pixelOffsetX)) / Double(cellSize.width))
-                let derivedRows = ceil((Double(sourceHeight) + Double(pixelOffsetY)) / Double(cellSize.height))
-                guard derivedCols.isFinite, derivedRows.isFinite,
-                      derivedCols <= Double(maxCells), derivedRows <= Double(maxCells) else {
-                    sendKittyError(control: control, message: "EINVAL: placement dimensions too large")
-                    return false
-                }
-                grid = (max(1, Int(derivedCols)), max(1, Int(derivedRows)))
-            }
-        } else {
-            grid = (max(1, control.columns), max(1, control.rows))
+        let cellSize = currentKittyCellSize()
+        let rawOffsetX = max(0, control.pixelOffsetX)
+        let rawOffsetY = max(0, control.pixelOffsetY)
+        let metrics = kittyPlacementMetrics(
+            requestedCols: control.columns,
+            requestedRows: control.rows,
+            unclippedRows: 0,
+            clippedTopRows: 0,
+            unclippedOffsetY: 0,
+            unclippedSourceWidth: 0,
+            unclippedSourceHeight: 0,
+            rawOffsetX: rawOffsetX,
+            rawOffsetY: rawOffsetY,
+            fallbackCols: max(1, control.columns),
+            fallbackRows: max(1, control.rows),
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight,
+            cellSize: cellSize)
+        guard metrics.cols <= maxCells, metrics.rows <= maxCells else {
+            sendKittyError(control: control, message: "EINVAL: placement dimensions too large")
+            return false
         }
+        let grid = (cols: metrics.cols, rows: metrics.rows)
 
         if let placementId = control.placementId {
             removeKittyPlacement(imageId: imageId, placementId: placementId)
@@ -1894,8 +1910,8 @@ extension Terminal {
             parentPlacementIsAnonymous: origin.parentPlacementIsAnonymous,
             parentOffsetH: control.offsetH,
             parentOffsetV: control.offsetV,
-            pixelOffsetX: pixelOffsetX,
-            pixelOffsetY: pixelOffsetY,
+            pixelOffsetX: rawOffsetX,
+            pixelOffsetY: rawOffsetY,
             col: placementCol,
             row: placementRow,
             cols: grid.cols,
@@ -1906,7 +1922,9 @@ extension Terminal {
             sourceX: sourceX,
             sourceY: sourceY,
             sourceWidth: sourceWidth,
-            sourceHeight: sourceHeight)
+            sourceHeight: sourceHeight,
+            requestedCols: control.columns,
+            requestedRows: control.rows)
 
         if let animation = kittyGraphicsState.imagesById[imageId]?.animation,
            animation.playbackState != .stopped {
@@ -2079,6 +2097,238 @@ extension Terminal {
         return base
     }
 
+    private struct KittyPlacementMetrics {
+        let cols: Int
+        let rows: Int
+        let offsetX: Int
+        let offsetY: Int
+        let displayedWidth: Int
+        let displayedHeight: Int
+        let snapshotPixelWidth: Int
+        let snapshotPixelHeight: Int
+    }
+
+    private func currentKittyCellSize() -> (width: Int, height: Int)? {
+        if hasExplicitPixelGeometry, let pixelGeometry,
+           pixelGeometry.cellWidth > 0, pixelGeometry.cellHeight > 0 {
+            return (pixelGeometry.cellWidth, pixelGeometry.cellHeight)
+        }
+        if let cellSize = tdel?.cellSizeInPixels(source: self),
+           cellSize.width > 0, cellSize.height > 0 {
+            return (cellSize.width, cellSize.height)
+        }
+        if let pixelGeometry, pixelGeometry.cellWidth > 0, pixelGeometry.cellHeight > 0 {
+            return (pixelGeometry.cellWidth, pixelGeometry.cellHeight)
+        }
+        return nil
+    }
+
+    private func saturatingMultiply(_ a: Int, _ b: Int) -> Int {
+        let (product, overflow) = a.multipliedReportingOverflow(by: b)
+        if overflow {
+            return (a < 0) == (b < 0) ? Int.max : Int.min
+        }
+        return product
+    }
+
+    private func kittyImageDimensions(
+        imageId: UInt32,
+        in store: KittyGraphicsScreenState
+    ) -> (width: Int, height: Int)? {
+        guard let image = store.imagesById[imageId] else { return nil }
+        switch image.payload {
+        case .rgba(_, let width, let height):
+            return (width, height)
+        }
+    }
+
+    private func resolvedSourceRect(
+        for record: KittyPlacementRecord,
+        imageSize: (width: Int, height: Int)?
+    ) -> (x: Int, y: Int, width: Int, height: Int)? {
+        if let imageSize {
+            let sourceX = max(0, min(record.sourceX, imageSize.width))
+            let sourceY = max(0, min(record.sourceY, imageSize.height))
+            let availableWidth = imageSize.width - sourceX
+            let availableHeight = imageSize.height - sourceY
+            let sourceWidth = max(0, min(record.sourceWidth > 0 ? record.sourceWidth : availableWidth, availableWidth))
+            let sourceHeight = max(0, min(record.sourceHeight > 0 ? record.sourceHeight : availableHeight, availableHeight))
+            guard sourceWidth > 0, sourceHeight > 0 else { return nil }
+            return (sourceX, sourceY, sourceWidth, sourceHeight)
+        }
+        guard record.sourceWidth > 0, record.sourceHeight > 0 else { return nil }
+        return (max(0, record.sourceX), max(0, record.sourceY), record.sourceWidth, record.sourceHeight)
+    }
+
+    private func kittyPlacementMetrics(
+        requestedCols: Int,
+        requestedRows: Int,
+        unclippedRows: Int,
+        clippedTopRows: Int,
+        unclippedOffsetY: Int,
+        unclippedSourceWidth: Int,
+        unclippedSourceHeight: Int,
+        rawOffsetX: Int,
+        rawOffsetY: Int,
+        fallbackCols: Int,
+        fallbackRows: Int,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        cellSize: (width: Int, height: Int)?
+    ) -> KittyPlacementMetrics {
+        guard let cellSize, cellSize.width > 0, cellSize.height > 0 else {
+            return KittyPlacementMetrics(
+                cols: max(1, requestedCols > 0 ? requestedCols : fallbackCols),
+                rows: max(1, requestedRows > 0 ? requestedRows : fallbackRows),
+                offsetX: 0,
+                offsetY: 0,
+                displayedWidth: 0,
+                displayedHeight: 0,
+                snapshotPixelWidth: 0,
+                snapshotPixelHeight: 0)
+        }
+        let cellW = cellSize.width
+        let cellH = cellSize.height
+        let srcW = max(1, sourceWidth)
+        let srcH = max(1, sourceHeight)
+        let offsetX = min(max(0, rawOffsetX), max(0, cellW - 1))
+        let offsetY = min(max(0, rawOffsetY), max(0, cellH - 1))
+
+        if requestedCols > 0 && requestedRows > 0 {
+            let w = max(1, saturatingMultiply(requestedCols, cellW) - offsetX)
+            let h = max(1, saturatingMultiply(requestedRows, cellH) - offsetY)
+            return KittyPlacementMetrics(
+                cols: requestedCols,
+                rows: requestedRows,
+                offsetX: offsetX,
+                offsetY: offsetY,
+                displayedWidth: w,
+                displayedHeight: h,
+                snapshotPixelWidth: 0,
+                snapshotPixelHeight: 0)
+        }
+        if requestedCols > 0 {
+            let w = max(1, saturatingMultiply(requestedCols, cellW) - offsetX)
+            let h: Int
+            let effectiveOffsetY: Int
+            if clippedTopRows > 0 && unclippedSourceWidth > 0 && unclippedSourceHeight > 0 {
+                let fullHDouble = (Double(w) * Double(unclippedSourceHeight) / Double(unclippedSourceWidth)).rounded(.up)
+                let fullH = (fullHDouble.isFinite && fullHDouble >= 1) ? Int(clamping: Int64(fullHDouble)) : 1
+                let origOffsetY = min(max(0, unclippedOffsetY), max(0, cellH - 1))
+                let clippedPx = max(0, saturatingMultiply(clippedTopRows, cellH) - origOffsetY)
+                h = max(1, fullH - clippedPx)
+                effectiveOffsetY = 0
+            } else {
+                let hDouble = (Double(w) * Double(srcH) / Double(srcW)).rounded(.up)
+                h = (hDouble.isFinite && hDouble >= 1) ? Int(clamping: Int64(hDouble)) : 1
+                effectiveOffsetY = offsetY
+            }
+            let derivedRows = ceil((Double(h) + Double(effectiveOffsetY)) / Double(cellH))
+            let rows = (derivedRows.isFinite && derivedRows >= 1)
+                ? Int(clamping: Int64(derivedRows))
+                : max(1, fallbackRows)
+            return KittyPlacementMetrics(
+                cols: requestedCols,
+                rows: rows,
+                offsetX: offsetX,
+                offsetY: offsetY,
+                displayedWidth: w,
+                displayedHeight: h,
+                snapshotPixelWidth: 0,
+                snapshotPixelHeight: h)
+        }
+        if requestedRows > 0 {
+            let h = max(1, saturatingMultiply(requestedRows, cellH) - offsetY)
+            let w: Int
+            if unclippedRows > 0 && unclippedSourceWidth > 0 && unclippedSourceHeight > 0 {
+                let origOffsetY = min(max(0, unclippedOffsetY), max(0, cellH - 1))
+                let unclippedH = max(1, saturatingMultiply(unclippedRows, cellH) - origOffsetY)
+                let wDouble = (Double(unclippedH) * Double(unclippedSourceWidth) / Double(unclippedSourceHeight)).rounded(.up)
+                w = (wDouble.isFinite && wDouble >= 1) ? Int(clamping: Int64(wDouble)) : 1
+            } else {
+                let wDouble = (Double(h) * Double(srcW) / Double(srcH)).rounded(.up)
+                w = (wDouble.isFinite && wDouble >= 1) ? Int(clamping: Int64(wDouble)) : 1
+            }
+            let derivedCols = ceil((Double(w) + Double(offsetX)) / Double(cellW))
+            let cols = (derivedCols.isFinite && derivedCols >= 1)
+                ? Int(clamping: Int64(derivedCols))
+                : max(1, fallbackCols)
+            return KittyPlacementMetrics(
+                cols: cols,
+                rows: requestedRows,
+                offsetX: offsetX,
+                offsetY: offsetY,
+                displayedWidth: w,
+                displayedHeight: h,
+                snapshotPixelWidth: w,
+                snapshotPixelHeight: 0)
+        }
+        let w = srcW
+        let h = srcH
+        let derivedCols = ceil((Double(w) + Double(offsetX)) / Double(cellW))
+        let derivedRows = ceil((Double(h) + Double(offsetY)) / Double(cellH))
+        let cols = (derivedCols.isFinite && derivedCols >= 1)
+            ? Int(clamping: Int64(derivedCols))
+            : max(1, fallbackCols)
+        let rows = (derivedRows.isFinite && derivedRows >= 1)
+            ? Int(clamping: Int64(derivedRows))
+            : max(1, fallbackRows)
+        return KittyPlacementMetrics(
+            cols: cols,
+            rows: rows,
+            offsetX: offsetX,
+            offsetY: offsetY,
+            displayedWidth: w,
+            displayedHeight: h,
+            snapshotPixelWidth: w,
+            snapshotPixelHeight: h)
+    }
+
+    private func kittyPlacementMetrics(
+        for record: KittyPlacementRecord,
+        in store: KittyGraphicsScreenState,
+        cellSize: (width: Int, height: Int)?
+    ) -> KittyPlacementMetrics {
+        let imageSize = kittyImageDimensions(imageId: record.imageId, in: store)
+        let source = resolvedSourceRect(for: record, imageSize: imageSize)
+        return kittyPlacementMetrics(
+            requestedCols: record.requestedCols,
+            requestedRows: record.requestedRows,
+            unclippedRows: record.unclippedRows,
+            clippedTopRows: record.clippedTopRows,
+            unclippedOffsetY: record.unclippedOffsetY,
+            unclippedSourceWidth: record.unclippedSourceWidth,
+            unclippedSourceHeight: record.unclippedSourceHeight,
+            rawOffsetX: record.pixelOffsetX,
+            rawOffsetY: record.pixelOffsetY,
+            fallbackCols: max(1, record.cols),
+            fallbackRows: max(1, record.rows),
+            sourceWidth: source?.width ?? max(1, record.sourceWidth),
+            sourceHeight: source?.height ?? max(1, record.sourceHeight),
+            cellSize: cellSize)
+    }
+
+    func kittyPixelGeometryDidChange() {
+        guard hasKittyPlacements else { return }
+        if !kittyGraphicsState.primary.placementsByKey.isEmpty {
+            let gen = kittyGraphicsState.nextGeneration
+            kittyGraphicsState.nextGeneration &+= 1
+            if kittyGraphicsState.nextGeneration == 0 {
+                kittyGraphicsState.nextGeneration = 1
+            }
+            kittyGraphicsState.primary.generation = gen
+        }
+        if !kittyGraphicsState.alternate.placementsByKey.isEmpty {
+            let gen = kittyGraphicsState.nextGeneration
+            kittyGraphicsState.nextGeneration &+= 1
+            if kittyGraphicsState.nextGeneration == 0 {
+                kittyGraphicsState.nextGeneration = 1
+            }
+            kittyGraphicsState.alternate.generation = gen
+        }
+        updateFullScreen()
+    }
+
     /// Move root placements for an in-place scroll region. Virtual
     /// placements follow placeholder cells, and relative placements follow
     /// their parent, so this method does not move either kind directly.
@@ -2089,42 +2339,214 @@ extension Terminal {
         right: Int,
         delta: Int
     ) {
+        let store = kittyGraphicsStore
+        guard !store.placementsByKey.isEmpty else { return }
+        let cellSize = currentKittyCellSize()
         var removals = Set<KittyPlacementKey>()
         var contentChanged = false
-        for (key, original) in kittyGraphicsStore.placementsByKey {
+        for (key, original) in store.placementsByKey {
             guard !original.isVirtual, original.parentImageId == nil else { continue }
-            let placementRight = min(original.col + max(1, original.cols) - 1, cols - 1)
-            let placementBottom = original.row + max(1, original.rows) - 1
+            let imageSize = kittyImageDimensions(imageId: original.imageId, in: store)
+            guard let source = resolvedSourceRect(for: original, imageSize: imageSize) else {
+                continue
+            }
+            let metrics = kittyPlacementMetrics(
+                requestedCols: original.requestedCols,
+                requestedRows: original.requestedRows,
+                unclippedRows: original.unclippedRows,
+                clippedTopRows: original.clippedTopRows,
+                unclippedOffsetY: original.unclippedOffsetY,
+                unclippedSourceWidth: original.unclippedSourceWidth,
+                unclippedSourceHeight: original.unclippedSourceHeight,
+                rawOffsetX: original.pixelOffsetX,
+                rawOffsetY: original.pixelOffsetY,
+                fallbackCols: max(1, original.cols),
+                fallbackRows: max(1, original.rows),
+                sourceWidth: source.width,
+                sourceHeight: source.height,
+                cellSize: cellSize)
+            let spanCols = max(1, metrics.cols)
+            let spanRows = max(1, metrics.rows)
+            let placementRight = min(original.col + spanCols - 1, cols - 1)
+            let placementBottom = original.row + spanRows - 1
             guard original.row >= top, placementBottom <= bottom,
                   original.col >= left, placementRight <= right else { continue }
 
             var record = original
             let newRow = record.row + delta
             let topClip = max(0, top - newRow)
-            let bottomClip = max(0, newRow + record.rows - 1 - bottom)
-            if topClip >= record.rows || bottomClip >= record.rows {
+            let bottomClip = max(0, newRow + spanRows - 1 - bottom)
+            if topClip >= spanRows || bottomClip >= spanRows {
                 removals.insert(key)
                 contentChanged = true
                 continue
             }
+            let srcX = source.x
+            var srcY = source.y
+            let srcW = source.width
+            var srcH = source.height
+            var curSpan = spanRows
+            var curDisplayedH = metrics.displayedHeight
+            var curOffsetY = metrics.offsetY
+
             if topClip > 0 {
-                let clippedPixels = record.sourceHeight * topClip / max(1, record.rows)
-                record.sourceY += clippedPixels
-                record.sourceHeight -= clippedPixels
-                record.rows -= topClip
-                record.row = top
-                contentChanged = true
+                if record.requestedCols > 0 && record.requestedRows == 0 {
+                    // c=-only placement: track cumulative top-clipped rows so a scaled-up
+                    // image shrinks by exactly topClip rows per scroll (matching text).
+                    if let cellSize {
+                        if record.clippedTopRows == 0 {
+                            record.unclippedSourceY = srcY
+                            record.unclippedSourceWidth = srcW
+                            record.unclippedSourceHeight = srcH
+                            record.unclippedOffsetY = record.pixelOffsetY
+                        }
+                        record.clippedTopRows += topClip
+                        let w = max(1, saturatingMultiply(record.requestedCols, cellSize.width) - metrics.offsetX)
+                        let fullHDouble = (Double(w) * Double(record.unclippedSourceHeight) / Double(record.unclippedSourceWidth)).rounded(.up)
+                        let fullH = (fullHDouble.isFinite && fullHDouble >= 1) ? Int(clamping: Int64(fullHDouble)) : 1
+                        let origOffsetY = min(max(0, record.unclippedOffsetY), max(0, cellSize.height - 1))
+                        let totalClippedPx = max(0, saturatingMultiply(record.clippedTopRows, cellSize.height) - origOffsetY)
+                        if totalClippedPx >= fullH {
+                            removals.insert(key)
+                            contentChanged = true
+                            continue
+                        }
+                        let cropDouble = (Double(record.unclippedSourceHeight) * Double(totalClippedPx) / Double(fullH)).rounded(.down)
+                        let cropFromOrig = min(
+                            max(0, record.unclippedSourceHeight - 1),
+                            max(0, cropDouble.isFinite ? Int(clamping: Int64(cropDouble)) : 0))
+                        srcY = record.unclippedSourceY + cropFromOrig
+                        srcH = max(1, record.unclippedSourceHeight - cropFromOrig)
+                        curDisplayedH = max(1, fullH - totalClippedPx)
+                    } else {
+                        let crop = srcH * topClip / max(1, curSpan)
+                        if crop >= srcH {
+                            removals.insert(key)
+                            contentChanged = true
+                            continue
+                        }
+                        srcY += crop
+                        srcH = max(1, srcH - crop)
+                    }
+                    record.sourceX = srcX
+                    record.sourceY = srcY
+                    record.sourceWidth = srcW
+                    record.sourceHeight = srcH
+                    record.pixelOffsetY = 0
+                    curOffsetY = 0
+                    curSpan = max(1, curSpan - topClip)
+                    record.rows = curSpan
+                    record.row = top
+                    contentChanged = true
+                } else if record.requestedCols == 0 && record.requestedRows == 0 {
+                    // Native-size placement: 1:1 display pixels to source pixels.
+                    let crop: Int
+                    if let cellSize, curDisplayedH > 0 {
+                        let clipped = max(0, saturatingMultiply(topClip, cellSize.height) - curOffsetY)
+                        let cropDouble = (Double(clipped) * Double(srcH) / Double(curDisplayedH)).rounded(.up)
+                        crop = max(1, cropDouble.isFinite ? Int(clamping: Int64(cropDouble)) : srcH)
+                        curDisplayedH = max(0, curDisplayedH - clipped)
+                    } else {
+                        crop = srcH * topClip / max(1, curSpan)
+                    }
+                    if crop >= srcH {
+                        removals.insert(key)
+                        contentChanged = true
+                        continue
+                    }
+                    srcY += crop
+                    srcH -= crop
+                    record.sourceX = srcX
+                    record.sourceY = srcY
+                    record.sourceWidth = srcW
+                    record.sourceHeight = srcH
+                    record.pixelOffsetY = 0
+                    curOffsetY = 0
+                    curSpan = max(1, curSpan - topClip)
+                    record.rows = curSpan
+                    record.row = top
+                    contentChanged = true
+                } else {
+                    // Explicit r= (or c= and r=): keep scale-invariant unclipped aspect ratio
+                    // for r=-only placements so font zoom never distorts clipped width.
+                    if record.requestedCols == 0 && record.unclippedRows == 0 {
+                        record.unclippedRows = record.requestedRows
+                        record.unclippedOffsetY = record.pixelOffsetY
+                        record.unclippedSourceY = srcY
+                        record.unclippedSourceWidth = srcW
+                        record.unclippedSourceHeight = srcH
+                    }
+                    let rawCrop: Int
+                    if let cellSize, curDisplayedH > 0 {
+                        let clipped = max(0, saturatingMultiply(topClip, cellSize.height) - curOffsetY)
+                        let cropDouble = (Double(srcH) * Double(clipped) / Double(curDisplayedH)).rounded(.down)
+                        rawCrop = cropDouble.isFinite ? Int(clamping: Int64(cropDouble)) : srcH
+                        curDisplayedH = max(0, curDisplayedH - clipped)
+                    } else {
+                        rawCrop = srcH * topClip / max(1, curSpan)
+                    }
+                    let crop = min(max(0, rawCrop), max(0, srcH - 1))
+                    srcY += crop
+                    srcH = max(1, srcH - crop)
+                    record.sourceX = srcX
+                    record.sourceY = srcY
+                    record.sourceWidth = srcW
+                    record.sourceHeight = srcH
+                    record.pixelOffsetY = 0
+                    curOffsetY = 0
+                    record.requestedRows = max(1, record.requestedRows - topClip)
+                    curSpan = max(1, curSpan - topClip)
+                    record.rows = curSpan
+                    record.row = top
+                    contentChanged = true
+                }
             } else {
                 record.row = newRow
                 contentChanged = contentChanged || newRow != original.row
             }
             if bottomClip > 0 {
-                let clippedPixels = record.sourceHeight * bottomClip / max(1, record.rows)
-                record.sourceHeight -= clippedPixels
-                record.rows -= bottomClip
+                if bottomClip >= curSpan {
+                    removals.insert(key)
+                    contentChanged = true
+                    continue
+                }
+                if record.requestedCols == 0 && record.requestedRows > 0 && record.unclippedRows == 0 {
+                    record.unclippedRows = record.requestedRows
+                    record.unclippedOffsetY = record.pixelOffsetY
+                    record.unclippedSourceY = srcY
+                    record.unclippedSourceWidth = srcW
+                    record.unclippedSourceHeight = srcH
+                }
+                let remainingRows = curSpan - bottomClip
+                let newSourceHeight: Int
+                if let cellSize, curDisplayedH > 0 {
+                    let newDisplayedHeight = max(0, saturatingMultiply(remainingRows, cellSize.height) - curOffsetY)
+                    if newDisplayedHeight <= 0 {
+                        removals.insert(key)
+                        contentChanged = true
+                        continue
+                    }
+                    let hDouble = (Double(srcH) * Double(newDisplayedHeight) / Double(curDisplayedH)).rounded(.down)
+                    newSourceHeight = max(1, hDouble.isFinite ? Int(clamping: Int64(hDouble)) : 1)
+                } else {
+                    newSourceHeight = max(1, srcH * remainingRows / max(1, curSpan))
+                }
+                srcH = min(newSourceHeight, srcH)
+                record.sourceX = srcX
+                record.sourceY = srcY
+                record.sourceWidth = srcW
+                record.sourceHeight = srcH
+                if record.requestedRows > 0 {
+                    record.requestedRows = max(1, record.requestedRows - bottomClip)
+                } else if record.requestedCols > 0 {
+                    // Bottom-clipped c=-only placement now fills its remaining cell rows.
+                    record.requestedRows = max(1, remainingRows)
+                    record.clippedTopRows = 0
+                }
+                record.rows = max(1, remainingRows)
                 contentChanged = true
             }
-            kittyGraphicsStore.placementsByKey[key] = record
+            store.placementsByKey[key] = record
         }
         if !removals.isEmpty {
             _ = removePlacementRecords { record in
@@ -2139,16 +2561,20 @@ extension Terminal {
     /// Translate absolute row anchors when the bounded scrollback buffer
     /// recycles its oldest row.
     func trimKittyPlacementRows() {
+        let store = kittyGraphicsStore
+        guard !store.placementsByKey.isEmpty else { return }
+        let cellSize = currentKittyCellSize()
         var removals = Set<KittyPlacementKey>()
         var moved = false
-        for (key, original) in kittyGraphicsStore.placementsByKey {
+        for (key, original) in store.placementsByKey {
             guard !original.isVirtual, original.parentImageId == nil else { continue }
+            let rowSpan = kittyPlacementMetrics(for: original, in: store, cellSize: cellSize).rows
             var record = original
             record.row -= 1
-            if record.row + max(1, record.rows) <= 0 {
+            if record.row + max(1, rowSpan) <= 0 {
                 removals.insert(key)
             } else {
-                kittyGraphicsStore.placementsByKey[key] = record
+                store.placementsByKey[key] = record
                 moved = true
             }
         }
@@ -2181,7 +2607,9 @@ extension Terminal {
                                 sourceX: Int = 0,
                                 sourceY: Int = 0,
                                 sourceWidth: Int = 0,
-                                sourceHeight: Int = 0) {
+                                sourceHeight: Int = 0,
+                                requestedCols: Int = 0,
+                                requestedRows: Int = 0) {
         let resolvedClientPlacementId = clientPlacementId ?? placementId
         let key = KittyPlacementKey(
             imageId: imageId,
@@ -2214,7 +2642,9 @@ extension Terminal {
                                           sourceY: sourceY,
                                           sourceWidth: sourceWidth,
                                           sourceHeight: sourceHeight,
-                                          insertionOrder: insertionOrder)
+                                          insertionOrder: insertionOrder,
+                                          requestedCols: requestedCols,
+                                          requestedRows: requestedRows)
         // Through the screen state, not through the forwarding property on
         // KittyGraphicsState: the forwarder is a computed get/set pair, so a
         // subscript assignment through it copies the whole dictionary.
@@ -2298,13 +2728,20 @@ extension Terminal {
     /// placement, as Ghostty does for a full-screen erase. Placements in scrollback, virtual
     /// placements, and the other screen stay.
     func clearKittyImagesOnScreen() {
+        let store = kittyGraphicsStore
+        guard !store.placementsByKey.isEmpty else {
+            cleanupUnusedKittyImages()
+            return
+        }
+        let cellSize = currentKittyCellSize()
         let screenTop = buffer.yBase
         let screenBottom = buffer.yBase + rows - 1
         // Only the rows decide: after DECCOLM, a placement can start past the right edge.
         // Relative placements go with their parents (removeOrphanedKittyPlacements).
         _ = removePlacementRecords { record in
             guard !record.isVirtual, record.parentImageId == nil else { return false }
-            let bottom = record.row + max(1, record.rows) - 1
+            let rowSpan = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize).rows
+            let bottom = record.row + max(1, rowSpan) - 1
             return record.row <= screenBottom && bottom >= screenTop
         }
         _ = removeOrphanedKittyPlacements()
@@ -2334,9 +2771,10 @@ extension Terminal {
         kittyGraphicsState.activeIsAlternate = isCurrentBufferAlternate
     }
 
-    private func deletePlacementsVisibleOnScreen() {
+    private func deletePlacementsVisibleOnScreen(cellSize: (width: Int, height: Int)?) {
+        let store = kittyGraphicsStore
         _ = removePlacementRecords { record in
-            !record.isVirtual && recordIntersectsScreen(record)
+            !record.isVirtual && recordIntersectsScreen(record, in: store, cellSize: cellSize)
         }
     }
 
@@ -2363,33 +2801,36 @@ extension Terminal {
         }
     }
 
-    private func deletePlacementsAtCell(col: Int, row: Int, zIndex: Int?) {
+    private func deletePlacementsAtCell(col: Int, row: Int, zIndex: Int?, cellSize: (width: Int, height: Int)?) {
         let colIndex = col - 1
         let rowAdd = (row - 1).addingReportingOverflow(buffer.yBase)
         guard !rowAdd.overflow else { return }
         let rowIndex = rowAdd.partialValue
+        let store = kittyGraphicsStore
         _ = removePlacementRecords { record in
             guard !record.isVirtual else { return false }
             if let zIndex = zIndex, record.zIndex != zIndex {
                 return false
             }
-            return recordIntersectsCell(record, col: colIndex, row: rowIndex)
+            return recordIntersectsCell(record, col: colIndex, row: rowIndex, in: store, cellSize: cellSize)
         }
     }
 
-    private func deletePlacementsInColumn(_ col: Int) {
+    private func deletePlacementsInColumn(_ col: Int, cellSize: (width: Int, height: Int)?) {
         let colIndex = col - 1
+        let store = kittyGraphicsStore
         _ = removePlacementRecords { record in
-            !record.isVirtual && recordIntersectsColumn(record, col: colIndex)
+            !record.isVirtual && recordIntersectsColumn(record, col: colIndex, in: store, cellSize: cellSize)
         }
     }
 
-    private func deletePlacementsInRow(_ row: Int) {
+    private func deletePlacementsInRow(_ row: Int, cellSize: (width: Int, height: Int)?) {
         let rowAdd = (row - 1).addingReportingOverflow(buffer.yBase)
         guard !rowAdd.overflow else { return }
         let rowIndex = rowAdd.partialValue
+        let store = kittyGraphicsStore
         _ = removePlacementRecords { record in
-            !record.isVirtual && recordIntersectsRow(record, row: rowIndex)
+            !record.isVirtual && recordIntersectsRow(record, row: rowIndex, in: store, cellSize: cellSize)
         }
     }
 
@@ -2433,35 +2874,59 @@ extension Terminal {
         return sum.overflow ? Int.max : sum.partialValue
     }
 
-    private func recordIntersectsCell(_ record: KittyPlacementRecord, col: Int, row: Int) -> Bool {
+    private func recordIntersectsCell(
+        _ record: KittyPlacementRecord,
+        col: Int,
+        row: Int,
+        in store: KittyGraphicsScreenState,
+        cellSize: (width: Int, height: Int)?
+    ) -> Bool {
+        let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
         let left = record.col
         let top = record.row
-        let right = saturatingSpanEnd(origin: left, length: record.cols)
-        let bottom = saturatingSpanEnd(origin: top, length: record.rows)
+        let right = saturatingSpanEnd(origin: left, length: metrics.cols)
+        let bottom = saturatingSpanEnd(origin: top, length: metrics.rows)
         return col >= left && col <= right && row >= top && row <= bottom
     }
 
-    private func recordIntersectsRow(_ record: KittyPlacementRecord, row: Int) -> Bool {
+    private func recordIntersectsRow(
+        _ record: KittyPlacementRecord,
+        row: Int,
+        in store: KittyGraphicsScreenState,
+        cellSize: (width: Int, height: Int)?
+    ) -> Bool {
+        let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
         let top = record.row
-        let bottom = saturatingSpanEnd(origin: top, length: record.rows)
+        let bottom = saturatingSpanEnd(origin: top, length: metrics.rows)
         return row >= top && row <= bottom
     }
 
-    private func recordIntersectsColumn(_ record: KittyPlacementRecord, col: Int) -> Bool {
+    private func recordIntersectsColumn(
+        _ record: KittyPlacementRecord,
+        col: Int,
+        in store: KittyGraphicsScreenState,
+        cellSize: (width: Int, height: Int)?
+    ) -> Bool {
+        let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
         let left = record.col
-        let right = saturatingSpanEnd(origin: left, length: record.cols)
+        let right = saturatingSpanEnd(origin: left, length: metrics.cols)
         return col >= left && col <= right
     }
 
-    private func recordIntersectsScreen(_ record: KittyPlacementRecord) -> Bool {
+    private func recordIntersectsScreen(
+        _ record: KittyPlacementRecord,
+        in store: KittyGraphicsScreenState,
+        cellSize: (width: Int, height: Int)?
+    ) -> Bool {
+        let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
         let screenTop = buffer.yBase
         let screenBottom = buffer.yBase + rows - 1
         let screenLeft = 0
         let screenRight = cols - 1
         let left = record.col
         let top = record.row
-        let right = saturatingSpanEnd(origin: left, length: record.cols)
-        let bottom = saturatingSpanEnd(origin: top, length: record.rows)
+        let right = saturatingSpanEnd(origin: left, length: metrics.cols)
+        let bottom = saturatingSpanEnd(origin: top, length: metrics.rows)
         return right >= screenLeft && left <= screenRight && bottom >= screenTop && top <= screenBottom
     }
 
@@ -2471,15 +2936,16 @@ extension Terminal {
         Set(kittyGraphicsState.placementsByKey.values.lazy.filter(predicate).map(\.imageId))
     }
 
-    private func imageIdsAtCell(col: Int, row: Int, zIndex: Int?) -> Set<UInt32> {
+    private func imageIdsAtCell(col: Int, row: Int, zIndex: Int?, cellSize: (width: Int, height: Int)?) -> Set<UInt32> {
         let colIndex = col - 1
         let rowAdd = (row - 1).addingReportingOverflow(buffer.yBase)
         guard !rowAdd.overflow else { return [] }
         let rowIndex = rowAdd.partialValue
+        let store = kittyGraphicsStore
         return imageIdsForPlacements { record in
             guard !record.isVirtual else { return false }
             if let zIndex, record.zIndex != zIndex { return false }
-            return recordIntersectsCell(record, col: colIndex, row: rowIndex)
+            return recordIntersectsCell(record, col: colIndex, row: rowIndex, in: store, cellSize: cellSize)
         }
     }
 
@@ -2939,6 +3405,7 @@ extension Terminal {
                 contentGeneration: image.contentGeneration)
         }
 
+        let cellSize = currentKittyCellSize()
         let positions: [KittyPlacementKey: (row: Int, col: Int)] = [:]
         var resolved: [KittyPlacementKey: (row: Int, col: Int)] = [:]
         var placements: [KittyGraphicsRenderPlacement] = []
@@ -2967,6 +3434,21 @@ extension Terminal {
             let sourceHeight = max(0, min(record.sourceHeight > 0 ? record.sourceHeight : availableHeight, availableHeight))
             guard sourceWidth > 0, sourceHeight > 0 else { continue }
 
+            let metrics = kittyPlacementMetrics(
+                requestedCols: record.requestedCols,
+                requestedRows: record.requestedRows,
+                unclippedRows: record.unclippedRows,
+                clippedTopRows: record.clippedTopRows,
+                unclippedOffsetY: record.unclippedOffsetY,
+                unclippedSourceWidth: record.unclippedSourceWidth,
+                unclippedSourceHeight: record.unclippedSourceHeight,
+                rawOffsetX: record.pixelOffsetX,
+                rawOffsetY: record.pixelOffsetY,
+                fallbackCols: max(1, record.cols),
+                fallbackRows: max(1, record.rows),
+                sourceWidth: sourceWidth,
+                sourceHeight: sourceHeight,
+                cellSize: cellSize)
             let rowDiff = position.row.subtractingReportingOverflow(buffer.yDisp)
             let visibleRow = rowDiff.overflow
                 ? (position.row < 0 ? Int.min : Int.max)
@@ -2981,10 +3463,12 @@ extension Terminal {
                 geometry: KittyGraphicsCellGeometry(
                     column: position.col,
                     row: visibleRow,
-                    columns: max(1, record.cols),
-                    rows: max(1, record.rows)),
-                pixelOffsetX: record.pixelOffsetX,
-                pixelOffsetY: record.pixelOffsetY,
+                    columns: metrics.cols,
+                    rows: metrics.rows),
+                pixelOffsetX: metrics.offsetX,
+                pixelOffsetY: metrics.offsetY,
+                pixelWidth: metrics.snapshotPixelWidth,
+                pixelHeight: metrics.snapshotPixelHeight,
                 zIndex: Int32(clamping: record.zIndex),
                 isVirtual: record.isVirtual,
                 insertionOrder: record.insertionOrder)
@@ -2997,7 +3481,9 @@ extension Terminal {
         return KittyGraphicsRenderSnapshot(
             storageGeneration: store.generation,
             imagesById: images,
-            placements: placements)
+            placements: placements,
+            cellWidth: cellSize?.width ?? 0,
+            cellHeight: cellSize?.height ?? 0)
     }
 
     /// The largest inflated payload that can still be used, which bounds the

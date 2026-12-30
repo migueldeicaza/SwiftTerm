@@ -5919,10 +5919,17 @@ open class Terminal {
     private func windowReportCellSize(
         delegate: TerminalDelegate
     ) -> (width: Int, height: Int) {
+        if hasExplicitPixelGeometry, let pixelGeometry {
+            return (pixelGeometry.cellWidth, pixelGeometry.cellHeight)
+        }
+        if let cellSize = delegate.cellSizeInPixels(source: self),
+           let valid = validCellSize(width: cellSize.width, height: cellSize.height) {
+            return valid
+        }
         if let pixelGeometry {
             return (pixelGeometry.cellWidth, pixelGeometry.cellHeight)
         }
-        return delegate.cellSizeInPixels(source: self) ?? (width: 10, height: 16)
+        return (width: 10, height: 16)
     }
 
     func cmdSetMargins (_ pars: CsiParameters, _ collect: cstring)
@@ -9298,18 +9305,33 @@ open class Terminal {
             refresh (startRow: 0, endRow: self.rows - 1)
         }
 
+        let previousPixelGeometry = pixelGeometry
         if let committedCellSize {
+            hasExplicitPixelGeometry = true
             pixelGeometry = TerminalPixelGeometry(
                 rows: newRows,
                 columns: newCols,
                 cellWidth: committedCellSize.width,
                 cellHeight: committedCellSize.height)
+        } else if !hasExplicitPixelGeometry,
+                  let cellSize = tdel?.cellSizeInPixels(source: self),
+                  let valid = validCellSize(width: cellSize.width, height: cellSize.height) {
+            pixelGeometry = TerminalPixelGeometry(
+                rows: newRows,
+                columns: newCols,
+                cellWidth: valid.width,
+                cellHeight: valid.height)
         } else if let geometry = pixelGeometry {
             pixelGeometry = TerminalPixelGeometry(
                 rows: newRows,
                 columns: newCols,
                 cellWidth: geometry.cellWidth,
                 cellHeight: geometry.cellHeight)
+        }
+        if let pixelGeometry,
+           previousPixelGeometry?.cellWidth != pixelGeometry.cellWidth ||
+           previousPixelGeometry?.cellHeight != pixelGeometry.cellHeight {
+            kittyPixelGeometryDidChange()
         }
         if inBandSizeReportsEnabled {
             reportInBandSizeIfAvailable()
@@ -9321,6 +9343,7 @@ open class Terminal {
         guard let cellSize = validCellSize(width: cellWidth, height: cellHeight) else {
             return
         }
+        hasExplicitPixelGeometry = true
         let geometry = TerminalPixelGeometry(
             rows: rows,
             columns: cols,
@@ -9329,6 +9352,7 @@ open class Terminal {
         guard geometry != pixelGeometry else { return }
         endSynchronizedOutput()
         pixelGeometry = geometry
+        kittyPixelGeometryDidChange()
         if inBandSizeReportsEnabled {
             reportInBandSizeIfAvailable()
         }
@@ -10826,6 +10850,9 @@ open class Terminal {
 
     /// The last complete pixel layout committed by the host. RIS preserves this value.
     public private(set) var pixelGeometry: TerminalPixelGeometry?
+    /// `true` once the host explicitly supplied pixel geometry via `updatePixelGeometry`
+    /// or `resize(cols:rows:cellWidth:cellHeight:)`.
+    var hasExplicitPixelGeometry: Bool = false
 
     /// The screen rows at the last `clearUpdateRange()`. The update ranges
     /// add the rows that changed after that call. This field is the last

@@ -15,6 +15,13 @@ test('Full: Kitty replies, pixels, layers, cache, erase, and reset', async () =>
     t.markGraphicsRendered(g.generation); assert.equal(t.graphicsSnapshot(), null);
     t.write('\x1b[2;1H' + kitty('a=p,i=1,p=2,c=1,r=1,C=1'));
     g = t.graphicsSnapshot(); assert.equal(g.images[0].pixels.length, 0); assert.equal(g.placements.length, 2); t.markGraphicsRendered(g.generation);
+    // Native-size placement (omitted c and r) emits exact source pixel destination, not rounded-up cell bounds.
+    t.write('\x1b[1;1H' + kitty('a=T,f=32,s=15,v=25,i=2,p=1,C=1', new Array(15 * 25 * 4).fill(255)));
+    g = t.graphicsSnapshot();
+    const nativePlacement = g.placements.find(p => p.image === 2n);
+    assert.ok(nativePlacement);
+    assert.deepEqual(nativePlacement.destination, [0, 0, 15, 25]);
+    t.markGraphicsRendered(g.generation);
     t.write(kitty('a=d,d=A')); g=t.graphicsSnapshot(); assert.equal(g.images.length,0); t.markGraphicsRendered(g.generation);
     t.reset(); g=t.graphicsSnapshot(); assert.equal(g.placements.length,0); t.markGraphicsRendered(g.generation);
   } finally { t.dispose(); }

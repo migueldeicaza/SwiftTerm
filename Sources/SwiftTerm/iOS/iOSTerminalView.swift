@@ -2767,7 +2767,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
     
     func getImageScale () -> CGFloat {
-        self.window?.contentScaleFactor ?? 1
+        #if os(visionOS)
+        if let windowScale = self.window?.contentScaleFactor, windowScale > 0 {
+            return windowScale
+        }
+        let traitScale = traitCollection.displayScale
+        return traitScale > 0 ? traitScale : 2.0
+        #else
+        self.window?.contentScaleFactor ?? backingScaleFactor()
+        #endif
     }
     
     func getEffectiveWidth (size: CGSize) -> CGFloat
@@ -2777,73 +2785,6 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     
     func updateDebugDisplay ()
     {
-    }
-    
-    nonisolated func scale (image: UIImage, size: CGSize) -> UIImage {
-        guard image.size.width.isFinite, image.size.height.isFinite,
-              image.size.width > 0, image.size.height > 0,
-              size.width.isFinite, size.height.isFinite,
-              size.width > 0, size.height > 0,
-              size.width <= 32_768, size.height <= 32_768 else {
-            return image
-        }
-        UIGraphicsBeginImageContext(size)
-        defer { UIGraphicsEndImageContext() }
-        
-        let srcRatio = image.size.height/image.size.width
-        let scaledRatio = size.width/size.height
-        
-        let dstRect: CGRect
-        
-        if srcRatio < scaledRatio {
-            let nw = (size.height * image.size.width) / image.size.height
-            dstRect = CGRect (x: (size.width-nw)/2, y: 0, width: nw, height: size.height)
-        } else {
-            let nh = (size.width * image.size.height) / image.size.width
-            dstRect = CGRect (x: 0, y: (size.height-nh)/2, width: size.width, height: nh)
-        }
-        image.draw (in: dstRect)
-        
-        return UIGraphicsGetImageFromCurrentImageContext() ?? image
-    }
-    
-    nonisolated func drawImageInStripe (image: TTImage, srcY: CGFloat, width: CGFloat, srcHeight: CGFloat, dstHeight: CGFloat, size: CGSize) -> TTImage? {
-        guard image.size.width.isFinite, image.size.height.isFinite,
-              image.size.width > 0, image.size.height > 0,
-              srcY.isFinite, width.isFinite, srcHeight.isFinite, dstHeight.isFinite,
-              size.width.isFinite, size.height.isFinite,
-              width > 0, srcHeight > 0, dstHeight > 0,
-              size.width > 0, size.height > 0,
-              size.width <= 32_768, size.height <= 32_768 else {
-            return nil
-        }
-        guard let source = image.cgImage else {
-            return nil
-        }
-        let scaleX = CGFloat(source.width) / image.size.width
-        let scaleY = CGFloat(source.height) / image.size.height
-        let srcRect = CGRect(x: 0,
-                             y: srcY * scaleY,
-                             width: image.size.width * scaleX,
-                             height: srcHeight * scaleY).integral
-        guard let cropCG = source.cropping(to: srcRect) else {
-            return nil
-        }
-        let uicrop = UIImage (cgImage: cropCG)
-        
-        let destRect = CGRect(x: 0, y: 0, width: width, height: dstHeight)
-        
-        UIGraphicsBeginImageContextWithOptions(size, false, 0.0)
-        defer { UIGraphicsEndImageContext() }
-        guard let ctx = UIGraphicsGetCurrentContext() else {
-            return nil
-        }
-        ctx.translateBy(x: 0, y: dstHeight)
-        ctx.scaleBy(x: 1, y: -1)
-
-        uicrop.draw(in: destRect)
-        
-        return UIGraphicsGetImageFromCurrentImageContext()
     }
 
     func updateScroller ()

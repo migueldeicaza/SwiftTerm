@@ -111,6 +111,10 @@ public struct KittyGraphicsRenderPlacement: Sendable, Hashable {
     public let pixelOffsetX: Int
     /// The vertical offset in protocol pixels.
     public let pixelOffsetY: Int
+    /// Exact destination width in protocol pixels when columns were omitted, or `0` to fill `geometry.columns`.
+    public let pixelWidth: Int
+    /// Exact destination height in protocol pixels when rows were omitted, or `0` to fill `geometry.rows`.
+    public let pixelHeight: Int
     /// The protocol z-index.
     public let zIndex: Int32
     /// `true` when Unicode placeholder cells control the visible regions.
@@ -126,6 +130,8 @@ public struct KittyGraphicsRenderPlacement: Sendable, Hashable {
         geometry: KittyGraphicsCellGeometry,
         pixelOffsetX: Int,
         pixelOffsetY: Int,
+        pixelWidth: Int = 0,
+        pixelHeight: Int = 0,
         zIndex: Int32,
         isVirtual: Bool,
         insertionOrder: UInt64
@@ -137,6 +143,8 @@ public struct KittyGraphicsRenderPlacement: Sendable, Hashable {
         self.geometry = geometry
         self.pixelOffsetX = pixelOffsetX
         self.pixelOffsetY = pixelOffsetY
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
         self.zIndex = zIndex
         self.isVirtual = isVirtual
         self.insertionOrder = insertionOrder
@@ -151,15 +159,23 @@ public struct KittyGraphicsRenderSnapshot: Sendable, Hashable {
     public let imagesById: [UInt32: KittyGraphicsRenderImage]
     /// Placements sorted by z-index and insertion order.
     public let placements: [KittyGraphicsRenderPlacement]
+    /// Cell width in protocol pixels used to compute placement geometry, or `0` when unknown.
+    public let cellWidth: Int
+    /// Cell height in protocol pixels used to compute placement geometry, or `0` when unknown.
+    public let cellHeight: Int
 
     public init(
         storageGeneration: UInt64,
         imagesById: [UInt32: KittyGraphicsRenderImage],
-        placements: [KittyGraphicsRenderPlacement]
+        placements: [KittyGraphicsRenderPlacement],
+        cellWidth: Int = 0,
+        cellHeight: Int = 0
     ) {
         self.storageGeneration = storageGeneration
         self.imagesById = imagesById
         self.placements = placements
+        self.cellWidth = cellWidth
+        self.cellHeight = cellHeight
     }
 }
 

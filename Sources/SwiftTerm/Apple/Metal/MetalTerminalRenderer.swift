@@ -511,8 +511,7 @@ struct PreparedDecoration {
 struct PreparedImage {
     let texture: MTLTexture
     let column: Int
-    let pixelWidth: Int
-    let pixelHeight: Int
+    let size: CGSize
 }
 
 /// The part of a row's draw data that does not depend on where the row is on
@@ -690,6 +689,8 @@ struct KittyCacheStamp: Hashable {
     let imagesCount: Int
     let placementsCount: Int
     let generation: UInt64
+    let cellWidth: Int
+    let cellHeight: Int
 }
 
 /// Frame-wide inputs to every row's draw data. A change drops the row cache.
@@ -1861,7 +1862,9 @@ final class MetalTerminalRenderer {
         let kittyStamp = KittyCacheStamp(
             imagesCount: snapshot.kitty.renderSnapshot.imagesById.count,
             placementsCount: snapshot.kitty.renderSnapshot.placements.count,
-            generation: snapshot.kitty.renderSnapshot.storageGeneration)
+            generation: snapshot.kitty.renderSnapshot.storageGeneration,
+            cellWidth: snapshot.kitty.renderSnapshot.cellWidth,
+            cellHeight: snapshot.kitty.renderSnapshot.cellHeight)
         let linkModifierActive: Bool
         switch context.linkHighlightMode {
         case .hoverWithModifier, .alwaysWithModifier:
@@ -2252,8 +2255,7 @@ final class MetalTerminalRenderer {
                 }
                 prepared.images.append(PreparedImage(texture: texture,
                                                      column: image.col,
-                                                     pixelWidth: image.pixelWidth,
-                                                     pixelHeight: image.pixelHeight))
+                                                     size: image.size))
             }
         }
 
@@ -2529,8 +2531,7 @@ final class MetalTerminalRenderer {
             }
             prepared.images.append(PreparedImage(texture: texture,
                                                  column: image.col,
-                                                 pixelWidth: image.pixelWidth,
-                                                 pixelHeight: image.pixelHeight))
+                                                 size: image.size))
         }
 
         // Per face, resolved once a row rather than once a run.
@@ -2862,9 +2863,9 @@ final class MetalTerminalRenderer {
 
         for image in prepared.images {
             let rect = CGRect(x: CGFloat(image.column) * cellWidth,
-                              y: rowBase - CGFloat(image.pixelHeight),
-                              width: CGFloat(image.pixelWidth),
-                              height: CGFloat(image.pixelHeight))
+                              y: rowBase - image.size.height,
+                              width: image.size.width,
+                              height: image.size.height)
             if let draw = imageDraw(texture: image.texture,
                                     rect: rect,
                                     uvRect: CGRect(x: 0, y: 0, width: 1, height: 1),
@@ -2876,32 +2877,46 @@ final class MetalTerminalRenderer {
             }
         }
 
+        let kittySnapshot = snapshot.kitty.renderSnapshot
+        let kittyProtocolScaleX = (kittySnapshot.cellWidth > 0 && cellWidth > 0)
+            ? CGFloat(kittySnapshot.cellWidth) / cellWidth
+            : context.backingScale
+        let kittyProtocolScaleY = (kittySnapshot.cellHeight > 0 && cellHeight > 0)
+            ? CGFloat(kittySnapshot.cellHeight) / cellHeight
+            : context.backingScale
+
         // Skipped whole on a frame with no image, which is the common case:
         // the clip rectangle and the loop below produce nothing then.
-        if !snapshot.kitty.renderSnapshot.placements.isEmpty {
+        if !kittySnapshot.placements.isEmpty {
             let kittyLineClip = ClipRect(
                 minX: 0,
                 minY: Float(lineOriginPx.y),
                 maxX: Float(viewWidthPx),
                 maxY: Float(lineOriginPx.y + cellHeightPx))
-            for placement in snapshot.kitty.renderSnapshot.placements where !placement.isVirtual {
+            for placement in kittySnapshot.placements where !placement.isVirtual {
                 let geometry = placement.geometry
                 let rowEndAdd = geometry.row.addingReportingOverflow(geometry.rows)
                 let rowEnd = rowEndAdd.overflow ? Int.max : rowEndAdd.partialValue
                 guard screenRow >= geometry.row,
                       screenRow < rowEnd,
-                      let image = snapshot.kitty.renderSnapshot.imagesById[placement.imageId],
+                      let image = kittySnapshot.imagesById[placement.imageId],
                       let texture = kittyTexture(
                         imageId: placement.imageId,
-                        renderSnapshot: snapshot.kitty.renderSnapshot) else { continue }
-                let offsetX = CGFloat(placement.pixelOffsetX) / context.imageScale
-                let offsetY = CGFloat(placement.pixelOffsetY) / context.imageScale
-                let rowsBelow = rowEnd - 1 - screenRow
+                        renderSnapshot: kittySnapshot) else { continue }
+                let offsetX = CGFloat(placement.pixelOffsetX) / kittyProtocolScaleX
+                let offsetY = CGFloat(placement.pixelOffsetY) / kittyProtocolScaleY
+                let destWidth = placement.pixelWidth > 0
+                    ? CGFloat(placement.pixelWidth) / kittyProtocolScaleX
+                    : max(0, CGFloat(geometry.columns) * cellWidth - offsetX)
+                let destHeight = placement.pixelHeight > 0
+                    ? CGFloat(placement.pixelHeight) / kittyProtocolScaleY
+                    : max(0, CGFloat(geometry.rows) * cellHeight - offsetY)
+                let placementTopY = lineOrigin.y + CGFloat(screenRow - geometry.row + 1) * cellHeight
                 let rect = CGRect(
                     x: CGFloat(geometry.column) * cellWidth + offsetX,
-                    y: lineOrigin.y - CGFloat(rowsBelow) * cellHeight + offsetY,
-                    width: max(0, CGFloat(geometry.columns) * cellWidth - offsetX),
-                    height: max(0, CGFloat(geometry.rows) * cellHeight - offsetY))
+                    y: placementTopY - offsetY - destHeight,
+                    width: destWidth,
+                    height: destHeight)
                 guard rect.origin.x.isFinite, rect.origin.y.isFinite,
                       rect.width.isFinite, rect.height.isFinite,
                       rect.width > 0, rect.height > 0 else { continue }
@@ -3012,12 +3027,11 @@ final class MetalTerminalRenderer {
                     continue
                 }
 
-                let offsetScale = context.imageScale
-                let offsetX = CGFloat(record.pixelOffsetX) / offsetScale
-                let offsetY = CGFloat(record.pixelOffsetY) / offsetScale
+                let offsetX = CGFloat(record.pixelOffsetX) / kittyProtocolScaleX
+                let offsetY = CGFloat(record.pixelOffsetY) / kittyProtocolScaleY
                 let placementOriginX = lineOrigin.x + CGFloat(placeholder.col - placeholder.placeholderCol) * cellWidth + offsetX
                 let placementTopY = lineOrigin.y + CGFloat(placeholder.placeholderRow) * cellHeight
-                let placementOriginY = placementTopY - CGFloat(record.geometry.rows - 1) * cellHeight + offsetY
+                let placementOriginY = placementTopY - CGFloat(record.geometry.rows - 1) * cellHeight - offsetY
                 let placementRect = CGRect(x: placementOriginX,
                                            y: placementOriginY,
                                            width: CGFloat(record.geometry.columns) * cellWidth,
@@ -4456,15 +4470,16 @@ final class MetalTerminalRenderer {
             return cached
         }
         var texture: MTLTexture?
-        if let cgImage = cgImage(from: image.image) {
-            texture = try? textureLoader.newTexture(cgImage: cgImage, options: textureOptions())
+        if let cgImage = image.cgImage {
+            let uploadImage = Self.premultiplyStraightAlphaIfNeeded(cgImage)
+            texture = try? textureLoader.newTexture(cgImage: uploadImage, options: textureOptions())
         }
         #if os(macOS)
-        if texture == nil, let data = image.image.tiffRepresentation {
+        if texture == nil, let data = image.externalImage?.tiffRepresentation {
             texture = try? textureLoader.newTexture(data: data, options: textureOptions())
         }
         #else
-        if texture == nil, let data = image.image.pngData() {
+        if texture == nil, let data = image.externalImage?.pngData() {
             texture = try? textureLoader.newTexture(data: data, options: textureOptions())
         }
         #endif
@@ -4475,7 +4490,7 @@ final class MetalTerminalRenderer {
             let key = ObjectIdentifier(image)
             if !imageTextureFailures.contains(key) {
                 imageTextureFailures.insert(key)
-                print("Metal: failed to create texture for image size=\(image.image.size)")
+                print("Metal: failed to create texture for image size=\(image.size)")
             }
 #endif
         }
@@ -4584,32 +4599,49 @@ final class MetalTerminalRenderer {
         return result
     }
 
-    private func cgImage(from image: TTImage) -> CGImage? {
-        #if os(macOS)
-        var rect = CGRect(origin: .zero, size: image.size)
-        if let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+    static func premultiplyStraightAlphaIfNeeded(_ cgImage: CGImage) -> CGImage {
+        switch cgImage.alphaInfo {
+        case .last, .first:
+            break
+        default:
             return cgImage
         }
-        guard let data = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: data) else {
-            return nil
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return cgImage }
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let context: CGContext? = cgImage.colorSpace.flatMap { space in
+            CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: space,
+                bitmapInfo: bitmapInfo)
+        } ?? CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo)
+        guard let context else {
+            return cgImage
         }
-        return bitmap.cgImage
-        #else
-        return image.cgImage
-        #endif
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        context.clear(rect)
+        context.draw(cgImage, in: rect)
+        return context.makeImage() ?? cgImage
     }
 
     private func textureOptions() -> [MTKTextureLoader.Option: Any] {
-        #if os(iOS) || os(visionOS)
-        // drawImageInStripe already draws iOS stripes upside down for the Core Graphics renderer.
-        let origin = MTKTextureLoader.Origin.topLeft
-        #else
-        let origin = MTKTextureLoader.Origin.bottomLeft
-        #endif
+        // ImageStripes produces upright CGImages on all Apple platforms (macOS,
+        // iOS, and visionOS), matching Core Graphics's Y-up terminal context.
         return [
             .SRGB: false,
-            .origin: origin
+            .origin: MTKTextureLoader.Origin.bottomLeft
         ]
     }
 

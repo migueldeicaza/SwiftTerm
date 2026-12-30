@@ -155,6 +155,7 @@ extension FrameViewState {
         viewFrameHeight = view.frame.height
         let scale = view.backingScaleFactor()
         renderingScale = scale
+        backingScale = scale
 #if os(macOS)
         fontSmoothing = view.fontSmoothing
         translucentCellBackgrounds = view.translucentCellBackgrounds

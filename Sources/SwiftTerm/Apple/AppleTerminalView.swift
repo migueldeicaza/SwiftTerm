@@ -624,6 +624,7 @@ struct FrameViewState: Sendable {
     let viewBounds: CGRect
     let viewFrameHeight: CGFloat
     let renderingScale: CGFloat
+    let backingScale: CGFloat
     let cellPixelWidth: Int
     let cellPixelHeight: Int
     let imageScale: CGFloat
@@ -673,6 +674,7 @@ struct FrameViewState: Sendable {
         cursorHasFocus = !view.caretViewTracksFocus || view.isFirstResponder
 #endif
         let backingScale = view.backingScaleFactor()
+        self.backingScale = backingScale
         cellPixelWidth = cellPixelDimension(cellDimension.width, scale: backingScale)
         cellPixelHeight = cellPixelDimension(cellDimension.height, scale: backingScale)
         imageScale = view.getImageScale()
@@ -753,6 +755,7 @@ struct SnapshotRenderContext {
     let cellDimension: TerminalView.CellDimension
     let viewBounds: CGRect
     let renderingScale: CGFloat
+    let backingScale: CGFloat
     let imageScale: CGFloat
     let metalBufferingMode: MetalBufferingMode
     let metalTextBlending: MetalTextBlending
@@ -851,6 +854,7 @@ struct SnapshotRenderContext {
         cellDimension = viewState.cellDimension
         viewBounds = viewState.viewBounds
         renderingScale = viewState.renderingScale
+        backingScale = viewState.backingScale
         fontSmoothing = viewState.fontSmoothing
         cursorHasFocus = viewState.cursorHasFocus
         imageScale = viewState.imageScale
@@ -3750,7 +3754,7 @@ extension CoreGraphicsPaintHost {
         guard let viewState = captureFrameViewState() else { return }
         let kittyCellWidth = cellDimension.width
         let kittyCellHeight = cellDimension.height
-        let kittyImageScale = getImageScale()
+        let kittyBackingScale = backingScaleFactor()
         withSnapshotForDrawing(viewState: viewState) { snapshot, renderContext in
         let yOffset = renderContext.baselineOffset
         #if os(macOS)
@@ -3783,6 +3787,12 @@ extension CoreGraphicsPaintHost {
         #endif
 
         let kittyRenderSnapshot = snapshot.kitty.renderSnapshot
+        let kittyProtocolScaleX = (kittyRenderSnapshot.cellWidth > 0 && kittyCellWidth > 0)
+            ? CGFloat(kittyRenderSnapshot.cellWidth) / kittyCellWidth
+            : kittyBackingScale
+        let kittyProtocolScaleY = (kittyRenderSnapshot.cellHeight > 0 && kittyCellHeight > 0)
+            ? CGFloat(kittyRenderSnapshot.cellHeight) / kittyCellHeight
+            : kittyBackingScale
         // Most frames carry no image at all. Everything below - the grouping
         // dictionary, the live-key set, and the three per-row placement passes -
         // produces nothing in that case, so it is all behind this one test.
@@ -3849,7 +3859,6 @@ extension CoreGraphicsPaintHost {
             lineOrigin: CGPoint,
             layer: KittyGraphicsRenderLayer
         ) {
-            let offsetScale = kittyImageScale
             let lineRect = CGRect(
                 x: 0, y: lineOrigin.y,
                 width: CGFloat(snapshot.cols) * kittyCellWidth,
@@ -3864,14 +3873,20 @@ extension CoreGraphicsPaintHost {
                 guard screenRow >= geometry.row,
                       screenRow < rowEnd,
                       let image = kittyRenderImage(placement) else { continue }
-                let offsetX = CGFloat(placement.pixelOffsetX) / offsetScale
-                let offsetY = CGFloat(placement.pixelOffsetY) / offsetScale
-                let rowsBelow = rowEnd - 1 - screenRow
+                let offsetX = CGFloat(placement.pixelOffsetX) / kittyProtocolScaleX
+                let offsetY = CGFloat(placement.pixelOffsetY) / kittyProtocolScaleY
+                let destWidth = placement.pixelWidth > 0
+                    ? CGFloat(placement.pixelWidth) / kittyProtocolScaleX
+                    : max(0, CGFloat(geometry.columns) * kittyCellWidth - offsetX)
+                let destHeight = placement.pixelHeight > 0
+                    ? CGFloat(placement.pixelHeight) / kittyProtocolScaleY
+                    : max(0, CGFloat(geometry.rows) * kittyCellHeight - offsetY)
+                let placementTopY = lineOrigin.y + CGFloat(screenRow - geometry.row + 1) * kittyCellHeight
                 let rect = CGRect(
                     x: CGFloat(geometry.column) * kittyCellWidth + offsetX,
-                    y: lineOrigin.y - CGFloat(rowsBelow) * kittyCellHeight + offsetY,
-                    width: max(0, CGFloat(geometry.columns) * kittyCellWidth - offsetX),
-                    height: max(0, CGFloat(geometry.rows) * kittyCellHeight - offsetY))
+                    y: placementTopY - offsetY - destHeight,
+                    width: destWidth,
+                    height: destHeight)
                 guard rect.origin.x.isFinite, rect.origin.y.isFinite,
                       rect.width.isFinite, rect.height.isFinite,
                       rect.width > 0, rect.height > 0 else { continue }
@@ -4277,12 +4292,11 @@ extension CoreGraphicsPaintHost {
                         continue
                     }
 
-                    let offsetScale = getImageScale()
-                    let offsetX = CGFloat(record.pixelOffsetX) / offsetScale
-                    let offsetY = CGFloat(record.pixelOffsetY) / offsetScale
+                    let offsetX = CGFloat(record.pixelOffsetX) / kittyProtocolScaleX
+                    let offsetY = CGFloat(record.pixelOffsetY) / kittyProtocolScaleY
                     let placementOriginX = lineOrigin.x + CGFloat(placeholder.col - placeholder.placeholderCol) * cellDimension.width + offsetX
                     let placementTopY = lineOrigin.y + CGFloat(placeholder.placeholderRow) * cellDimension.height
-                    let placementOriginY = placementTopY - CGFloat(record.geometry.rows - 1) * cellDimension.height + offsetY
+                    let placementOriginY = placementTopY - CGFloat(record.geometry.rows - 1) * cellDimension.height - offsetY
                     let placementRect = CGRect(x: placementOriginX,
                                                y: placementOriginY,
                                                width: CGFloat(record.geometry.columns) * cellDimension.width,
@@ -4311,11 +4325,16 @@ extension CoreGraphicsPaintHost {
             if !otherImages.isEmpty {
                 for image in otherImages {
                     let col = image.col
-                    let rect = CGRect(x: CGFloat (col)*cellDimension.width,
-                                      y: rowBase - CGFloat (image.pixelHeight),
-                                      width: CGFloat (image.pixelWidth),
-                                      height: CGFloat (image.pixelHeight))
-                    image.image.draw (in: rect)
+                    let rect = CGRect(x: CGFloat (col) * cellDimension.width,
+                                      y: rowBase - image.size.height,
+                                      width: image.size.width,
+                                      height: image.size.height)
+                    if let cgImage = image.cgImage {
+                        // The stripes are upright, and this context has the y axis up.
+                        context.draw (cgImage, in: rect)
+                    } else if let external = image.externalImage {
+                        external.draw (in: rect)
+                    }
                 }
             }
             switch renderMode {
@@ -5676,18 +5695,43 @@ extension TerminalView {
         sendHorizontalKey(left: false)
     }
     
+    // One row of an inline image or a Sixel image. `image` is upright and
+    // `size` is its display size on screen, in points, derived from the stripe bitmap.
     class AppleImage: TerminalImage {
-        var image: TTImage
-        var pixelWidth: Int
-        var pixelHeight: Int
+        var image: CGImage
+        var size: CGSize
         var col: Int
-        
-        init (image: TTImage, width: Int, height: Int, onCol: Int) {
+        var pixelWidth: Int { image.width }
+        var pixelHeight: Int { image.height }
+
+        init (image: CGImage, size: CGSize, onCol: Int) {
             self.image = image
-            self.pixelWidth = width
-            self.pixelHeight = height
+            self.size = size
             self.col = onCol
         }
+    }
+
+    nonisolated static func cgImage(from image: TTImage) -> CGImage? {
+        #if os(macOS)
+        var bestBitmap: CGImage?
+        var bestArea = 0
+        for representation in image.representations {
+            if let bitmap = representation as? NSBitmapImageRep,
+               let cgImage = bitmap.cgImage {
+                let area = cgImage.width * cgImage.height
+                if area > bestArea {
+                    bestArea = area
+                    bestBitmap = cgImage
+                }
+            }
+        }
+        if let bestBitmap {
+            return bestBitmap
+        }
+        return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        #else
+        return image.cgImage
+        #endif
     }
     // Computes the number of columns and rows used by the image
     func computeCellRows (_ size: CGSize) -> (cols: Int, rows: Int) {
@@ -5939,12 +5983,10 @@ extension TerminalView {
                   decodedImageFitsBudget(decoded) else {
                 return nil
             }
-            let isProgressiveJpeg = type == "public.jpeg" && Self.isProgressiveJpeg(data: data, props: props)
-            if type == "public.jpeg" && !isProgressiveJpeg {
-                cgImage = decoded
-            } else {
-                cgImage = Self.rasterizeInlineCGImage(decoded) ?? decoded
-            }
+            // Rasterize once into an 8-bit RGBA bitmap (including baseline JPEGs)
+            // so per-row full-image draws in ImageStripes do not re-decode the
+            // compressed source on every stripe while terminalLock is held.
+            cgImage = Self.rasterizeInlineCGImage(decoded) ?? decoded
         } else {
             let maxPixelSize: Int
             if needsDownsample {
@@ -5996,7 +6038,7 @@ extension TerminalView {
             } else {
                 return nil
             }
-            cgImage = selectedThumb
+            cgImage = Self.rasterizeInlineCGImage(selectedThumb) ?? selectedThumb
         }
 
         func validDpi(_ key: CFString) -> CGFloat {
@@ -6065,7 +6107,7 @@ extension TerminalView {
             return
         }
         let buffer = terminal.buffer
-        var img = image
+        let img = image
         
         // Converts a size request in a single dimension into an absolute pixel value, where
         // the `dim` is the request, `regionSize` is the available view space, and `imageSize` is
@@ -6141,42 +6183,56 @@ extension TerminalView {
         }
         let rows = min(limits.maximumDisplayRows, Int(rowsDouble))
 
-        if needsScale {
-            img = scale (image: img, size: CGSize (width: width, height: height))
-            guard img.size.width.isFinite, img.size.height.isFinite,
-                  img.size.width > 0, img.size.height > 0 else {
-                return
-            }
-        }
-
-        let heightRatio = img.size.height / height
-        guard heightRatio.isFinite, heightRatio > 0 else {
+        guard let sourceCGImage = Self.cgImage(from: img) else {
             return
         }
-        
-        let stripeSize = CGSize (width: width, height: cellSize.height)
-        let stripePixelWidth = max(1, Int(stripeSize.width.rounded(.up)))
-        let stripePixelHeight = max(1, Int(cellSize.height.rounded(.up)))
-        var didScroll = false
-        #if os(iOS) || os(visionOS)
-        var srcY: CGFloat = 0
-        #else
-        var srcY: CGFloat = img.size.height
-        #endif
-        
-        for _ in 0..<rows {
-            #if os(macOS)
-            srcY -= cellSize.height * heightRatio
-            #endif
-            guard let stripe = drawImageInStripe (image: img, srcY: srcY, width: width, srcHeight: cellSize.height * heightRatio, dstHeight: cellSize.height, size: stripeSize) else {
-                continue
+
+        let imageRect: CGRect
+        if needsScale {
+            let fitScale = min(width / img.size.width, height / img.size.height)
+            guard fitScale.isFinite, fitScale > 0 else {
+                return
             }
-            #if os(iOS) || os(visionOS)
-            srcY += cellSize.height * heightRatio
-            #endif
-            
-            let attachedImage = AppleImage (image: stripe, width: stripePixelWidth, height: stripePixelHeight, onCol: terminal.buffer.x)
-            buffer.attachImage(attachedImage, toLineAt: buffer.y+buffer.yBase)
+            let fittedWidth = img.size.width * fitScale
+            let fittedHeight = img.size.height * fitScale
+            imageRect = CGRect(
+                x: (width - fittedWidth) / 2,
+                y: (height - fittedHeight) / 2,
+                width: fittedWidth,
+                height: fittedHeight)
+        } else {
+            imageRect = CGRect(x: 0, y: 0, width: width, height: height)
+        }
+
+        guard let stripeScale = ImageStripes.effectiveScale(
+            boxWidth: width,
+            boxHeight: height,
+            cellHeight: cellSize.height,
+            rows: rows,
+            requestedScale: displayScale,
+            maximumTotalBytes: limits.maximumDecodedBytes
+        ) else {
+            return
+        }
+
+        var didScroll = false
+        for row in 0..<rows {
+            let rowTop = CGFloat(row) * cellSize.height
+            let stripeHeight = min(cellSize.height, height - rowTop)
+            if stripeHeight > 0,
+               let stripe = ImageStripes.draw(
+                    sourceCGImage,
+                    boxWidth: width,
+                    imageRect: imageRect,
+                    rowTop: rowTop,
+                    stripeHeight: stripeHeight,
+                    scale: stripeScale) {
+                let displaySize = CGSize(
+                    width: CGFloat(stripe.width) / stripeScale,
+                    height: CGFloat(stripe.height) / stripeScale)
+                let attachedImage = AppleImage(image: stripe, size: displaySize, onCol: terminal.buffer.x)
+                buffer.attachImage(attachedImage, toLineAt: buffer.y + buffer.yBase)
+            }
 
             terminal.updateRange (buffer.y)
 
