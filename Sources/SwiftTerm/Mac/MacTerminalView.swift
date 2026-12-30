@@ -1357,6 +1357,13 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     // doCommand/noop: - but more research needs to take place to figure out the priority
     // of those keys.
     //
+    /// Option+Left and Option+Right, without other modifiers, move by word
+    /// (`ESC b` and `ESC f`) instead of sending the xterm encoding.
+    private func isOptionWordMovement(_ functionKey: KittyFunctionalKey, _ event: NSEvent) -> Bool {
+        (functionKey == .left || functionKey == .right)
+            && event.modifierFlags.intersection([.shift, .control, .option, .command]) == .option
+    }
+
     public override func keyDown(with event: NSEvent) {
         selection.active = false
         let eventFlags = event.modifierFlags
@@ -1371,7 +1378,8 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         if terminal.keyboardEnhancementFlags.isEmpty,
            !eventFlags.contains(.command),
            (!eventFlags.contains(.option) || optionAsMetaKey),
-           let functionKey = kittyFunctionalKey(from: event) {
+           let functionKey = kittyFunctionalKey(from: event),
+           !isOptionWordMovement(functionKey, event) {
             let modifiers = kittyModifiers(from: event, includeOption: optionAsMetaKey)
             let isUnmodifiedPageKey = (functionKey == .pageUp || functionKey == .pageDown)
                 && modifiers.intersection([.shift, .alt, .ctrl]).isEmpty
