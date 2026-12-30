@@ -653,6 +653,14 @@ final class SelectionTests: TerminalDelegate {
             #expect(view.selection.selectedColumnsRange(row: 0, cols: cols) == (prefix + 1)..<(cols - 1))
         }
         #expect(view.getSelection() == " hello")
+
+        // Keeping the mouse button down and dragging further left (`dragExtend`)
+        // must also preserve the exclusive end at cols - 1.
+        view.withTerminal { _ in
+            view.selection.dragExtend(bufferPosition: Position(col: prefix, row: 0))
+            #expect(view.selection.selectedColumnsRange(row: 0, cols: cols) == prefix..<(cols - 1))
+        }
+        #expect(view.getSelection() == "a hello")
     }
 
     @MainActor

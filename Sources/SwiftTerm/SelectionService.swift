@@ -749,7 +749,9 @@ public class SelectionService: CustomDebugStringConvertible {
         }
 
         end = adjustedEnd
-        selectionHasExclusiveEnd = false
+        if Position.compare (start, end) != .after {
+            selectionHasExclusiveEnd = false
+        }
         setActiveAndNotify()
     }
     
