@@ -65,6 +65,11 @@ final class LazyFrameSource: TerminalExternalFrameSource {
     }
 }
 
+/// A render view on a display with two pixels per point, on any computer.
+final class TwoPixelsPerPointRenderView: TerminalRenderView {
+    override func backingScaleFactor () -> CGFloat { 2 }
+}
+
 @MainActor
 @Suite(.serialized)
 struct TerminalRenderViewTests {
@@ -320,15 +325,15 @@ struct TerminalRenderViewTests {
 #if canImport(MetalKit)
     /// Renders through a fresh Metal renderer and returns the pixels, or nil
     /// when the machine has no usable Metal device or drawable.
-    private func metalPixels(width: Int, height: Int,
+    private func metalPixels(width: Int, height: Int, scale: CGFloat = 1,
                              render: (MetalTerminalRenderer, any MetalRenderTarget) -> Bool) -> [UInt8]? {
         guard MetalTerminalRenderer.shaderLibraryIsAvailable,
               let device = MTLCreateSystemDefaultDevice() else { return nil }
         let target = TerminalMetalLayerView(frame: CGRect(x: 0, y: 0, width: width, height: height))
         target.renderDevice = device
         target.metalLayer.framebufferOnly = false
-        target.renderContentsScale = 1
-        target.renderDrawableSize = CGSize(width: width, height: height)
+        target.renderContentsScale = scale
+        target.renderDrawableSize = CGSize(width: CGFloat(width) * scale, height: CGFloat(height) * scale)
         guard let renderer = try? MetalTerminalRenderer(target: target) else { return nil }
         renderer.waitForCompletionAfterCommit = true
         renderer.capturesRenderedTexture = true
@@ -616,6 +621,107 @@ struct TerminalRenderViewTests {
         let viewState = try #require(remote.captureFrameViewState())
         let prepared = try #require(owner.prepare(source: source, viewState: viewState))
         #expect(prepared.damage == .all)
+    }
+
+    @Test func externalImageKeepsItsExactSize() {
+        let image = NSImage(size: NSSize(width: 20.5, height: 4.5))
+        let exact = TerminalExternalImage(image: image, column: 3, size: CGSize(width: 20.5, height: 4.4))
+        #expect(exact.size == CGSize(width: 20.5, height: 4.4))
+        #expect(exact.column == 3)
+        #expect(exact.width == 21)
+        #expect(exact.height == 4)
+        #expect(SnapshotImage(external: exact).size == exact.size)
+
+        // The initializer with whole points gives the same size as before.
+        let whole = TerminalExternalImage(image: image, column: 0, width: 20, height: 5)
+        #expect(whole.size == CGSize(width: 20, height: 5))
+        #expect(whole.width == 20)
+        #expect(whole.height == 5)
+
+        // A size that does not fit in an `Int` must not stop the program.
+        let invalid = TerminalExternalImage(image: image, column: 0,
+                                            size: CGSize(width: CGFloat.nan, height: .infinity))
+        #expect(invalid.width == 0)
+        #expect(invalid.height == 0)
+    }
+
+    /// A slice with an odd number of device pixels draws each image pixel on
+    /// one device pixel on a display with two pixels per point.
+    @Test func oddPixelExternalImageIsSharpAtTwoPixelsPerPoint() throws {
+        let imageWidth = 41
+        let imageHeight = 9
+        // Red and green columns, and a blue last row. Any scaling mixes them.
+        func expected(_ x: Int, _ y: Int) -> [UInt8] {
+            guard x < imageWidth, y < imageHeight else { return [0, 0, 0] }
+            if y == imageHeight - 1 { return [0, 0, 255] }
+            return x % 2 == 0 ? [255, 0, 0] : [0, 255, 0]
+        }
+        var bytes: [UInt8] = []
+        for y in 0..<imageHeight {
+            for x in 0..<imageWidth {
+                bytes += expected(x, y) + [255]
+            }
+        }
+        let provider = try #require(CGDataProvider(data: Data(bytes) as CFData))
+        let cgImage = try #require(CGImage(
+            width: imageWidth, height: imageHeight, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: imageWidth * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent))
+        let size = CGSize(width: CGFloat(imageWidth) / 2, height: CGFloat(imageHeight) / 2)
+        let external = TerminalExternalImage(image: NSImage(cgImage: cgImage, size: size), column: 0, size: size)
+        #expect(SnapshotImage(external: external).pixelWidth == imageWidth)
+        #expect(SnapshotImage(external: external).pixelHeight == imageHeight)
+
+        let source = FixedFrameSource(columns: 10, rows: 2, topLine: 0)
+        source.frame.images[0] = [external]
+        let view = TwoPixelsPerPointRenderView(frame: .zero, font: font)
+        view.nativeBackgroundColor = .black
+        view.setFrameSize(NSSize(width: 100, height: view.cellSize.height * 2))
+        view.frameSource = source
+        view.frameTick()
+
+        // Two more columns and rows than the image: these must stay black.
+        func wrongPixels(_ pixel: (Int, Int) -> [UInt8]) -> Int {
+            var wrong = 0
+            for y in 0..<(imageHeight + 2) {
+                for x in 0..<(imageWidth + 2) {
+                    let differs = zip(pixel(x, y), expected(x, y)).contains { abs(Int($0) - Int($1)) > 8 }
+                    if differs { wrong += 1 }
+                }
+            }
+            return wrong
+        }
+
+        let pixelsWide = Int(view.bounds.width) * 2
+        let pixelsHigh = Int(view.bounds.height) * 2
+        let bitmap = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pixelsWide, pixelsHigh: pixelsHigh, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: pixelsWide * 4, bitsPerPixel: 32))
+        bitmap.size = view.bounds.size
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let data = try #require(bitmap.bitmapData)
+        let wrong = wrongPixels { x, y in
+            let index = y * bitmap.bytesPerRow + x * 4
+            return [data[index], data[index + 1], data[index + 2]]
+        }
+        #expect(wrong == 0, "\(wrong) Core Graphics pixels differ")
+
+#if canImport(MetalKit)
+        if MetalTerminalRenderer.shaderLibraryIsAvailable {
+            let pixels = try #require(metalPixels(width: Int(view.bounds.width), height: Int(view.bounds.height),
+                                                  scale: 2) {
+                view.renderSnapshotForMetal(renderer: $0, target: $1)
+            })
+            let wrong = wrongPixels { x, y in
+                // The drawable is BGRA.
+                let index = (y * pixelsWide + x) * 4
+                return [pixels[index + 2], pixels[index + 1], pixels[index]]
+            }
+            #expect(wrong == 0, "\(wrong) Metal pixels differ")
+        }
+#endif
     }
 
     @Test func onlyChangedRowsAreRepainted() throws {
