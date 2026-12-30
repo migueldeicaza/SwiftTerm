@@ -147,8 +147,9 @@ terminalView.optionAsMetaSide = .left   // right Option types layout characters
 terminalView.optionAsMetaKeyForFunctionalKeys = true
 ```
 
-On iOS with an external keyboard, `optionAsMetaKey` is available too. The iOS
-view also supports toggling it at runtime with Option-Command-O.
+On iOS with an external keyboard, `optionAsMetaKey` and
+`optionAsMetaKeyForFunctionalKeys` are available too. The iOS view also supports
+toggling `optionAsMetaKey` at runtime with Option-Command-O.
 
 ### Mouse Reporting
 
