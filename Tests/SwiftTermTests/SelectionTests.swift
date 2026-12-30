@@ -630,6 +630,32 @@ final class SelectionTests: TerminalDelegate {
     }
 
     @MainActor
+    @Test func testShiftClickBackwardAfterFindDoesNotIncludeTrailingColumn() {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        let cols = view.withTerminal { $0.cols }
+        let prefix = cols - 8
+        view.feed(text: String(repeating: " ", count: prefix) + "a hello!")
+
+        #expect(view.findNext("hello", scrollToResult: false))
+        #expect(view.getSelection() == "hello")
+
+        // Shift-clicking before the match swaps the exclusive end into `start`;
+        // the trailing "!" at cols - 1 must remain excluded.
+        view.withTerminal { _ in
+            view.selection.shiftExtend(bufferPosition: Position(col: prefix, row: 0))
+            #expect(view.selection.selectedColumnsRange(row: 0, cols: cols) == prefix..<(cols - 1))
+        }
+        #expect(view.getSelection() == "a hello")
+
+        // A second backward Shift-click keeps the same preserved exclusive end.
+        view.withTerminal { _ in
+            view.selection.shiftExtend(bufferPosition: Position(col: prefix + 1, row: 0))
+            #expect(view.selection.selectedColumnsRange(row: 0, cols: cols) == (prefix + 1)..<(cols - 1))
+        }
+        #expect(view.getSelection() == " hello")
+    }
+
+    @MainActor
     @Test func testSetSelectionRangeIncludesLastColumnAcrossPlatforms() {
         let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
         let cols = view.withTerminal { $0.cols }
@@ -700,6 +726,17 @@ final class SelectionTests: TerminalDelegate {
         emojiSelection.dragExtend(bufferPosition: Position(col: 7, row: 0))
         #expect(emojiSelection.selectedColumnsRange(row: 0, cols: 9) == 0..<9)
         #expect(emojiSelection.getSelectedText() == "foo bar😀")
+
+        // Punctuation immediately after the seed word sits at `anchor.end` (exclusive).
+        let adjacentTerminal = Terminal(delegate: self, options: TerminalOptions(cols: 4, rows: 1))
+        let adjacentSelection = SelectionService(terminal: adjacentTerminal)
+        adjacentTerminal.feed(text: "bar!")
+
+        adjacentSelection.selectWordOrExpression(at: Position(col: 1, row: 0), in: adjacentTerminal.displayBuffer)
+        #expect(adjacentSelection.getSelectedText() == "bar")
+        adjacentSelection.dragExtend(bufferPosition: Position(col: 3, row: 0))
+        #expect(adjacentSelection.selectedColumnsRange(row: 0, cols: 4) == 0..<4)
+        #expect(adjacentSelection.getSelectedText() == "bar!")
     }
 
     @Test func testWordAndRowSelectionsClearStalePivotBeforeInPlaceScroll() {

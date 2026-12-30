@@ -635,7 +635,9 @@ public class SelectionService: CustomDebugStringConvertible {
             start = end
         }
         end = adjustedNewEnd
-        selectionHasExclusiveEnd = false
+        if Position.compare (start, end) != .after {
+            selectionHasExclusiveEnd = false
+        }
         
         setActiveAndNotify()
     }
@@ -726,7 +728,7 @@ public class SelectionService: CustomDebugStringConvertible {
             if Position.compare(bufferPosition, anchor.start) == .before {
                 start = extendToWordBoundary(position: bufferPosition, in: buffer, direction: -1)
                 end = anchor.end
-            } else if Position.compare(bufferPosition, anchor.end) == .after {
+            } else if Position.compare(bufferPosition, anchor.end) != .before {
                 start = anchor.start
                 end = extendToWordBoundary(position: bufferPosition, in: buffer, direction: 1)
             } else {
