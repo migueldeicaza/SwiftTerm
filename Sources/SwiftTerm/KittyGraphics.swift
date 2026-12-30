@@ -1533,45 +1533,34 @@ extension Terminal {
     }
     #endif
 
+    #if !os(Windows) && !os(WASI)
+    // kitten icat omits the trailing Base64 padding on local names.
+    private func decodeKittyLocalName(_ payload: [UInt8]) -> String? {
+        guard payload.count <= Self.kittyBase64ByteLimit(forRawBytes: Int(PATH_MAX) - 1) else { return nil }
+        var encoded = payload
+        let remainder = encoded.count % 4
+        if remainder != 0 {
+            guard remainder != 1, !encoded.contains(UInt8(ascii: "=")) else { return nil }
+            encoded += repeatElement(UInt8(ascii: "="), count: 4 - remainder)
+        }
+        guard let bytes = decodeKittyBase64Payload(encoded), !bytes.isEmpty,
+              !bytes.contains(0) else { return nil }
+        return String(data: bytes, encoding: .utf8)
+    }
+    #endif
+
     private func loadKittyFilePayload(control: KittyGraphicsControl, base64Payload: [UInt8], temporary: Bool) -> (payload: KittyGraphicsPayload?, errorMessage: String?) {
         #if os(Windows) || os(WASI)
         return (nil, "ENOTSUP: unsupported transmission")
         #else
-        guard let pathData = decodeKittyBase64Payload(base64Payload), !pathData.isEmpty else {
-            return (nil, "EINVAL: bad payload")
-        }
-        guard !pathData.contains(0) else {
-            return (nil, "EINVAL: bad path")
-        }
-        guard let path = String(data: pathData, encoding: .utf8),
-              let resolved = resolveKittyRealPath(path) else {
-            return (nil, "EINVAL: bad path")
-        }
-        guard isKittySafePath(resolved) else {
-            return (nil, "EINVAL: bad path")
-        }
-        if temporary {
-            guard isKittyTrustedTemporaryPath(resolved),
-                  URL(fileURLWithPath: resolved).lastPathComponent.hasPrefix("tty-graphics-protocol") else {
-                return (nil, "EINVAL: temporary file not in temp dir")
-            }
-        }
-
-        guard let data = readKittyFileData(path: resolved,
+        guard let path = decodeKittyLocalName(base64Payload),
+              let resolved = resolveKittyRealPath(path), isKittySafePath(resolved),
+              let data = readKittyFileData(path: resolved, temporary: temporary,
                                            offset: control.dataOffset,
-                                           size: control.dataSize,
-                                           deleteAfterRead: temporary) else {
+                                           size: kittyLocalReadSize(control, name: path)) else {
             return (nil, "EINVAL: bad payload")
         }
-
-        guard let rawData = decompressKittyData(data, control: control),
-              rawData.count <= kittyMaxImageBytesLimit else {
-            return (nil, "EINVAL: bad payload")
-        }
-        guard let payload = decodeKittyPayloadData(control: control, rawData: rawData) else {
-            return (nil, "EINVAL: bad payload")
-        }
-        return (payload, nil)
+        return decodeKittyLocalData(data, control: control)
         #endif
     }
 
@@ -1579,38 +1568,49 @@ extension Terminal {
         #if os(Windows) || os(WASI) || os(Android)
         return (nil, "ENOTSUP: unsupported transmission")
         #else
-        guard let pathData = decodeKittyBase64Payload(base64Payload), !pathData.isEmpty else {
-            return (nil, "EINVAL: bad payload")
-        }
-        guard !pathData.contains(0) else {
-            return (nil, "EINVAL: bad payload")
-        }
-        guard let name = String(data: pathData, encoding: .utf8),
+        guard let name = decodeKittyLocalName(base64Payload),
               Terminal.isPlausibleSharedMemoryName(name) else {
             return (nil, "EINVAL: bad payload")
         }
-
         let decodedSize = kittyExpectedDataSize(control: control)
         if control.format != 100, decodedSize == nil {
             return (nil, "EINVAL: bad payload")
         }
-        let storedSize = control.compression == nil ? decodedSize : nil
-
-        guard let data = readKittySharedMemory(name: name,
-                                               expectedSize: storedSize,
+        let fd = name.withCString { swiftShmOpen($0, O_RDONLY, 0) }
+        guard fd >= 0 else { return (nil, "EINVAL: bad payload") }
+        defer { close(fd) }
+        guard let data = readKittySharedMemory(fd: fd,
+                                               expectedSize: control.compression == nil ? decodedSize : nil,
                                                offset: control.dataOffset,
-                                               size: control.dataSize) else {
+                                               size: kittyLocalReadSize(control, name: name)) else {
             return (nil, "EINVAL: bad payload")
         }
+        let result = decodeKittyLocalData(data, control: control)
+        if result.payload != nil {
+            _ = name.withCString { shm_unlink($0) }
+        }
+        return result
+        #endif
+    }
+
+    private func kittyLocalReadSize(_ control: KittyGraphicsControl, name: String) -> Int {
+        // The kitten icat 0.45 support probe puts the byte count of the
+        // name in S, although the source contains only one RGB pixel.
+        if control.action == "q", control.transmission == "t" || control.transmission == "s",
+           control.format == 24, control.width == 1, control.height == 1,
+           control.compression == nil, control.dataOffset == 0,
+           control.dataSize == name.utf8.count, control.dataSize > 3 {
+            return 3
+        }
+        return control.dataSize
+    }
+
+    private func decodeKittyLocalData(_ data: Data, control: KittyGraphicsControl) -> (payload: KittyGraphicsPayload?, errorMessage: String?) {
         guard let rawData = decompressKittyData(data, control: control),
-              rawData.count <= kittyMaxImageBytesLimit else {
-            return (nil, "EINVAL: bad payload")
-        }
-        guard let payload = decodeKittyPayloadData(control: control, rawData: rawData) else {
+              let payload = decodeKittyPayloadData(control: control, rawData: rawData) else {
             return (nil, "EINVAL: bad payload")
         }
         return (payload, nil)
-        #endif
     }
 
     private func kittyExpectedDataSize(control: KittyGraphicsControl) -> Int? {
@@ -1632,24 +1632,12 @@ extension Terminal {
         }
     }
 
-    #if os(Windows) || os(WASI)
+    #if !os(Windows) && !os(WASI)
     private func resolveKittyRealPath(_ path: String) -> String? {
-        nil
+        guard let resolved = path.withCString({ realpath($0, nil) }) else { return nil }
+        defer { free(resolved) }
+        return String(validatingCString: resolved)
     }
-    #else
-    private func resolveKittyRealPath(_ path: String) -> String? {
-        return path.withCString { cstr -> String? in
-            var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
-            guard realpath(cstr, &buffer) != nil else {
-                return nil
-            }
-            let end = buffer.firstIndex(of: 0) ?? buffer.endIndex
-            return String(
-                decoding: buffer[..<end].map { UInt8(bitPattern: $0) },
-                as: UTF8.self)
-        }
-    }
-    #endif
 
     private func isKittySafePath(_ path: String) -> Bool {
         if path.hasPrefix("/proc/") || path.hasPrefix("/sys/") {
@@ -1661,169 +1649,146 @@ extension Terminal {
         return true
     }
 
-    private func isKittyTrustedTemporaryPath(_ path: String) -> Bool {
-        #if os(Windows) || os(WASI)
-        return false
-        #else
+    // Start at the trusted directory. Do not follow a symlink if a path
+    // component changes after realpath. Keep the parent open for unlinkat.
+    private func openKittyTemporaryParent(_ path: String) -> (fd: Int32, name: String)? {
         guard let configured = options.kittyGraphics.trustedTemporaryDirectory,
-              configured.isFileURL else {
-            return false
+              configured.isFileURL, !configured.path.isEmpty,
+              let root = resolveKittyRealPath(configured.path) else { return nil }
+        let prefix = root == "/" ? root : root + "/"
+        guard path.utf8.starts(with: prefix.utf8) else { return nil }
+        let components = path.utf8.dropFirst(prefix.utf8.count).split(separator: UInt8(ascii: "/"))
+        guard let last = components.last else { return nil }
+        let name = String(decoding: last, as: UTF8.self)
+        guard name.contains("tty-graphics-protocol") else { return nil }
+
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        var parent = open(root, flags)
+        guard parent >= 0 else { return nil }
+        for component in components.dropLast() {
+            let next = openat(parent, String(decoding: component, as: UTF8.self), flags)
+            close(parent)
+            guard next >= 0 else { return nil }
+            parent = next
         }
-        let directory = configured.standardizedFileURL.path
-        guard !directory.isEmpty,
-              let resolvedDirectory = resolveKittyRealPath(directory),
-              !resolvedDirectory.isEmpty else {
-            return false
-        }
-        var st = stat()
-        guard resolvedDirectory.withCString({ stat($0, &st) }) == 0,
-              (st.st_mode & S_IFMT) == S_IFDIR else {
-            return false
-        }
-        let prefix = resolvedDirectory.hasSuffix("/") ? resolvedDirectory : resolvedDirectory + "/"
-        return path.hasPrefix(prefix)
-        #endif
+        return (parent, name)
     }
 
-    #if !os(Windows) && !os(WASI)
-    private func readKittyFileData(path: String, offset: Int, size: Int, deleteAfterRead: Bool) -> Data? {
-        guard offset >= 0, size >= 0 else {
-            return nil
+    private func readKittyFileData(path: String, temporary: Bool, offset: Int, size: Int) -> Data? {
+        let parent: Int32
+        let name: String
+        if temporary {
+            guard let entry = openKittyTemporaryParent(path) else { return nil }
+            (parent, name) = entry
+        } else {
+            (parent, name) = (AT_FDCWD, path)
         }
-        let fd = path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
-        guard fd >= 0 else {
-            return nil
-        }
-        var shouldUnlink = false
-        defer {
-            close(fd)
-            if shouldUnlink {
-                _ = path.withCString { unlink($0) }
-            }
-        }
+        defer { if temporary { close(parent) } }
+
+        var entry = stat()
+        guard fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == 0,
+              entry.st_mode & S_IFMT == S_IFREG else { return nil }
+        let fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
 
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
-        shouldUnlink = deleteAfterRead
-        let fileSize = Int64(st.st_size)
-        let maxImageBytes = kittyMaxImageBytesLimit
-        guard fileSize >= 0,
-              fileSize <= Int64(maxImageBytes),
-              Int64(offset) <= fileSize else { return nil }
-        if size > 0, Int64(size) > fileSize - Int64(offset) { return nil }
-
-        if offset > 0 {
-            let seekResult = lseek(fd, off_t(offset), SEEK_SET)
-            guard seekResult >= 0 else {
-                return nil
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG,
+              st.st_dev == entry.st_dev, st.st_ino == entry.st_ino else { return nil }
+        defer {
+            // Leave a replacement file alone if the name changed during the read.
+            if temporary, fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == 0,
+               entry.st_dev == st.st_dev, entry.st_ino == st.st_ino {
+                _ = unlinkat(parent, name, 0)
             }
         }
 
-        let maxRead = size > 0 ? min(size, maxImageBytes) : maxImageBytes
-        let remaining = min(Int64(maxRead), fileSize - Int64(offset))
-        if remaining <= 0 {
-            return Data()
-        }
+        guard let length = Int(exactly: st.st_size), offset < length else { return nil }
+        let available = length - offset
+        let count = size > 0 ? size : available
+        guard count <= available, count <= kittyMaxImageBytesLimit else { return nil }
+        return readKittyBytes(fd: fd, offset: offset, count: count)
+    }
 
-        var data = Data()
-        data.reserveCapacity(Int(remaining))
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        var bytesLeft = remaining
-
-        while bytesLeft > 0 {
-            let chunkSize = min(buffer.count, Int(bytesLeft))
-            let readCount = buffer.withUnsafeMutableBytes { ptr -> Int in
-                guard let base = ptr.baseAddress else {
-                    return -1
-                }
-                return read(fd, base, chunkSize)
+    private func readKittyBytes(fd: Int32, offset: Int, count: Int) -> Data? {
+        var data = Data(count: count)
+        let complete = data.withUnsafeMutableBytes { buffer -> Bool in
+            guard let base = buffer.baseAddress else { return false }
+            var done = 0
+            while done < count {
+                let n = pread(fd, base.advanced(by: done), count - done, off_t(offset + done))
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { return false }
+                done += n
             }
-            if readCount < 0 {
-                return nil
-            }
-            if readCount == 0 {
-                break
-            }
-            data.append(buffer, count: readCount)
-            bytesLeft -= Int64(readCount)
+            return true
         }
-        return data
+        return complete ? data : nil
     }
     #endif
 
     #if !os(Windows) && !os(WASI) && !os(Android)
-    /// A POSIX shared memory name: one leading slash, no other slash, and
-    /// within the platform's length limit (the checks Ghostty makes). The
-    /// name comes from terminal output and the object is unlinked once
-    /// opened, so anything else is refused before it is opened.
+    /// Terminal output can request removal of an object. Check its name
+    /// before opening it, including the forms that Darwin accepts without a slash.
     static func isPlausibleSharedMemoryName(_ name: String) -> Bool {
         #if canImport(Darwin)
-        let maxLength = 31   // PSHMNAMLEN, counting the slash
+        let maxLength = 31   // PSHMNAMLEN
         #else
-        let maxLength = 256  // the slash, then NAME_MAX
+        let maxLength = name.hasPrefix("/") ? 256 : 255
         #endif
-        let bytes = Array(name.utf8)
-        guard bytes.count >= 2, bytes.count <= maxLength, bytes[0] == UInt8(ascii: "/") else {
-            return false
+        guard !name.isEmpty, name.utf8.count <= maxLength, !name.utf8.contains(0) else { return false }
+        let hasSlash = name.hasPrefix("/")
+        let body = name.dropFirst(hasSlash ? 1 : 0)
+        let lower = body.lowercased()
+        guard !body.isEmpty, !lower.hasPrefix("apple."), !lower.hasPrefix("com.apple.") else { return false }
+
+        if hasSlash {
+            return !body.utf8.contains(UInt8(ascii: "/"))
         }
-        return !bytes.dropFirst().contains(UInt8(ascii: "/"))
+        if body.hasPrefix("icat-") {
+            let suffix = body.dropFirst(5)
+            return !suffix.isEmpty && suffix.allSatisfy {
+                $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_")
+            }
+        }
+        #if canImport(Darwin)
+        // App groups use group.identifier or TEAMID.identifier and one object name.
+        let parts = body.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[1].isEmpty,
+              let dot = parts[0].firstIndex(of: ".") else { return false }
+        let prefix = parts[0][..<dot]
+        let identifier = parts[0][parts[0].index(after: dot)...]
+        guard !prefix.isEmpty, !identifier.isEmpty, identifier.allSatisfy({
+            $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-")
+        }) else { return false }
+        return prefix == "group" || prefix.allSatisfy { $0.isASCII && ($0.isUppercase || $0.isNumber) }
+        #else
+        return false
+        #endif
     }
 
-    private func readKittySharedMemory(name: String, expectedSize: Int?, offset: Int, size: Int) -> Data? {
-        guard offset >= 0, size >= 0 else {
-            return nil
-        }
-        var fd: Int32 = -1
-        let openResult = name.withCString { swiftShmOpen($0, O_RDONLY, 0) }
-        fd = openResult
-        guard fd >= 0 else {
-            return nil
-        }
-        defer {
-            close(fd)
-            _ = name.withCString { shm_unlink($0) }
-        }
-
+    private func readKittySharedMemory(fd: Int32, expectedSize: Int?, offset: Int, size: Int) -> Data? {
         var st = stat()
-        guard fstat(fd, &st) == 0 else {
-            return nil
-        }
-        let statSize = Int(st.st_size)
-        guard statSize > 0 else {
-            return nil
-        }
-        if statSize > kittyMaxImageBytesLimit {
-            return nil
-        }
-        if let expectedSize, statSize < expectedSize {
-            return nil
-        }
-        // S= counts from O= and is clamped to the object, as kitty does;
-        // without it, the image's own size counts from O=, or the rest of
-        // the object when the size is not known up front.
-        let start = offset
-        let end: Int
-        if size > 0 {
-            end = min(offset + size, statSize)
-        } else if let expectedSize {
-            end = offset + expectedSize
-        } else {
-            end = statSize
-        }
-        guard start < end, end <= statSize else {
-            return nil
-        }
+        guard fstat(fd, &st) == 0, st.st_uid == geteuid(),
+              let length = Int(exactly: st.st_size), offset < length else { return nil }
+        // The OS can round the object up to a page. Limit the bytes we copy,
+        // and count from O even when the raw pixel dimensions supply the size.
+        let available = length - offset
+        let count = size > 0 ? min(size, available) : (expectedSize ?? available)
+        guard count <= available, count <= kittyMaxImageBytesLimit else { return nil }
 
-        guard let map = mmap(nil, statSize, PROT_READ, MAP_SHARED, fd, 0),
-              map != MAP_FAILED else {
-            return nil
-        }
-        defer {
-            munmap(map, statSize)
-        }
-
-        let startPtr = map.advanced(by: start)
-        return Data(bytes: startPtr, count: end - start)
+        #if os(Linux)
+        // A concurrent truncate can cause SIGBUS with a file-backed mapping.
+        return readKittyBytes(fd: fd, offset: offset, count: count)
+        #else
+        // Darwin shared memory requires mmap. Map only the requested pages.
+        let pageOffset = offset % Int(getpagesize())
+        let mapSize = pageOffset + count
+        guard let map = mmap(nil, mapSize, PROT_READ, MAP_SHARED, fd, off_t(offset - pageOffset)),
+              map != MAP_FAILED else { return nil }
+        defer { munmap(map, mapSize) }
+        return Data(bytes: map.advanced(by: pageOffset), count: count)
+        #endif
     }
     #endif
 
@@ -2713,7 +2678,11 @@ extension Terminal {
             parts.append("p=\(placement)")
         }
         let controlData = "G" + parts.joined(separator: ",")
-        sendResponse(cc.APC, "\(controlData);\(message)", cc.ST)
+        // A later failure (frame size, storage, placement) must not reveal
+        // whether a local source existed or how much data we could read.
+        let isLocal = control.transmission == "f" || control.transmission == "t" || control.transmission == "s"
+        let reply = isLocal ? "EINVAL: bad payload" : message
+        sendResponse(cc.APC, "\(controlData);\(reply)", cc.ST)
     }
 
     func clearAllKittyImages() {

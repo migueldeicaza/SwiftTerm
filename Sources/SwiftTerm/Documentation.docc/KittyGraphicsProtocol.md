@@ -81,12 +81,28 @@ errors used for load failures include:
 Direct payloads (`t=d`) are always eligible. A host must opt in to regular
 files (`t=f`), temporary files (`t=t`), and POSIX shared memory (`t=s`). The
 default policy permits direct payloads only. Temporary files also require a
-trusted temporary directory. The opened file handle must describe a regular
-file in that directory, and the base name must start with
-`tty-graphics-protocol`. SwiftTerm validates the opened handle and uses exact
-`O` and `S` bounds. This prevents path substitution and time-of-check to
-time-of-use errors. It unlinks accepted temporary files and shared-memory
-objects after use.
+trusted temporary directory. The resolved path must identify a regular file
+in that directory. The file name must contain `tty-graphics-protocol`.
+
+SwiftTerm accepts local names with or without Base64 padding. A shared
+memory name must have one leading slash and no other slash. SwiftTerm
+also accepts `icat-` names and, on Apple platforms, app group names such as
+`group.example/image`. SwiftTerm rejects the prefixes `apple.` and
+`com.apple.` with or without a leading slash. The effective user of the
+terminal must own the object.
+
+The byte offset `O` selects the start of the image. The byte limit applies
+to the selected data. A file must contain all `S` bytes. A shared memory
+read stops at the end of the object. For a one-pixel RGB query from
+`kitten icat`, SwiftTerm accepts the name length in `S` and reads three bytes.
+
+SwiftTerm removes accepted temporary files after the read attempt.
+It removes a shared memory name only after a successful image decode.
+These rules also apply to support queries.
+
+For local media, the error reply is always `EINVAL: bad payload`. This
+includes errors during frame validation and placement. The reply does
+not identify which operation failed. Quiet mode still applies.
 
 ## IDs, responses, and quiet mode
 

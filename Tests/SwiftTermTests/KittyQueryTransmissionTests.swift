@@ -182,6 +182,32 @@ final class KittyQueryTransmissionTests {
         #expect(!delegate.text.contains(";OK"))
     }
 
+    @Test(arguments: ["f", "t"])
+    func testLocalFrameFailureDoesNotDiscloseFileExistence(medium: String) throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("tty-graphics-protocol-frame")
+        let (terminal, delegate) = makeTerminal(
+            localMediaPolicy: [.regularFiles, .temporaryFiles], trustedTemporaryDirectory: dir)
+        sendKitty(terminal, control: "a=t,i=1,f=32,s=1,v=1,q=2", payload: onePixelRGBA)
+
+        let frame = "a=f,i=1,p=5,f=32,s=2,v=1"
+        let pixels = onePixelRGBA + onePixelRGBA
+        let failure = "\u{1b}_Gi=1,p=5;EINVAL: bad payload\u{1b}\\"
+        for contents in [nil, onePixelRGBA, pixels] {
+            if let contents { try contents.write(to: file) }
+            delegate.sent.removeAll()
+            sendKitty(terminal, control: "\(frame),t=\(medium),q=1", payload: Data(file.path.utf8))
+            #expect(delegate.text == failure)
+        }
+
+        delegate.sent.removeAll()
+        sendKitty(terminal, control: "\(frame),t=\(medium),q=2", payload: Data(file.path.utf8))
+        #expect(delegate.sent.isEmpty)
+        sendKitty(terminal, control: "\(frame),t=d", payload: pixels)
+        #expect(delegate.text.contains("EINVAL: frame dimensions exceed image"))
+    }
+
     /// A direct query keeps validating the payload as pixel data, which is what
     /// it did before.
     @Test func testDirectTransmissionQueryStillValidatesPayload() {
@@ -210,7 +236,7 @@ final class KittyQueryTransmissionTests {
     func testLocalTransmissionQueryRequiresPermission(medium: String) {
         let (terminal, delegate) = makeTerminal()
         sendKitty(terminal, control: "i=308,a=q,t=\(medium),f=32,s=1,v=1", payload: Data("/query-source".utf8))
-        #expect(delegate.text == "\u{1b}_Gi=308;EINVAL: unsupported medium\u{1b}\\")
+        #expect(delegate.text == "\u{1b}_Gi=308;EINVAL: bad payload\u{1b}\\")
     }
 
     @Test func testQueryRequiresImageIdBeforeReadingTemporaryFile() throws {
@@ -223,7 +249,7 @@ final class KittyQueryTransmissionTests {
 
         sendKitty(terminal, control: "I=309,a=q,t=t,f=32,s=1,v=1", payload: Data(file.path.utf8))
 
-        #expect(delegate.text.contains("EINVAL: image ID required"))
+        #expect(delegate.text.contains("EINVAL: bad payload"))
         #expect(FileManager.default.fileExists(atPath: file.path))
         #expect(terminal.kittyGraphicsState.imagesById.isEmpty)
     }
