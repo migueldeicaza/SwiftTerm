@@ -179,6 +179,21 @@ struct IOSSelectionHandleDragTests {
         #expect(view.panTask == nil)
     }
 
+    private func visualKnobs(_ view: TerminalView) -> (start: CGPoint, end: CGPoint) {
+        let cell = view.cellDimension
+        return view.withTerminal { terminal in
+            let (first, last) = Position.compare(view.selection.start, view.selection.end) == .after
+                ? (view.selection.end, view.selection.start)
+                : (view.selection.start, view.selection.end)
+            let cols = view.selectionHandleVisualColumnsLocked(terminal: terminal)
+            let startKnob = CGPoint(x: CGFloat(cols.start) * cell.width,
+                                    y: CGFloat(first.row) * cell.height - 6)
+            let endKnob = CGPoint(x: CGFloat(cols.end) * cell.width,
+                                  y: CGFloat(last.row + 1) * cell.height + 6)
+            return (startKnob, endKnob)
+        }
+    }
+
     @Test func pickingAHandleUpInRightToLeftTextDoesNotMoveIt() {
         let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
         view.feed(text: "\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}\u{5d5}\u{5d6}\u{5d7}\u{5d8}\u{5d9} abc\r\n")
@@ -186,14 +201,108 @@ struct IOSSelectionHandleDragTests {
         view.withTerminal { _ in view.selection.setSelection(start: start, end: end) }
         let pan = Pan()
         view.addGestureRecognizer(pan)
+        let knobs = visualKnobs(view)
 
-        drag(view, pan, from: knob(view, end, above: false), by: .zero)
+        // Handles sit on the visual RTL edges (right side of row), not raw logical columns.
+        #expect(knobs.start.x > knobs.end.x)
+        #expect(view.shouldTrackSelectionPanTouch(at: knobs.start))
+        #expect(view.shouldTrackSelectionPanTouch(at: knobs.end))
+        #expect(!view.shouldTrackSelectionPanTouch(at: knob(view, start, above: true)))
+
+        drag(view, pan, from: knobs.end, by: .zero)
         #expect(ends(view).start == start)
         #expect(ends(view).end == end)
 
-        drag(view, pan, from: knob(view, start, above: true), by: .zero)
+        drag(view, pan, from: knobs.start, by: .zero)
         #expect(ends(view).start == start)
         #expect(ends(view).end == end)
+    }
+
+    @Test func draggingHandlesInRightToLeftTextTracksVisualCellsWithoutJumping() {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        view.feed(text: "\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}\u{5d5}\u{5d6}\u{5d7}\u{5d8}\u{5d9} abc\r\n")
+        let start = Position(col: 1, row: 0), end = Position(col: 7, row: 0)
+        view.withTerminal { _ in view.selection.setSelection(start: start, end: end) }
+        let pan = Pan()
+        view.addGestureRecognizer(pan)
+        let cell = view.cellDimension
+
+        // Context menu region should sit over the visual Hebrew span, not raw logical cols 1..7.
+        let menuRegion = view.makeContextMenuRegionForSelection()
+        let initialKnobs = visualKnobs(view)
+        #expect(abs(menuRegion.minX - initialKnobs.end.x) < 0.01)
+        #expect(abs(menuRegion.maxX - initialKnobs.start.x) < 0.01)
+
+        // End handle 1 cell left in RTL extends logical end from 7 to 8 (not jumping to col 35).
+        drag(view, pan, from: initialKnobs.end, by: CGSize(width: -cell.width, height: 0))
+        #expect(ends(view).start == start)
+        #expect(ends(view).end == Position(col: 8, row: 0))
+
+        // End handle 2 cells right from there shrinks logical end from 8 to 6.
+        let knobsAfterExtend = visualKnobs(view)
+        drag(view, pan, from: knobsAfterExtend.end, by: CGSize(width: 2 * cell.width, height: 0))
+        #expect(ends(view).start == start)
+        #expect(ends(view).end == Position(col: 6, row: 0))
+
+        // Start handle 1 cell left shrinks logical start from 1 to 2; 2 cells right moves logical start to 0.
+        let knobsBeforeStartDrag = visualKnobs(view)
+        drag(view, pan, from: knobsBeforeStartDrag.start, by: CGSize(width: -cell.width, height: 0))
+        #expect(ends(view).start == Position(col: 2, row: 0))
+        #expect(ends(view).end == Position(col: 6, row: 0))
+
+        let knobsAfterStartShrink = visualKnobs(view)
+        drag(view, pan, from: knobsAfterStartShrink.start, by: CGSize(width: 2 * cell.width, height: 0))
+        #expect(ends(view).start == Position(col: 0, row: 0))
+        #expect(ends(view).end == Position(col: 6, row: 0))
+    }
+
+    @Test func draggingHandleBetweenLtrRowAndRtlRowMapsEachRowByItsOwnLayout() {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        let cols = view.withTerminal { $0.cols }
+        view.feed(text: "hello world\r\n\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}\u{5d5}\r\n")
+        let start = Position(col: 0, row: 0), end = Position(col: 5, row: 0)
+        view.withTerminal { _ in view.selection.setSelection(start: start, end: end) }
+        let pan = Pan()
+        view.addGestureRecognizer(pan)
+        let cell = view.cellDimension
+
+        // Drag end handle from LTR row 0 down onto the RTL Hebrew word on row 1
+        // (Hebrew logical 0..5 occupies visual cols (cols - 6)..<cols on row 1).
+        let knobsRow0 = visualKnobs(view)
+        let targetVisualX = CGFloat(cols - 3) * cell.width
+        drag(view, pan, from: knobsRow0.end,
+             by: CGSize(width: targetVisualX - knobsRow0.end.x, height: cell.height))
+        #expect(ends(view).start == start)
+        #expect(ends(view).end == Position(col: 3, row: 1))
+
+        // Drag the end handle back up onto LTR row 0 (visual col 8 -> logical col 8).
+        let knobsRow1 = visualKnobs(view)
+        let backToLtrX = 8 * cell.width
+        drag(view, pan, from: knobsRow1.end,
+             by: CGSize(width: backToLtrX - knobsRow1.end.x, height: -cell.height))
+        #expect(ends(view).start == start)
+        #expect(ends(view).end == Position(col: 8, row: 0))
+    }
+
+    @Test func draggingEmbeddedLtrWordInsideRtlRowWorksInLtrDirection() {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        view.feed(text: "\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}\u{5d5}\u{5d6}\u{5d7}\u{5d8}\u{5d9} abc\r\n")
+        // "abc" is at logical columns 11..<14 inside an RTL-base row.
+        let start = Position(col: 11, row: 0), end = Position(col: 14, row: 0)
+        view.withTerminal { _ in view.selection.setSelection(start: start, end: end) }
+        let pan = Pan()
+        view.addGestureRecognizer(pan)
+        let cell = view.cellDimension
+        let knobs = visualKnobs(view)
+
+        // Embedded LTR run has start to the left of end.
+        #expect(knobs.start.x < knobs.end.x)
+
+        // Drag end handle 1 cell left: "abc" -> "ab" (end 14 -> 13).
+        drag(view, pan, from: knobs.end, by: CGSize(width: -cell.width, height: 0))
+        #expect(ends(view).start == start)
+        #expect(ends(view).end == Position(col: 13, row: 0))
+        #expect(view.withTerminal { _ in view.selection.getSelectedText() } == "ab")
     }
 
     @Test func theHandleIsFoundWhereTheFingerWentDown() {
@@ -332,6 +441,39 @@ struct IOSSelectionHandleDragTests {
         // non-selection path.
         view.withTerminal { _ in view.selection.selectNone() }
         #expect(view.shouldTrackSelectionPanTouch(at: away))
+    }
+
+    @Test func offScreenSelectionHandleIsNotPickedUpByTouchOrPan() {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        let rows = view.withTerminal { $0.rows }
+        for i in 0..<(rows + 6) {
+            view.feed(text: "line \(i) alpha beta gamma\r\n")
+        }
+        let yDisp = view.withTerminal { $0.displayBuffer.yDisp }
+        #expect(yDisp >= 2)
+
+        // Select text ending on the row immediately above the visible viewport.
+        let offScreenStart = Position(col: 2, row: yDisp - 2)
+        let offScreenEnd = Position(col: 10, row: yDisp - 1)
+        view.withTerminal { _ in
+            view.selection.setSelection(start: offScreenStart, end: offScreenEnd)
+        }
+
+        let cell = view.cellDimension
+        // Touch inside the top visible row directly below the off-screen end handle
+        // (well within the 12 pt knob + 24 pt reach).
+        let touchInVisibleTopRow = CGPoint(x: 10 * cell.width, y: CGFloat(yDisp) * cell.height + 4)
+        #expect(!view.shouldTrackSelectionPanTouch(at: touchInVisibleTopRow))
+
+        let pan = Pan()
+        view.addGestureRecognizer(pan)
+        drag(view, pan, from: touchInVisibleTopRow, by: CGSize(width: 4 * cell.width, height: cell.height))
+        pan.testState = .ended
+        view.panSelectionHandler(pan)
+
+        #expect(!view.panDragsSelectionHandle)
+        #expect(ends(view).start == offScreenStart)
+        #expect(ends(view).end == offScreenEnd)
     }
 }
 #endif

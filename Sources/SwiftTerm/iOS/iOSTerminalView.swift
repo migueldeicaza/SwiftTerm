@@ -994,13 +994,28 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
                     
     func makeContextMenuRegionForSelection () -> CGRect {
-        withTerminal { _ in
-            let width = selection.isMultiLine ? frame.width : CGFloat(selection.end.col-selection.start.col)*cellDimension.width
-
-            return CGRect (x: CGFloat (selection.start.col)*cellDimension.width,
-                           y: CGFloat (selection.start.row)*cellDimension.height,
-                           width: width,
-                           height: CGFloat (selection.end.row-selection.start.row+1)*cellDimension.height)
+        withTerminal { terminal in
+            let (first, last) = Position.compare (selection.start, selection.end) == .after
+                ? (selection.end, selection.start)
+                : (selection.start, selection.end)
+            if first.row != last.row {
+                return CGRect (x: 0,
+                               y: CGFloat (first.row) * cellDimension.height,
+                               width: frame.width,
+                               height: CGFloat (last.row - first.row + 1) * cellDimension.height)
+            }
+            let (startVisualCol, endVisualCol) = selectionHandleVisualColumnsLocked (terminal: terminal)
+            let layout = bidiLayoutLocked (row: first.row, terminal: terminal)
+            let span = SelectionService.selectionVisualColumnSpan (
+                selectedColumns: selection.selectedColumnsRange (row: first.row, cols: terminal.cols),
+                startVisualCol: startVisualCol,
+                endVisualCol: endVisualCol,
+                cols: terminal.cols,
+                rowLayout: layout)
+            return CGRect (x: CGFloat (span.lowerBound) * cellDimension.width,
+                           y: CGFloat (first.row) * cellDimension.height,
+                           width: CGFloat (span.count) * cellDimension.width,
+                           height: cellDimension.height)
         }
     }
     
@@ -1664,40 +1679,78 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     var panSelectionHandleOffset = CGPoint.zero
     // The selection end that the picked up handle stood for.
     var panSelectionHandleOrigin = Position (col: 0, row: 0)
+    // The visual column boundary where the picked up handle was drawn.
+    var panSelectionHandleVisualOriginCol = 0
+
+    func bidiLayoutLocked (row: Int, terminal: Terminal) -> BidiRowLayout? {
+        terminal.terminalLock.preconditionLocked()
+        let displayBuffer = terminal.displayBuffer
+        guard row >= 0, row < displayBuffer.lines.count else {
+            return nil
+        }
+        return TerminalBidi.layout (row: row, buffer: displayBuffer,
+                                    cols: terminal.cols, terminal: terminal,
+                                    font: fontSet.normal,
+                                    hostPolicy: bidiHostPolicy)
+    }
+
+    func visibleSelectionRowsLocked (terminal: Terminal) -> Range<Int> {
+        terminal.terminalLock.preconditionLocked()
+        let buffer = terminal.displayBuffer
+        let visibleCount = max (0, min (buffer.rows, buffer.lines.count - buffer.yDisp))
+        return buffer.yDisp..<(buffer.yDisp + visibleCount)
+    }
+
+    func selectionHandleVisualColumnsLocked (terminal: Terminal) -> (start: Int, end: Int) {
+        terminal.terminalLock.preconditionLocked()
+        let (first, last) = Position.compare (selection.start, selection.end) == .after
+            ? (selection.end, selection.start)
+            : (selection.start, selection.end)
+        let startLayout = bidiLayoutLocked (row: first.row, terminal: terminal)
+        let endLayout = last.row == first.row
+            ? startLayout
+            : bidiLayoutLocked (row: last.row, terminal: terminal)
+        let startCol = SelectionService.selectionHandleVisualColumn (
+            .start, start: selection.start, end: selection.end,
+            cols: terminal.cols, rowLayout: startLayout)
+        let endCol = SelectionService.selectionHandleVisualColumn (
+            .end, start: selection.start, end: selection.end,
+            cols: terminal.cols, rowLayout: endLayout)
+        return (startCol, endCol)
+    }
 
     func selectionHandleDragHit (_ gestureRecognizer: UIPanGestureRecognizer) -> Position {
         let location = gestureRecognizer.location (in: self)
         let point = CGPoint (x: location.x - panSelectionHandleOffset.x,
                              y: location.y - panSelectionHandleOffset.y)
         return withTerminal { terminal in
-            // While the drag is in the handle's own cell, the end does not
-            // move. The tap hit can differ from the end there: it stops at the
-            // last column, but an end can be one past it, and it maps the
-            // column through the bidi layout, but the handle is drawn without it.
             let origin = panSelectionHandleOrigin
-            let col = terminalCellIndex (offset: point.x, cellSize: cellDimension.width,
-                                         minIndex: 0, maxIndex: terminal.cols)
             let row = terminalCellIndex (offset: point.y, cellSize: cellDimension.height,
                                          minIndex: -1,
                                          maxIndex: max (0, terminal.displayBuffer.lines.count - 1))
-            if col == origin.col && row == origin.row {
+            if row < 0 {
+                return Position (col: 0, row: 0)
+            }
+            // While the drag stays within half a cell of the handle's visual
+            // boundary on its starting row, keep the exact logical origin so
+            // picking up a handle at a right edge or BiDi run boundary never jumps.
+            let visualBoundary = terminalCellIndex (offset: point.x, cellSize: cellDimension.width,
+                                                    minIndex: 0, maxIndex: terminal.cols)
+            if visualBoundary == panSelectionHandleVisualOriginCol && row == origin.row {
                 return origin
             }
-            if row >= 0 && col == terminal.cols {
-                let candidate = Position (col: terminal.cols, row: row)
-                if let pivot = selection.pivot, Position.compare (candidate, pivot) == .after {
-                    let displayBuffer = terminal.displayBuffer
-                    let hasBidi = row < displayBuffer.lines.count &&
-                        TerminalBidi.layout(row: row, buffer: displayBuffer,
-                                            cols: terminal.cols, terminal: terminal,
-                                            font: fontSet.normal,
-                                            hostPolicy: bidiHostPolicy) != nil
-                    if !hasBidi {
-                        return candidate
-                    }
-                }
+            let layout = bidiLayoutLocked (row: row, terminal: terminal)
+            let barX = point.x - cellDimension.width * 0.5
+            let logicalCol = SelectionService.selectionBoundaryColumn (
+                atVisualX: barX, cellWidth: cellDimension.width,
+                cols: terminal.cols, rowLayout: layout)
+            let candidate = Position (col: logicalCol, row: row)
+            if logicalCol == terminal.cols,
+               let pivot = selection.pivot,
+               Position.compare (candidate, pivot) != .after {
+                return Position (col: max (0, terminal.cols - 1), row: row)
             }
-            return calculateTapHitLocked (point: point).grid
+            return candidate
         }
     }
 
@@ -1711,22 +1764,30 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             let touchDown = (gestureRecognizer as? TerminalSelectionPanGestureRecognizer)?.touchDownLocation
                 ?? gestureRecognizer.location (in: self)
             let cellSize = CGSize (width: cellDimension.width, height: cellDimension.height)
-            let (selectionWasActive, pickedHandle) = withTerminal { _ -> (Bool, Bool) in
+            let (selectionWasActive, pickedHandle) = withTerminal { terminal -> (Bool, Bool) in
                 guard selection.active else {
                     return (false, false)
                 }
+                let visualCols = selectionHandleVisualColumnsLocked (terminal: terminal)
+                let visibleRows = visibleSelectionRowsLocked (terminal: terminal)
                 guard let handle = SelectionService.selectionHandle (
                     at: touchDown, start: selection.start, end: selection.end,
-                    cellSize: cellSize) else {
+                    cellSize: cellSize,
+                    startVisualCol: visualCols.start,
+                    endVisualCol: visualCols.end,
+                    visibleRows: visibleRows) else {
                     return (true, false)
                 }
+                let handleVisualCol = handle == .start ? visualCols.start : visualCols.end
                 let anchor = SelectionService.selectionHandleAnchor (
-                    handle, start: selection.start, end: selection.end, cellSize: cellSize)
+                    handle, start: selection.start, end: selection.end,
+                    cellSize: cellSize, visualCol: handleVisualCol)
                 panSelectionHandleOffset = CGPoint (x: touchDown.x - anchor.x, y: touchDown.y - anchor.y)
                 let ordered = Position.compare (selection.start, selection.end) == .after
                     ? (first: selection.end, last: selection.start)
                     : (first: selection.start, last: selection.end)
                 panSelectionHandleOrigin = handle == .start ? ordered.first : ordered.last
+                panSelectionHandleVisualOriginCol = handleVisualCol
                 // The handle that was not picked up stays where it is.
                 selection.pivot = handle == .start ? ordered.last : ordered.first
                 return (true, true)
@@ -1848,14 +1909,19 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     func shouldTrackSelectionPanTouch (at point: CGPoint) -> Bool {
         guard terminal != nil else { return false }
         let cellSize = CGSize (width: cellDimension.width, height: cellDimension.height)
-        return withTerminal { _ in
+        return withTerminal { terminal in
             guard selection.active else {
                 // Keep the non-selection pan path working when no selection is active.
                 return true
             }
+            let visualCols = selectionHandleVisualColumnsLocked (terminal: terminal)
+            let visibleRows = visibleSelectionRowsLocked (terminal: terminal)
             return SelectionService.selectionHandle (
                 at: point, start: selection.start, end: selection.end,
-                cellSize: cellSize) != nil
+                cellSize: cellSize,
+                startVisualCol: visualCols.start,
+                endVisualCol: visualCols.end,
+                visibleRows: visibleRows) != nil
         }
     }
 

@@ -45,6 +45,10 @@ final class BidiCacheTests: TerminalDelegate {
             guard a.baseDirection == b.baseDirection,
                   a.logicalToVisualCol == b.logicalToVisualCol,
                   a.visualToLogicalCol == b.visualToLogicalCol,
+                  a.logicalIsRTL == b.logicalIsRTL,
+                  a.visualIsRTL == b.visualIsRTL,
+                  a.visualCellOrigin == b.visualCellOrigin,
+                  a.visualCellWidth == b.visualCellWidth,
                   a.visualCells.count == b.visualCells.count else {
                 return false
             }
