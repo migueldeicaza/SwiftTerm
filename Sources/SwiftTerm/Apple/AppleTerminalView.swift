@@ -3738,7 +3738,7 @@ extension CoreGraphicsPaintHost {
         guard let viewState = captureFrameViewState() else { return }
         let kittyCellWidth = cellDimension.width
         let kittyCellHeight = cellDimension.height
-        let kittyImageScale = getImageScale()
+        let kittyProtocolScale = backingScaleFactor()
         withSnapshotForDrawing(viewState: viewState) { snapshot, renderContext in
         let yOffset = renderContext.baselineOffset
         #if os(macOS)
@@ -3837,7 +3837,7 @@ extension CoreGraphicsPaintHost {
             lineOrigin: CGPoint,
             layer: KittyGraphicsRenderLayer
         ) {
-            let offsetScale = kittyImageScale
+            let offsetScale = kittyProtocolScale
             let lineRect = CGRect(
                 x: 0, y: lineOrigin.y,
                 width: CGFloat(snapshot.cols) * kittyCellWidth,
@@ -3854,12 +3854,18 @@ extension CoreGraphicsPaintHost {
                       let image = kittyRenderImage(placement) else { continue }
                 let offsetX = CGFloat(placement.pixelOffsetX) / offsetScale
                 let offsetY = CGFloat(placement.pixelOffsetY) / offsetScale
-                let rowsBelow = rowEnd - 1 - screenRow
+                let destWidth = placement.pixelWidth > 0
+                    ? CGFloat(placement.pixelWidth) / offsetScale
+                    : max(0, CGFloat(geometry.columns) * kittyCellWidth - offsetX)
+                let destHeight = placement.pixelHeight > 0
+                    ? CGFloat(placement.pixelHeight) / offsetScale
+                    : max(0, CGFloat(geometry.rows) * kittyCellHeight - offsetY)
+                let placementTopY = lineOrigin.y + CGFloat(screenRow - geometry.row + 1) * kittyCellHeight
                 let rect = CGRect(
                     x: CGFloat(geometry.column) * kittyCellWidth + offsetX,
-                    y: lineOrigin.y - CGFloat(rowsBelow) * kittyCellHeight,
-                    width: max(0, CGFloat(geometry.columns) * kittyCellWidth - offsetX),
-                    height: max(0, CGFloat(geometry.rows) * kittyCellHeight - offsetY))
+                    y: placementTopY - offsetY - destHeight,
+                    width: destWidth,
+                    height: destHeight)
                 guard rect.origin.x.isFinite, rect.origin.y.isFinite,
                       rect.width.isFinite, rect.height.isFinite,
                       rect.width > 0, rect.height > 0 else { continue }
@@ -4265,7 +4271,7 @@ extension CoreGraphicsPaintHost {
                         continue
                     }
 
-                    let offsetScale = getImageScale()
+                    let offsetScale = backingScaleFactor()
                     let offsetX = CGFloat(record.pixelOffsetX) / offsetScale
                     let offsetY = CGFloat(record.pixelOffsetY) / offsetScale
                     let placementOriginX = lineOrigin.x + CGFloat(placeholder.col - placeholder.placeholderCol) * cellDimension.width + offsetX

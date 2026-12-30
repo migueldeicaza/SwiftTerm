@@ -111,6 +111,10 @@ public struct KittyGraphicsRenderPlacement: Sendable, Hashable {
     public let pixelOffsetX: Int
     /// The vertical offset in protocol pixels.
     public let pixelOffsetY: Int
+    /// Exact destination width in protocol pixels when columns were omitted, or `0` to fill `geometry.columns`.
+    public let pixelWidth: Int
+    /// Exact destination height in protocol pixels when rows were omitted, or `0` to fill `geometry.rows`.
+    public let pixelHeight: Int
     /// The protocol z-index.
     public let zIndex: Int32
     /// `true` when Unicode placeholder cells control the visible regions.
@@ -126,6 +130,8 @@ public struct KittyGraphicsRenderPlacement: Sendable, Hashable {
         geometry: KittyGraphicsCellGeometry,
         pixelOffsetX: Int,
         pixelOffsetY: Int,
+        pixelWidth: Int = 0,
+        pixelHeight: Int = 0,
         zIndex: Int32,
         isVirtual: Bool,
         insertionOrder: UInt64
@@ -137,6 +143,8 @@ public struct KittyGraphicsRenderPlacement: Sendable, Hashable {
         self.geometry = geometry
         self.pixelOffsetX = pixelOffsetX
         self.pixelOffsetY = pixelOffsetY
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
         self.zIndex = zIndex
         self.isVirtual = isVirtual
         self.insertionOrder = insertionOrder

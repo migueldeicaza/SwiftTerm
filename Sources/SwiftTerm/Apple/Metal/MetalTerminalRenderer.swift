@@ -2891,14 +2891,21 @@ final class MetalTerminalRenderer {
                       let texture = kittyTexture(
                         imageId: placement.imageId,
                         renderSnapshot: snapshot.kitty.renderSnapshot) else { continue }
-                let offsetX = CGFloat(placement.pixelOffsetX) / context.imageScale
-                let offsetY = CGFloat(placement.pixelOffsetY) / context.imageScale
-                let rowsBelow = rowEnd - 1 - screenRow
+                let protocolScale = context.renderingScale
+                let offsetX = CGFloat(placement.pixelOffsetX) / protocolScale
+                let offsetY = CGFloat(placement.pixelOffsetY) / protocolScale
+                let destWidth = placement.pixelWidth > 0
+                    ? CGFloat(placement.pixelWidth) / protocolScale
+                    : max(0, CGFloat(geometry.columns) * cellWidth - offsetX)
+                let destHeight = placement.pixelHeight > 0
+                    ? CGFloat(placement.pixelHeight) / protocolScale
+                    : max(0, CGFloat(geometry.rows) * cellHeight - offsetY)
+                let placementTopY = lineOrigin.y + CGFloat(screenRow - geometry.row + 1) * cellHeight
                 let rect = CGRect(
                     x: CGFloat(geometry.column) * cellWidth + offsetX,
-                    y: lineOrigin.y - CGFloat(rowsBelow) * cellHeight,
-                    width: max(0, CGFloat(geometry.columns) * cellWidth - offsetX),
-                    height: max(0, CGFloat(geometry.rows) * cellHeight - offsetY))
+                    y: placementTopY - offsetY - destHeight,
+                    width: destWidth,
+                    height: destHeight)
                 guard rect.origin.x.isFinite, rect.origin.y.isFinite,
                       rect.width.isFinite, rect.height.isFinite,
                       rect.width > 0, rect.height > 0 else { continue }
@@ -3009,7 +3016,7 @@ final class MetalTerminalRenderer {
                     continue
                 }
 
-                let offsetScale = context.imageScale
+                let offsetScale = context.renderingScale
                 let offsetX = CGFloat(record.pixelOffsetX) / offsetScale
                 let offsetY = CGFloat(record.pixelOffsetY) / offsetScale
                 let placementOriginX = lineOrigin.x + CGFloat(placeholder.col - placeholder.placeholderCol) * cellWidth + offsetX

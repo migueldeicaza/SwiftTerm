@@ -9281,6 +9281,7 @@ open class Terminal {
             refresh (startRow: 0, endRow: self.rows - 1)
         }
 
+        let previousPixelGeometry = pixelGeometry
         if let committedCellSize {
             pixelGeometry = TerminalPixelGeometry(
                 rows: newRows,
@@ -9293,6 +9294,11 @@ open class Terminal {
                 columns: newCols,
                 cellWidth: geometry.cellWidth,
                 cellHeight: geometry.cellHeight)
+        }
+        if let pixelGeometry,
+           previousPixelGeometry?.cellWidth != pixelGeometry.cellWidth ||
+           previousPixelGeometry?.cellHeight != pixelGeometry.cellHeight {
+            kittyPixelGeometryDidChange()
         }
         if inBandSizeReportsEnabled {
             reportInBandSizeIfAvailable()
@@ -9312,6 +9318,7 @@ open class Terminal {
         guard geometry != pixelGeometry else { return }
         endSynchronizedOutput()
         pixelGeometry = geometry
+        kittyPixelGeometryDidChange()
         if inBandSizeReportsEnabled {
             reportInBandSizeIfAvailable()
         }

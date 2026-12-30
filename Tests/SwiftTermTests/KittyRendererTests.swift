@@ -325,6 +325,7 @@ struct KittyRendererTests {
     @Test func nonVirtualKittyYOffsetShiftsTopRowDownByExactOffset() throws {
         let view = makeView()
         view.nativeBackgroundColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        view.feed(text: "\u{1b}[?25l")
         let yOffset = 7
         send(view, control: "a=T,f=32,s=1,v=1,i=1,c=2,r=2,Y=\(yOffset),C=1",
              payload: [255, 0, 0, 255])
@@ -357,6 +358,7 @@ struct KittyRendererTests {
     @Test func virtualKittyYOffsetShiftsTopRowDownByExactOffset() throws {
         let view = makeView()
         view.nativeBackgroundColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        view.feed(text: "\u{1b}[?25l")
         let yOffset = 7
         // Use a tall 1x8 source image so aspect-fit fills the full vertical height
         // of the 2x2 placement rect with no vertical letterboxing.
@@ -433,6 +435,33 @@ struct KittyRendererTests {
         let rPremul = Int(premulMetal.bytes[idx + 2])
         #expect(abs(rStraight - rPremul) <= 2)
         #expect(rStraight >= 110 && rStraight <= 145)
+    }
+
+    @Test func nativeSizeKittyPlacementDrawsExactPixelsWithoutStretchingToCells() throws {
+        let view = makeView()
+        view.nativeBackgroundColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        // Hide the cursor so the cell (0,0) caret border does not cover the top rows of the 6x6 image.
+        view.feed(text: "\u{1b}[?25l")
+        // Native 6x6 red image with neither c= nor r=. Cell size is much larger than 6x6 pixels,
+        // so without pixelWidth/pixelHeight it would stretch across the entire cell.
+        let red6x6: [UInt8] = Array(repeating: [UInt8(255), UInt8(0), UInt8(0), UInt8(255)], count: 36).flatMap { $0 }
+        send(view, control: "a=T,f=32,s=6,v=6,i=1,C=1", payload: red6x6)
+
+        let bitmap = try render(view)
+        let cgScale = CGFloat(bitmap.pixelsHigh) / view.bounds.height
+        let expectedPx = Int((6.0 / view.backingScaleFactor() * cgScale).rounded())
+        let cgTop = try #require(firstRedRow(in: bitmap, maxX: bitmap.pixelsWide))
+        let cgBottom = try #require(lastRedRow(in: bitmap, maxX: bitmap.pixelsWide))
+        #expect(cgTop == 0)
+        #expect((cgBottom - cgTop + 1) == expectedPx)
+
+        if let metal = try renderMetal(view) {
+            let expectedMetalPx = Int((6.0 / view.metalRenderingScaleFactor() * metal.scale).rounded())
+            let metalTop = try #require(firstRedRow(in: metal.bytes, width: metal.width, height: metal.height, maxX: metal.width))
+            let metalBottom = try #require(lastRedRow(in: metal.bytes, width: metal.width, height: metal.height, maxX: metal.width))
+            #expect(metalTop == 0)
+            #expect((metalBottom - metalTop + 1) == expectedMetalPx)
+        }
     }
 }
 #endif
