@@ -1413,6 +1413,18 @@ open class Terminal {
         normalBuffer.fillViewportRows()
         normalBuffer.setupTabStops(tabStopWidth: tabStopWidth)
     }
+
+    private func resetAltBuffer() {
+        #if SWIFTTERM_EMBEDDED
+        altBuffer.releaseEmbeddedReferences()
+        #endif
+        // The alt buffer should never have scrollback and starts with no
+        // allocated rows until `activateAltBuffer` fills the viewport.
+        altBuffer = Buffer(cols: cols, rows: rows, tabStopWidth: tabStopWidth,
+                           scrollback: nil, bidiState: currentBidiState,
+                           arena: cellArena)
+        altBuffer.terminal = self
+    }
     
     private func activateNormalBuffer(clearAlt: Bool) {
         if buffer === normalBuffer {
@@ -1509,12 +1521,17 @@ open class Terminal {
             clearRepeatGraphic()
             clearProgramStatus()
             resetMousePointerShapes()
-            resetNormalBuffer()
-            activateNormalBuffer(clearAlt: false)
-            // A full reset also clears the alternate screen, even when it is not
-            // active, so that a later switch to it shows a blank page.
+            // A full reset clears both screens — including the alternate screen
+            // when it is not active — and returns to the normal screen without
+            // copying cursor or pending-wrap state across buffers (unlike
+            // DECRST 47/1047/1049 in `activateNormalBuffer`).
             clearKittyImages(in: altBuffer, isAlternateBuffer: true)
-            altBuffer.clear ()
+            resetNormalBuffer()
+            resetAltBuffer()
+            _buffer = normalBuffer
+            kittyGraphicsState.activeIsAlternate = false
+            kittyGraphicsDidActivateScreen()
+            cursorStartsNewGrapheme = true
             resetSemanticPromptState(clearingScreenMarks: true)
         } else {
             normalBuffer.resize(newCols: cols, newRows: rows)
