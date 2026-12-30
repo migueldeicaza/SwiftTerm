@@ -7,6 +7,8 @@
 //  to hold different text.  The selection has to be translated to match.
 //
 
+// HeadlessTerminal is not available on these platforms.
+#if !os(iOS) && !os(Windows)
 import Foundation
 import XCTest
 
@@ -258,3 +260,4 @@ final class SelectionScrollTests: XCTestCase {
         XCTAssertEqual (selectedText (selection), "LINE_5")
     }
 }
+#endif

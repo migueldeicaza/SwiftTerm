@@ -3,8 +3,7 @@ import UIKit
 import Testing
 @testable import SwiftTerm
 
-/// Function keys that reach the legacy switch in `pressesBegan`: Option is held
-/// and `optionAsMetaKey` is off.
+/// Keys pressed with Option that reach the legacy switch in `pressesBegan`.
 @Suite(.serialized)
 @MainActor
 struct IOSFunctionKeyFallbackTests {
@@ -48,6 +47,28 @@ struct IOSFunctionKeyFallbackTests {
             super.init()
         }
         override var key: UIKey? { mockKey }
+    }
+
+    /// UIKit supplies U+0008 for Backspace, which is not the byte to send (#948).
+    @Test func metaBackspaceSendsDelete() {
+        func send(_ code: UIKeyboardHIDUsage, _ text: String, _ flags: UIKeyModifierFlags = .alternate,
+                  controlH: Bool = false, meta: Bool = false) -> String {
+            let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+            let capture = Capture()
+            view.terminalDelegate = capture
+            view.backspaceSendsControlH = controlH
+            view.metaModifier = meta
+            let press = MockPress(MockKey(code, text, flags))
+            view.pressesBegan([press], with: nil)
+            view.pressesEnded([press], with: nil)
+            return String(decoding: capture.sent, as: UTF8.self)
+        }
+        #expect(send(.keyboardDeleteOrBackspace, "\u{8}") == "\u{1b}\u{7f}")
+        #expect(send(.keyboardDeleteOrBackspace, "\u{8}", [], meta: true) == "\u{1b}\u{7f}")
+        #expect(send(.keyboardDeleteOrBackspace, "\u{8}", controlH: true) == "\u{1b}\u{8}")
+        #expect(send(.keyboardDeleteOrBackspace, "\u{8}", [.alternate, .control]) == "\u{1b}\u{8}")
+        #expect(send(.keyboardReturnOrEnter, "\r") == "\u{1b}\r")
+        #expect(send(.keyboardB, "b") == "\u{1b}b")
     }
 
     @Test func optionLeftAndRightMoveByWord() {
