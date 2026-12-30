@@ -250,8 +250,44 @@ private struct RetainedFontIdentity: Hashable {
 }
 
 private struct ScaledFontKey: Hashable {
-    let sourceFont: RetainedFontIdentity
+    let sourceFont: CoreTextFontIdentity
     let scale: CGFloat
+}
+
+/// Bounded cache of the fonts rescaled to the backing pixel size.
+///
+/// The key is the font's value, not its object: Core Text returns a new object
+/// for a substitute face with each line it lays out. Core Text equality covers
+/// size, matrix, variation and feature settings. Fonts that it treats as equal
+/// already share one raster token.
+final class ScaledFontCache {
+    let maxEntries: Int
+    private var fonts: [ScaledFontKey: CTFont] = [:]
+
+    init(maxEntries: Int = 1_024) {
+        precondition(maxEntries > 0)
+        self.maxEntries = maxEntries
+        fonts.reserveCapacity(min(maxEntries, 64))
+    }
+
+    var count: Int { fonts.count }
+
+    func scaled(_ font: CTFont, by scale: CGFloat) -> CTFont {
+        let key = ScaledFontKey(sourceFont: CoreTextFontIdentity(font), scale: scale)
+        if let cached = fonts[key] {
+            return cached
+        }
+        let scaled = CTFontCreateCopyWithAttributes(font, CTFontGetSize(font) * scale, nil, nil)
+        if fonts.count >= maxEntries {
+            fonts.removeAll(keepingCapacity: true)
+        }
+        fonts[key] = scaled
+        return scaled
+    }
+
+    func removeAll() {
+        fonts.removeAll(keepingCapacity: true)
+    }
 }
 
 struct GlyphEntry {
@@ -1118,7 +1154,7 @@ final class MetalTerminalRenderer {
     private var profileFirstFullGlyphByRaster: [GlyphKey: ProfileFullGlyphKey] = [:]
     private var nextProfileFullFontToken: UInt32 = 1
     private var metricsCacheGeneration: UInt64 = 1
-    private var scaledFontCache: [ScaledFontKey: CTFont] = [:]
+    private let scaledFontCache = ScaledFontCache()
     private var customGlyphCache: [CustomGlyphKey: CustomGlyphEntry] = [:]
     private let imageTextureCache = NSMapTable<AnyObject, MTLTexture>(keyOptions: .weakMemory, valueOptions: .strongMemory)
     private var kittyTextureCache: [UInt32: (signature: KittyImageSignature, texture: MTLTexture)] = [:]
@@ -1251,6 +1287,9 @@ final class MetalTerminalRenderer {
 
     /// The last frame's rows built from plain cells without shaping.
     var debugPlainRowCount: Int { debugRowsPlain }
+
+    /// Entries of the scaled-font cache.
+    var debugScaledFontCount: Int { scaledFontCache.count }
 #endif
 #if DEBUG
     private var imageTextureFailures: Set<ObjectIdentifier> = []
@@ -3432,13 +3471,7 @@ final class MetalTerminalRenderer {
     }
 
     private func scaledFontFor(font: CTFont, scale: CGFloat) -> CTFont {
-        let key = ScaledFontKey(sourceFont: RetainedFontIdentity(font), scale: scale)
-        if let cached = scaledFontCache[key] {
-            return cached
-        }
-        let scaled = CTFontCreateCopyWithAttributes(font, CTFontGetSize(font) * scale, nil, nil)
-        scaledFontCache[key] = scaled
-        return scaled
+        scaledFontCache.scaled(font, by: scale)
     }
 
     private func alignToPixel(_ value: CGFloat, scale: CGFloat, rule: FloatingPointRoundingRule) -> CGFloat {
