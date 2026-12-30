@@ -330,6 +330,17 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
      * international input using the option key is not easy to enter.
      */
     public var optionAsMetaKey = true
+
+    /// When `optionAsMetaKey` is `false`, Option goes to the OS so the keyboard
+    /// layout can compose the character it puts behind the key. The layout
+    /// composes nothing for the keys that carry no text: the arrows, Home, End,
+    /// Page Up/Down, Insert, Delete, the function keys, the keypad, Escape,
+    /// Enter, Tab and Backspace. Set this to `true` and Option stays Meta on
+    /// those keys of a hardware keyboard while the layout keeps the rest.
+    ///
+    /// It has no effect while `optionAsMetaKey` is `true`, which already makes
+    /// Option Meta on every key. The macOS view has the same property.
+    public var optionAsMetaKeyForFunctionalKeys = false
     
     /**
      * If set to true, this will call the TerminalViewDelegate's rangeChanged method
@@ -3356,6 +3367,20 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         return modifiers
     }
 
+    /// Whether Option acts as Meta for this key: on every key when
+    /// `optionAsMetaKey` is on, and on the keys the layout composes nothing for
+    /// when `optionAsMetaKeyForFunctionalKeys` is on. While the input method
+    /// holds marked text, every key belongs to it.
+    private func optionIsMeta(for keyCode: UIKeyboardHIDUsage) -> Bool {
+        if optionAsMetaKey {
+            return true
+        }
+        guard optionAsMetaKeyForFunctionalKeys, !kittyIsComposing else {
+            return false
+        }
+        return kittyFunctionalKey(for: keyCode) != nil || kittyReturnOrBackspaceKey(for: keyCode) != nil
+    }
+
     private func kittyFunctionalKey(for keyCode: UIKeyboardHIDUsage) -> KittyFunctionalKey? {
         switch keyCode {
         case .keyboardCapsLock, .keyboardLockingCapsLock:
@@ -3608,7 +3633,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
     private func kittyKeyEvent(from key: UIKey, eventType: KittyKeyboardEventType, text: String? = nil) -> KittyKeyEvent? {
         if let functionKey = kittyFunctionalKey(for: key.keyCode) ?? kittyReturnOrBackspaceKey(for: key.keyCode) {
-            let includeOption = optionAsMetaKey || functionKey == .leftAlt || functionKey == .rightAlt
+            let includeOption = optionIsMeta(for: key.keyCode) || functionKey == .leftAlt || functionKey == .rightAlt
             let modifiers = kittyModifiers(from: key, includeOption: includeOption)
             return KittyKeyEvent(key: .functional(functionKey),
                                  modifiers: modifiers,
@@ -3669,7 +3694,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             resetInputBuffer()
             var modifiers: KittyKeyboardModifiers = []
             if let pendingEvent, pendingEvent.key.keyCode == .keyboardReturnOrEnter {
-                modifiers = kittyModifiers(from: pendingEvent.key, includeOption: optionAsMetaKey)
+                modifiers = kittyModifiers(from: pendingEvent.key, includeOption: optionIsMeta(for: pendingEvent.key.keyCode))
             }
             if controlActive { modifiers.insert(.ctrl) }
             if metaActive { modifiers.insert(.alt) }
@@ -3757,7 +3782,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         pendingKittyKeyEvent = nil
         var modifiers: KittyKeyboardModifiers = []
         if let pendingEvent, pendingEvent.key.keyCode == .keyboardDeleteOrBackspace {
-            modifiers = kittyModifiers(from: pendingEvent.key, includeOption: optionAsMetaKey)
+            modifiers = kittyModifiers(from: pendingEvent.key, includeOption: optionIsMeta(for: pendingEvent.key.keyCode))
         }
         if controlActive { modifiers.insert(.ctrl) }
         if metaActive { modifiers.insert(.alt) }
@@ -4133,10 +4158,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             }
             if kittyFlags.isEmpty,
                !key.modifierFlags.contains(.command),
-               (!key.modifierFlags.contains(.alternate) || optionAsMetaKey),
+               (!key.modifierFlags.contains(.alternate) || optionIsMeta(for: key.keyCode)),
                let functionKey = kittyFunctionalKey(for: key.keyCode),
                !isKittyModifierKey(functionKey) {
-                let modifiers = kittyModifiers(from: key, includeOption: optionAsMetaKey)
+                let modifiers = kittyModifiers(from: key, includeOption: optionIsMeta(for: key.keyCode))
                 let isUnmodifiedPageKey = IOSKittyInputPolicy.shouldScrollPageLocally(
                     key: functionKey,
                     modifiers: modifiers,
@@ -4170,6 +4195,42 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 }
                 continue
             }
+            // Option+Enter and Option+Backspace when only the functional keys
+            // take Option as Meta. With `optionAsMetaKey` on, the switch below
+            // handles them.
+            if kittyFlags.isEmpty,
+               !optionAsMetaKey,
+               key.modifierFlags.contains(.alternate),
+               !key.modifierFlags.contains(.command),
+               optionIsMeta(for: key.keyCode),
+               let specialKey = kittyReturnOrBackspaceKey(for: key.keyCode) {
+                var modifiers = kittyModifiers(from: key, includeOption: true)
+                if terminalAccessory?.controlModifier ?? controlModifier {
+                    modifiers.insert(.ctrl)
+                    terminalAccessory?.controlModifier = false
+                    controlModifier = false
+                }
+                metaModifier = false
+                resetInputBuffer()
+                let pressEvent = KittyKeyEvent(key: .functional(specialKey),
+                                               modifiers: modifiers,
+                                               eventType: .press,
+                                               text: nil,
+                                               shiftedKey: nil,
+                                               baseLayoutKey: nil,
+                                               composing: kittyIsComposing)
+                if sendKittyEvent(pressEvent) {
+                    didHandleEvent = true
+                    startKeyRepeat(for: key.keyCode) { view in
+                        let repeatEvent = IOSKittyInputPolicy.repeatEvent(
+                            from: pressEvent,
+                            eventType: .repeatPress,
+                            composing: view.kittyIsComposing)
+                        _ = view.sendKittyEvent(repeatEvent)
+                    }
+                }
+                continue
+            }
             if !kittyFlags.isEmpty {
                 if key.modifierFlags.contains([.alternate, .command]) && key.charactersIgnoringModifiers == "o" {
                     optionAsMetaKey.toggle()
@@ -4182,7 +4243,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                     if isModifierKey && !kittyFlags.contains(.reportAllKeys) {
                         continue
                     }
-                    let includeOption = optionAsMetaKey || functionKey == .leftAlt || functionKey == .rightAlt
+                    let includeOption = optionIsMeta(for: key.keyCode) || functionKey == .leftAlt || functionKey == .rightAlt
                     let modifiers = kittyModifiers(from: key, includeOption: includeOption)
                     if IOSKittyInputPolicy.shouldScrollPageLocally(
                         key: functionKey,
@@ -4222,7 +4283,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                     continue
                 }
                 if let specialKey = kittyReturnOrBackspaceKey(for: key.keyCode) {
-                    var modifiers = kittyModifiers(from: key, includeOption: optionAsMetaKey)
+                    var modifiers = kittyModifiers(from: key, includeOption: optionIsMeta(for: key.keyCode))
                     let controlActive = terminalAccessory?.controlModifier ?? controlModifier
                     let metaActive = metaModifier
                     if controlActive { modifiers.insert(.ctrl) }
