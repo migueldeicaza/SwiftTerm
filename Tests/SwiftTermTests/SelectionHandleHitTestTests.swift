@@ -240,5 +240,35 @@ struct SelectionHandleHitTestTests {
             atVisualX: CGFloat(hanOrigin) * w + 16, cellWidth: w, cols: 10, rowLayout: layout)
         #expect(Set([leftHalf, rightHalf]) == Set([3, 5]))
     }
+
+    @Test func offScreenHandlesAreIgnoredWhenVisibleRowsAreProvided() {
+        let visibleRows = 5..<15
+
+        // End row 4 is immediately above the viewport; its 12 pt knob + 24 pt reach
+        // would extend into row 5 if not filtered by visibleRows.
+        let aboveStart = Position(col: 4, row: 2), aboveEnd = Position(col: 10, row: 4)
+        let topOfViewport = CGPoint(x: 10 * cell.width, y: 5 * cell.height + 4)
+        #expect(SelectionService.selectionHandle(
+            at: topOfViewport, start: aboveStart, end: aboveEnd, cellSize: cell) == .end)
+        #expect(SelectionService.selectionHandle(
+            at: topOfViewport, start: aboveStart, end: aboveEnd, cellSize: cell,
+            visibleRows: visibleRows) == nil)
+
+        // Start row 15 is immediately below the viewport; touching row 14 near it is ignored.
+        let belowStart = Position(col: 4, row: 15), belowEnd = Position(col: 10, row: 16)
+        let bottomOfViewport = CGPoint(x: 4 * cell.width, y: 14 * cell.height + cell.height - 4)
+        #expect(SelectionService.selectionHandle(
+            at: bottomOfViewport, start: belowStart, end: belowEnd, cellSize: cell) == .start)
+        #expect(SelectionService.selectionHandle(
+            at: bottomOfViewport, start: belowStart, end: belowEnd, cellSize: cell,
+            visibleRows: visibleRows) == nil)
+
+        // When only the end handle is visible, touching it still picks .end.
+        let spanningStart = Position(col: 4, row: 2), spanningEnd = Position(col: 10, row: 6)
+        let onVisibleEnd = CGPoint(x: 10 * cell.width, y: 6.5 * cell.height)
+        #expect(SelectionService.selectionHandle(
+            at: onVisibleEnd, start: spanningStart, end: spanningEnd, cellSize: cell,
+            visibleRows: visibleRows) == .end)
+    }
 }
 #endif

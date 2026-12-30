@@ -185,10 +185,13 @@ extension SelectionService {
     ///     to the normalized start's logical column).
     ///   - endVisualCol: visual column boundary for the end handle (defaults to
     ///     the normalized end's logical column).
+    ///   - visibleRows: when provided, handles whose row lies outside this range
+    ///     (and are therefore not drawn) are ignored.
     static func selectionHandle (at point: CGPoint, start: Position, end: Position,
                                  cellSize: CGSize,
                                  startVisualCol: Int? = nil,
                                  endVisualCol: Int? = nil,
+                                 visibleRows: Range<Int>? = nil,
                                  knobSize: CGFloat = selectionHandleKnobSize,
                                  reach: CGFloat = selectionHandleReach) -> SelectionHandle?
     {
@@ -205,8 +208,14 @@ extension SelectionService {
             return (dx * dx + dy * dy).squareRoot ()
         }
 
-        let toStart = distance (col: startVisualCol ?? first.col, row: first.row, knobAbove: true)
-        let toEnd = distance (col: endVisualCol ?? last.col, row: last.row, knobAbove: false)
+        let startVisible = visibleRows?.contains (first.row) ?? true
+        let endVisible = visibleRows?.contains (last.row) ?? true
+        let toStart = startVisible
+            ? distance (col: startVisualCol ?? first.col, row: first.row, knobAbove: true)
+            : .greatestFiniteMagnitude
+        let toEnd = endVisible
+            ? distance (col: endVisualCol ?? last.col, row: last.row, knobAbove: false)
+            : .greatestFiniteMagnitude
         guard min (toStart, toEnd) <= reach else {
             return nil
         }

@@ -442,5 +442,38 @@ struct IOSSelectionHandleDragTests {
         view.withTerminal { _ in view.selection.selectNone() }
         #expect(view.shouldTrackSelectionPanTouch(at: away))
     }
+
+    @Test func offScreenSelectionHandleIsNotPickedUpByTouchOrPan() {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
+        let rows = view.withTerminal { $0.rows }
+        for i in 0..<(rows + 6) {
+            view.feed(text: "line \(i) alpha beta gamma\r\n")
+        }
+        let yDisp = view.withTerminal { $0.displayBuffer.yDisp }
+        #expect(yDisp >= 2)
+
+        // Select text ending on the row immediately above the visible viewport.
+        let offScreenStart = Position(col: 2, row: yDisp - 2)
+        let offScreenEnd = Position(col: 10, row: yDisp - 1)
+        view.withTerminal { _ in
+            view.selection.setSelection(start: offScreenStart, end: offScreenEnd)
+        }
+
+        let cell = view.cellDimension
+        // Touch inside the top visible row directly below the off-screen end handle
+        // (well within the 12 pt knob + 24 pt reach).
+        let touchInVisibleTopRow = CGPoint(x: 10 * cell.width, y: CGFloat(yDisp) * cell.height + 4)
+        #expect(!view.shouldTrackSelectionPanTouch(at: touchInVisibleTopRow))
+
+        let pan = Pan()
+        view.addGestureRecognizer(pan)
+        drag(view, pan, from: touchInVisibleTopRow, by: CGSize(width: 4 * cell.width, height: cell.height))
+        pan.testState = .ended
+        view.panSelectionHandler(pan)
+
+        #expect(!view.panDragsSelectionHandle)
+        #expect(ends(view).start == offScreenStart)
+        #expect(ends(view).end == offScreenEnd)
+    }
 }
 #endif

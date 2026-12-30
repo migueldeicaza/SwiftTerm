@@ -1694,6 +1694,13 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                                     hostPolicy: bidiHostPolicy)
     }
 
+    func visibleSelectionRowsLocked (terminal: Terminal) -> Range<Int> {
+        terminal.terminalLock.preconditionLocked()
+        let buffer = terminal.displayBuffer
+        let visibleCount = max (0, min (buffer.rows, buffer.lines.count - buffer.yDisp))
+        return buffer.yDisp..<(buffer.yDisp + visibleCount)
+    }
+
     func selectionHandleVisualColumnsLocked (terminal: Terminal) -> (start: Int, end: Int) {
         terminal.terminalLock.preconditionLocked()
         let (first, last) = Position.compare (selection.start, selection.end) == .after
@@ -1762,11 +1769,13 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                     return (false, false)
                 }
                 let visualCols = selectionHandleVisualColumnsLocked (terminal: terminal)
+                let visibleRows = visibleSelectionRowsLocked (terminal: terminal)
                 guard let handle = SelectionService.selectionHandle (
                     at: touchDown, start: selection.start, end: selection.end,
                     cellSize: cellSize,
                     startVisualCol: visualCols.start,
-                    endVisualCol: visualCols.end) else {
+                    endVisualCol: visualCols.end,
+                    visibleRows: visibleRows) else {
                     return (true, false)
                 }
                 let handleVisualCol = handle == .start ? visualCols.start : visualCols.end
@@ -1906,11 +1915,13 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 return true
             }
             let visualCols = selectionHandleVisualColumnsLocked (terminal: terminal)
+            let visibleRows = visibleSelectionRowsLocked (terminal: terminal)
             return SelectionService.selectionHandle (
                 at: point, start: selection.start, end: selection.end,
                 cellSize: cellSize,
                 startVisualCol: visualCols.start,
-                endVisualCol: visualCols.end) != nil
+                endVisualCol: visualCols.end,
+                visibleRows: visibleRows) != nil
         }
     }
 
