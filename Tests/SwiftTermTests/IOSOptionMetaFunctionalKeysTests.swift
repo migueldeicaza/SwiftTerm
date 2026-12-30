@@ -86,10 +86,22 @@ struct IOSOptionMetaFunctionalKeysTests {
         #expect(send(.keyboardF5) == "\u{1b}[15;3~")
         #expect(send(.keyboardF12) == "\u{1b}[24;3~")
         #expect(send(.keyboardF5, "", [.alternate, .shift]) == "\u{1b}[15;4~")
-        #expect(send(.keyboardLeftArrow) == "\u{1b}[1;3D")
         #expect(send(.keyboardPageUp) == "\u{1b}[5;3~")
         #expect(send(.keyboardInsert) == "\u{1b}[2;3~")
         #expect(!send(.keyboardF13).isEmpty)
+    }
+
+    @Test func optionArrowsKeepTheirLegacyBindings() {
+        for functionalMeta in [false, true] {
+            #expect(send(.keyboardLeftArrow, functionalMeta: functionalMeta) == "\u{1b}b")
+            #expect(send(.keyboardRightArrow, functionalMeta: functionalMeta) == "\u{1b}f")
+            #expect(send(.keyboardUpArrow, functionalMeta: functionalMeta) == "\u{1b}[A")
+            #expect(send(.keyboardDownArrow, functionalMeta: functionalMeta) == "\u{1b}[B")
+        }
+        // More modifiers, the kitty protocol and `optionAsMetaKey` report Option.
+        #expect(send(.keyboardLeftArrow, "", [.alternate, .shift]) == "\u{1b}[1;4D")
+        #expect(send(.keyboardLeftArrow, kittyFlags: 1) == "\u{1b}[1;3D")
+        #expect(send(.keyboardLeftArrow, optionAsMeta: true) == "\u{1b}[1;3D")
     }
 
     @Test func textlessKeysGetTheMetaPrefix() {

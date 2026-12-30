@@ -338,6 +338,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// Enter, Tab and Backspace. Set this to `true` and Option stays Meta on
     /// those keys of a hardware keyboard while the layout keeps the rest.
     ///
+    /// Without the kitty keyboard protocol, Option+Left and Option+Right still
+    /// send the Emacs word movement (`ESC b` and `ESC f`), and Option+Enter
+    /// sends `ESC CR` whatever the value of `returnByteSequence`.
+    ///
     /// It has no effect while `optionAsMetaKey` is `true`, which already makes
     /// Option Meta on every key. The macOS view has the same property.
     public var optionAsMetaKeyForFunctionalKeys = false
@@ -3381,6 +3385,23 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         return kittyFunctionalKey(for: keyCode) != nil || kittyReturnOrBackspaceKey(for: keyCode) != nil
     }
 
+    /// Whether this is an arrow with Option as its only modifier, while Option
+    /// is not Meta on every key. As on macOS, these keep their legacy bindings
+    /// (word movement for Left and Right) whatever the value of
+    /// `optionAsMetaKeyForFunctionalKeys`.
+    private func usesLegacyOptionArrow(_ key: UIKey) -> Bool {
+        guard !optionAsMetaKey,
+              key.modifierFlags.intersection([.shift, .control, .alternate, .command]) == .alternate else {
+            return false
+        }
+        switch key.keyCode {
+        case .keyboardLeftArrow, .keyboardRightArrow, .keyboardUpArrow, .keyboardDownArrow:
+            return true
+        default:
+            return false
+        }
+    }
+
     private func kittyFunctionalKey(for keyCode: UIKeyboardHIDUsage) -> KittyFunctionalKey? {
         switch keyCode {
         case .keyboardCapsLock, .keyboardLockingCapsLock:
@@ -4159,6 +4180,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             if kittyFlags.isEmpty,
                !key.modifierFlags.contains(.command),
                (!key.modifierFlags.contains(.alternate) || optionIsMeta(for: key.keyCode)),
+               !usesLegacyOptionArrow(key),
                let functionKey = kittyFunctionalKey(for: key.keyCode),
                !isKittyModifierKey(functionKey) {
                 let modifiers = kittyModifiers(from: key, includeOption: optionIsMeta(for: key.keyCode))
