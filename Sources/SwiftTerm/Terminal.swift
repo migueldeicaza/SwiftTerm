@@ -8822,7 +8822,6 @@ open class Terminal {
                          lines: borrowing CircularBufferLineList,
                          wrapCause: BufferLine.WrapCause)
     {
-        buffer.ensureScrollbackCapacity(additionalLines: 1)
         let isWrapped = wrapCause != .none
         // The steady-state normal-screen case only rotates one full scrollback
         // ring and clears the recycled row. Keep it out of the general region
@@ -8834,6 +8833,7 @@ open class Terminal {
            buffer.scrollTop == 0,
            buffer.scrollBottom == _rows - 1,
            lines.isFull,
+           buffer.scrollback != -1,
            buffer.yBase + buffer.scrollBottom == lines.count - 1,
            activeSelectionCount == 0,
            !hasKittyPlacements,
@@ -8948,6 +8948,7 @@ open class Terminal {
             // A partial region at the top of the normal buffer moves its first
             // row into scrollback. Keep the splice path for that case.
             // Determine whether the buffer is going to be trimmed after insertion.
+            buffer.ensureScrollbackCapacity(additionalLines: 1)
             let willBufferBeTrimmed = lines.isFull
 
             // Insert the line using the fastest method

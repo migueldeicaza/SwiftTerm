@@ -148,7 +148,7 @@ public class HeadlessTerminal : TerminalDelegate, LocalProcessDelegate {
     }
 
     /// Changes scrollback size for the underlying terminal at runtime.
-    /// - Parameter newScrollback: The new scrollback size in lines. Pass `nil` to disable scrollback.
+    /// - Parameter newScrollback: History limit in lines. Pass `-1` for unlimited history or `nil` to disable scrollback.
     public func changeScrollback (_ newScrollback: Int?)
     {
         if terminal.terminalLock.isLockedByCurrentThread {

@@ -875,7 +875,7 @@ public final class Buffer {
         self.scrollback = scrollback
         self.defaultBidiState = bidiState
         
-        let len = hasScrollback ? max(0, scrollback ?? 0) + rows : rows
+        let len = rows + max(0, scrollback ?? 0)
         _lines = CircularBufferLineList (maxLength: len)
         // Must precede setupLinesCallbacks: attaching a line stamps `selfRef`.
         selfRef = BufferRef (self)
@@ -908,12 +908,7 @@ public final class Buffer {
             // Preserve existing history and leave room for a taller viewport.
             return max(lines.maxLength, lines.count + max(0, rows - self.rows))
         }
-        if hasScrollback {
-            let correct = rows + (scrollback ?? 0)
-            return correct > Int32.max ? Int (Int32.max) : correct
-        } else {
-            return rows
-        }
+        return min(Int(Int32.max), rows + max(0, scrollback ?? 0))
     }
     
     /// Negative one selects unbounded history; allocate slots only as output grows.
