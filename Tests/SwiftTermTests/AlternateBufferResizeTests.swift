@@ -34,6 +34,9 @@ struct AlternateBufferResizeTests {
         terminal.feed(text: "\u{1b}[?1049l")
         terminal.resize(cols: 35, rows: 7)
         terminal.feed(text: "\u{1b}[?1049h" + String(repeating: "\n", count: 10))
+        // Without the ring-length fix, the line feeds above scroll into spare
+        // ring slots and yBase is 4 here.
+        #expect(terminal.buffer.yBase == 0)
         terminal.feed(text: "\u{1b}[H")
         terminal.resize(cols: 68, rows: 33)
         terminal.feed(text: "\u{1b}[30H")
@@ -46,8 +49,9 @@ struct AlternateBufferResizeTests {
         }
 
         terminal.resize(cols: 104, rows: 47)
-        // Without the fix this print fails the precondition in
-        // CellStoragePage.setPackedAsciiRun.
+        // This print must not trap. It failed the precondition in
+        // CellStoragePage.setPackedAsciiRun when the alternate screen had
+        // scrollback and resize did not widen the rows past `lines.count`.
         terminal.feed(text: "\u{1b}[46H" + String(repeating: "a", count: 104))
 
         let current = terminal.buffer
