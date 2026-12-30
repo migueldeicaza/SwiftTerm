@@ -411,8 +411,7 @@ struct KittyRendererTests {
         func makeViewWithImage(_ cgImage: CGImage) -> TerminalView {
             let view = makeView()
             view.nativeBackgroundColor = NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1)
-            let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: 8, height: 8))
-            let attached = TerminalView.AppleImage(image: nsImage, width: 8, height: 8, onCol: 0)
+            let attached = TerminalView.AppleImage(image: cgImage, size: CGSize(width: 8, height: 8), onCol: 0)
             view.terminal.buffer.attachImage(attached, toLineAt: view.terminal.buffer.yBase)
             return view
         }

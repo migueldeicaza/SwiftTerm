@@ -1,4 +1,5 @@
 #if os(macOS)
+import AppKit
 import CoreGraphics
 import Testing
 @testable import SwiftTerm
@@ -106,6 +107,195 @@ struct SixelRenderingTests {
         host.terminal.feed(text: "\u{1b}Pq" + payload + "\u{1b}\\OK")
         #expect(host.images.isEmpty)
         #expect(host.terminal.getCursorLocation().x == 2)
+    }
+
+    private func makeRGBAImage(width: Int, height: Int, pixel: (_ x: Int, _ y: Int) -> (UInt8, UInt8, UInt8, UInt8)) throws -> CGImage {
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let (r, g, b, a) = pixel(x, y)
+                let i = (y * width + x) * 4
+                bytes[i] = r
+                bytes[i + 1] = g
+                bytes[i + 2] = b
+                bytes[i + 3] = a
+            }
+        }
+        let provider = try #require(CGDataProvider(data: Data(bytes) as CFData))
+        return try #require(CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent))
+    }
+
+    private func readRGBA(_ image: CGImage) throws -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: image.width * image.height * 4)
+        let ctx = try #require(CGContext(
+            data: &bytes,
+            width: image.width,
+            height: image.height,
+            bitsPerComponent: 8,
+            bytesPerRow: image.width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return bytes
+    }
+
+    @Test func retinaStripePreservesBackingPixelsAndBitmapDerivedSize() throws {
+        // 20x12 alternating red/blue vertical 1px columns rendered at 2x into a 10x6 pt stripe.
+        let source = try makeRGBAImage(width: 20, height: 12) { x, _ in
+            x.isMultiple(of: 2) ? (255, 0, 0, 255) : (0, 0, 255, 255)
+        }
+        let stripe = try #require(ImageStripes.draw(
+            source,
+            boxWidth: 10,
+            imageRect: CGRect(x: 0, y: 0, width: 10, height: 6),
+            rowTop: 0,
+            stripeHeight: 6,
+            scale: 2))
+        #expect(stripe.width == 20)
+        #expect(stripe.height == 12)
+        let displaySize = CGSize(width: CGFloat(stripe.width) / 2, height: CGFloat(stripe.height) / 2)
+        #expect(displaySize == CGSize(width: 10, height: 6))
+
+        let pixels = try readRGBA(stripe)
+        // Column 0 should stay crisp red and column 1 crisp blue (not blurred together at 1x).
+        #expect(pixels[0] > 230 && pixels[2] < 25)
+        #expect(pixels[4] < 25 && pixels[6] > 230)
+    }
+
+    @Test func partialLastRowKeepsExactRemainingHeightInsteadOfStretching() throws {
+        // 20x30 image: top 20 rows red, bottom 10 rows green, sliced onto 20 pt cells at 1x.
+        let source = try makeRGBAImage(width: 20, height: 30) { _, y in
+            y < 20 ? (255, 0, 0, 255) : (0, 255, 0, 255)
+        }
+        let first = try #require(ImageStripes.draw(
+            source,
+            boxWidth: 20,
+            imageRect: CGRect(x: 0, y: 0, width: 20, height: 30),
+            rowTop: 0,
+            stripeHeight: 20,
+            scale: 1))
+        let second = try #require(ImageStripes.draw(
+            source,
+            boxWidth: 20,
+            imageRect: CGRect(x: 0, y: 0, width: 20, height: 30),
+            rowTop: 20,
+            stripeHeight: 10,
+            scale: 1))
+        #expect(first.height == 20)
+        #expect(second.height == 10)
+        let secondPixels = try readRGBA(second)
+        // Every row of the partial last stripe is green.
+        #expect(secondPixels[1] > 230 && secondPixels[0] < 25)
+        let lastRowStart = (9 * 20) * 4
+        #expect(secondPixels[lastRowStart + 1] > 230 && secondPixels[lastRowStart] < 25)
+    }
+
+    @Test func oddPixelWidthAt2xPreservesHalfPointDisplaySize() throws {
+        let source = try makeRGBAImage(width: 101, height: 20) { _, _ in (0, 200, 0, 255) }
+        let stripe = try #require(ImageStripes.draw(
+            source,
+            boxWidth: 50.5,
+            imageRect: CGRect(x: 0, y: 0, width: 50.5, height: 10),
+            rowTop: 0,
+            stripeHeight: 10,
+            scale: 2))
+        #expect(stripe.width == 101)
+        #expect(stripe.height == 20)
+        let displaySize = CGSize(width: CGFloat(stripe.width) / 2, height: CGFloat(stripe.height) / 2)
+        #expect(displaySize.width == 50.5)
+        #expect(displaySize.height == 10)
+    }
+
+    @Test func aspectFitCentersWideImageInSquareBoxWithoutCroppingSides() throws {
+        // 200x100 image: left half red, right half blue. Fitted in 100x100 box -> 100x50 at y=25..75.
+        let source = try makeRGBAImage(width: 200, height: 100) { x, _ in
+            x < 100 ? (255, 0, 0, 255) : (0, 0, 255, 255)
+        }
+        let imageRect = CGRect(x: 0, y: 25, width: 100, height: 50)
+        // Row 0 (y=0..20) and row 4 (y=80..100) are empty letterbox rows -> nil.
+        #expect(ImageStripes.draw(source, boxWidth: 100, imageRect: imageRect, rowTop: 0, stripeHeight: 20, scale: 1) == nil)
+        #expect(ImageStripes.draw(source, boxWidth: 100, imageRect: imageRect, rowTop: 80, stripeHeight: 20, scale: 1) == nil)
+
+        // Row 1 (y=20..40): top 5 rows transparent, bottom 15 rows left=red / right=blue.
+        let row1 = try #require(ImageStripes.draw(source, boxWidth: 100, imageRect: imageRect, rowTop: 20, stripeHeight: 20, scale: 1))
+        let row1Pixels = try readRGBA(row1)
+        #expect(row1Pixels[3] == 0) // (x=0, y=0) letterbox top is transparent
+        let row1BottomLeft = (15 * 100 + 5) * 4
+        let row1BottomRight = (15 * 100 + 95) * 4
+        #expect(row1Pixels[row1BottomLeft] > 230 && row1Pixels[row1BottomLeft + 3] == 255)
+        #expect(row1Pixels[row1BottomRight + 2] > 230 && row1Pixels[row1BottomRight + 3] == 255)
+
+        // Row 3 (y=60..80): top 15 rows drawn, bottom 5 rows transparent.
+        let row3 = try #require(ImageStripes.draw(source, boxWidth: 100, imageRect: imageRect, rowTop: 60, stripeHeight: 20, scale: 1))
+        let row3Pixels = try readRGBA(row3)
+        let row3TopLeft = (5 * 100 + 5) * 4
+        let row3BottomLeft = (19 * 100 + 5) * 4
+        #expect(row3Pixels[row3TopLeft] > 230 && row3Pixels[row3TopLeft + 3] == 255)
+        #expect(row3Pixels[row3BottomLeft + 3] == 0)
+    }
+
+    @Test func oversizedStripeBitmapIsRejectedRatherThanClamped() throws {
+        let source = try makeRGBAImage(width: 4, height: 4) { _, _ in (255, 0, 0, 255) }
+        #expect(ImageStripes.maximumTextureDimension == 16_384)
+        #expect(ImageStripes.canAllocate(boxWidth: 16_384, maxStripeHeight: 20, scale: 1))
+        #expect(!ImageStripes.canAllocate(boxWidth: 16_385, maxStripeHeight: 20, scale: 1))
+        #expect(!ImageStripes.canAllocate(boxWidth: 8_193, maxStripeHeight: 20, scale: 2))
+        #expect(ImageStripes.draw(
+            source,
+            boxWidth: 16_385,
+            imageRect: CGRect(x: 0, y: 0, width: 16_385, height: 20),
+            rowTop: 0,
+            stripeHeight: 20,
+            scale: 1) == nil)
+    }
+
+    @Test @MainActor func windowlessViewsUseBackingScaleFactorForImageScale() {
+        let view = TerminalView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        #expect(view.getImageScale() == view.backingScaleFactor())
+
+        let renderView = TerminalRenderView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        #expect(renderView.getImageScale() == renderView.backingScaleFactor())
+    }
+
+    @Test @MainActor func insertImagePreservesAspectFitAndPartialLastRowEndToEnd() throws {
+        let view = TerminalView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+        let cellHeight = view.cellDimension.height
+        let scale = view.getImageScale()
+        // 200x100 image (left red, right blue) into an explicit 100x100 pt box with preserveAspectRatio=true.
+        let source = try makeRGBAImage(width: 200, height: 100) { x, _ in
+            x < 100 ? (255, 0, 0, 255) : (0, 0, 255, 255)
+        }
+        let nsImage = NSImage(cgImage: source, size: NSSize(width: 200, height: 100))
+        view.insertImage(
+            nsImage,
+            terminal: view.terminal,
+            width: .pixels(100),
+            height: .pixels(100),
+            preserveAspectRatio: true)
+
+        let expectedRows = Int(ceil(100.0 / cellHeight))
+        #expect(view.terminal.buffer.y == expectedRows)
+
+        let attached = (0..<expectedRows).compactMap { row -> TerminalView.AppleImage? in
+            view.terminal.buffer.lines[row].images?.first as? TerminalView.AppleImage
+        }
+        #expect(!attached.isEmpty)
+        for stripe in attached {
+            #expect(stripe.size.width == CGFloat(stripe.image.width) / scale)
+            #expect(stripe.size.height == CGFloat(stripe.image.height) / scale)
+            #expect(stripe.image.width == Int(ceil(100.0 * scale)))
+        }
     }
 
 }

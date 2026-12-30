@@ -511,8 +511,7 @@ struct PreparedDecoration {
 struct PreparedImage {
     let texture: MTLTexture
     let column: Int
-    let pixelWidth: Int
-    let pixelHeight: Int
+    let size: CGSize
 }
 
 /// The part of a row's draw data that does not depend on where the row is on
@@ -2252,8 +2251,7 @@ final class MetalTerminalRenderer {
                 }
                 prepared.images.append(PreparedImage(texture: texture,
                                                      column: image.col,
-                                                     pixelWidth: image.pixelWidth,
-                                                     pixelHeight: image.pixelHeight))
+                                                     size: image.size))
             }
         }
 
@@ -2529,8 +2527,7 @@ final class MetalTerminalRenderer {
             }
             prepared.images.append(PreparedImage(texture: texture,
                                                  column: image.col,
-                                                 pixelWidth: image.pixelWidth,
-                                                 pixelHeight: image.pixelHeight))
+                                                 size: image.size))
         }
 
         // Per face, resolved once a row rather than once a run.
@@ -2862,9 +2859,9 @@ final class MetalTerminalRenderer {
 
         for image in prepared.images {
             let rect = CGRect(x: CGFloat(image.column) * cellWidth,
-                              y: rowBase - CGFloat(image.pixelHeight),
-                              width: CGFloat(image.pixelWidth),
-                              height: CGFloat(image.pixelHeight))
+                              y: rowBase - image.size.height,
+                              width: image.size.width,
+                              height: image.size.height)
             if let draw = imageDraw(texture: image.texture,
                                     rect: rect,
                                     uvRect: CGRect(x: 0, y: 0, width: 1, height: 1),
@@ -4456,16 +4453,16 @@ final class MetalTerminalRenderer {
             return cached
         }
         var texture: MTLTexture?
-        if let cgImage = cgImage(from: image.image) {
+        if let cgImage = image.cgImage {
             let uploadImage = Self.premultiplyStraightAlphaIfNeeded(cgImage)
             texture = try? textureLoader.newTexture(cgImage: uploadImage, options: textureOptions())
         }
         #if os(macOS)
-        if texture == nil, let data = image.image.tiffRepresentation {
+        if texture == nil, let data = image.externalImage?.tiffRepresentation {
             texture = try? textureLoader.newTexture(data: data, options: textureOptions())
         }
         #else
-        if texture == nil, let data = image.image.pngData() {
+        if texture == nil, let data = image.externalImage?.pngData() {
             texture = try? textureLoader.newTexture(data: data, options: textureOptions())
         }
         #endif
@@ -4476,7 +4473,7 @@ final class MetalTerminalRenderer {
             let key = ObjectIdentifier(image)
             if !imageTextureFailures.contains(key) {
                 imageTextureFailures.insert(key)
-                print("Metal: failed to create texture for image size=\(image.image.size)")
+                print("Metal: failed to create texture for image size=\(image.size)")
             }
 #endif
         }
@@ -4622,32 +4619,12 @@ final class MetalTerminalRenderer {
         return context.makeImage() ?? cgImage
     }
 
-    private func cgImage(from image: TTImage) -> CGImage? {
-        #if os(macOS)
-        var rect = CGRect(origin: .zero, size: image.size)
-        if let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
-            return cgImage
-        }
-        guard let data = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: data) else {
-            return nil
-        }
-        return bitmap.cgImage
-        #else
-        return image.cgImage
-        #endif
-    }
-
     private func textureOptions() -> [MTKTextureLoader.Option: Any] {
-        #if os(iOS) || os(visionOS)
-        // drawImageInStripe already draws iOS stripes upside down for the Core Graphics renderer.
-        let origin = MTKTextureLoader.Origin.topLeft
-        #else
-        let origin = MTKTextureLoader.Origin.bottomLeft
-        #endif
+        // ImageStripes produces upright CGImages on all Apple platforms (macOS,
+        // iOS, and visionOS), matching Core Graphics's Y-up terminal context.
         return [
             .SRGB: false,
-            .origin: origin
+            .origin: MTKTextureLoader.Origin.bottomLeft
         ]
     }
 

@@ -555,7 +555,12 @@ struct TerminalRenderViewTests {
             guard !images.isEmpty else { continue }
             slices += images.count
             source.frame.images[index] = images.map {
-                TerminalExternalImage(image: $0.image, column: $0.col, width: $0.pixelWidth, height: $0.pixelHeight)
+                let nsImage = NSImage(cgImage: $0.image, size: $0.size)
+                return TerminalExternalImage(
+                    image: nsImage,
+                    column: $0.col,
+                    width: Int($0.size.width.rounded()),
+                    height: Int($0.size.height.rounded()))
             }
         }
         let kittySnapshot = terminal.terminalLock.withLock { terminal.kittyGraphicsRenderSnapshot() }

@@ -11,29 +11,35 @@ import Foundation
 import CoreGraphics
 
 final class SnapshotImage: TerminalImage {
-    let image: TTImage
-    let pixelWidth: Int
-    let pixelHeight: Int
+    let cgImage: CGImage?
+    let externalImage: TTImage?
+    /// Display size on screen, in points.
+    let size: CGSize
     var col: Int
 
+    var pixelWidth: Int { cgImage?.width ?? max(1, Int(size.width.rounded(.up))) }
+    var pixelHeight: Int { cgImage?.height ?? max(1, Int(size.height.rounded(.up))) }
+
     init (_ source: TerminalView.AppleImage) {
-        image = source.image
-        pixelWidth = source.pixelWidth
-        pixelHeight = source.pixelHeight
+        cgImage = source.image
+        externalImage = nil
+        size = source.size
         col = source.col
     }
 
     init (external source: TerminalExternalImage) {
-        image = source.image
-        pixelWidth = source.width
-        pixelHeight = source.height
+        externalImage = source.image
+        cgImage = TerminalView.cgImage(from: source.image)
+        size = CGSize(width: source.width, height: source.height)
         col = source.column
     }
 
     func hasSameValue (as other: SnapshotImage) -> Bool {
-        image === other.image &&
-            pixelWidth == other.pixelWidth && pixelHeight == other.pixelHeight &&
-            col == other.col
+        guard size == other.size, col == other.col else { return false }
+        if externalImage != nil || other.externalImage != nil {
+            return externalImage === other.externalImage
+        }
+        return cgImage === other.cgImage
     }
 }
 

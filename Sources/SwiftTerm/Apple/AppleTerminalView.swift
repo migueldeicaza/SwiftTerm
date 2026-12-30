@@ -4299,11 +4299,16 @@ extension CoreGraphicsPaintHost {
             if !otherImages.isEmpty {
                 for image in otherImages {
                     let col = image.col
-                    let rect = CGRect(x: CGFloat (col)*cellDimension.width,
-                                      y: rowBase - CGFloat (image.pixelHeight),
-                                      width: CGFloat (image.pixelWidth),
-                                      height: CGFloat (image.pixelHeight))
-                    image.image.draw (in: rect)
+                    let rect = CGRect(x: CGFloat (col) * cellDimension.width,
+                                      y: rowBase - image.size.height,
+                                      width: image.size.width,
+                                      height: image.size.height)
+                    if let cgImage = image.cgImage {
+                        // The stripes are upright, and this context has the y axis up.
+                        context.draw (cgImage, in: rect)
+                    } else if let external = image.externalImage {
+                        external.draw (in: rect)
+                    }
                 }
             }
             switch renderMode {
@@ -5664,18 +5669,35 @@ extension TerminalView {
         sendHorizontalKey(left: false)
     }
     
+    // One row of an inline image or a Sixel image. `image` is upright and
+    // `size` is its display size on screen, in points, derived from the stripe bitmap.
     class AppleImage: TerminalImage {
-        var image: TTImage
-        var pixelWidth: Int
-        var pixelHeight: Int
+        var image: CGImage
+        var size: CGSize
         var col: Int
-        
-        init (image: TTImage, width: Int, height: Int, onCol: Int) {
+        var pixelWidth: Int { image.width }
+        var pixelHeight: Int { image.height }
+
+        init (image: CGImage, size: CGSize, onCol: Int) {
             self.image = image
-            self.pixelWidth = width
-            self.pixelHeight = height
+            self.size = size
             self.col = onCol
         }
+    }
+
+    nonisolated static func cgImage(from image: TTImage) -> CGImage? {
+        #if os(macOS)
+        for representation in image.representations {
+            if let bitmap = representation as? NSBitmapImageRep,
+               let cgImage = bitmap.cgImage {
+                return cgImage
+            }
+        }
+        var proposedRect = CGRect(origin: .zero, size: image.size)
+        return image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil)
+        #else
+        return image.cgImage
+        #endif
     }
     // Computes the number of columns and rows used by the image
     func computeCellRows (_ size: CGSize) -> (cols: Int, rows: Int) {
@@ -6053,7 +6075,7 @@ extension TerminalView {
             return
         }
         let buffer = terminal.buffer
-        var img = image
+        let img = image
         
         // Converts a size request in a single dimension into an absolute pixel value, where
         // the `dim` is the request, `regionSize` is the available view space, and `imageSize` is
@@ -6129,42 +6151,53 @@ extension TerminalView {
         }
         let rows = min(limits.maximumDisplayRows, Int(rowsDouble))
 
-        if needsScale {
-            img = scale (image: img, size: CGSize (width: width, height: height))
-            guard img.size.width.isFinite, img.size.height.isFinite,
-                  img.size.width > 0, img.size.height > 0 else {
-                return
-            }
-        }
-
-        let heightRatio = img.size.height / height
-        guard heightRatio.isFinite, heightRatio > 0 else {
+        guard let sourceCGImage = Self.cgImage(from: img) else {
             return
         }
-        
-        let stripeSize = CGSize (width: width, height: cellSize.height)
-        let stripePixelWidth = max(1, Int(stripeSize.width.rounded(.up)))
-        let stripePixelHeight = max(1, Int(cellSize.height.rounded(.up)))
-        var didScroll = false
-        #if os(iOS) || os(visionOS)
-        var srcY: CGFloat = 0
-        #else
-        var srcY: CGFloat = img.size.height
-        #endif
-        
-        for _ in 0..<rows {
-            #if os(macOS)
-            srcY -= cellSize.height * heightRatio
-            #endif
-            guard let stripe = drawImageInStripe (image: img, srcY: srcY, width: width, srcHeight: cellSize.height * heightRatio, dstHeight: cellSize.height, size: stripeSize) else {
-                continue
+
+        let imageRect: CGRect
+        if needsScale {
+            let fitScale = min(width / img.size.width, height / img.size.height)
+            guard fitScale.isFinite, fitScale > 0 else {
+                return
             }
-            #if os(iOS) || os(visionOS)
-            srcY += cellSize.height * heightRatio
-            #endif
-            
-            let attachedImage = AppleImage (image: stripe, width: stripePixelWidth, height: stripePixelHeight, onCol: terminal.buffer.x)
-            buffer.attachImage(attachedImage, toLineAt: buffer.y+buffer.yBase)
+            let fittedWidth = img.size.width * fitScale
+            let fittedHeight = img.size.height * fitScale
+            imageRect = CGRect(
+                x: (width - fittedWidth) / 2,
+                y: (height - fittedHeight) / 2,
+                width: fittedWidth,
+                height: fittedHeight)
+        } else {
+            imageRect = CGRect(x: 0, y: 0, width: width, height: height)
+        }
+
+        guard ImageStripes.canAllocate(
+            boxWidth: width,
+            maxStripeHeight: min(cellSize.height, height),
+            scale: displayScale
+        ) else {
+            return
+        }
+
+        var didScroll = false
+        for row in 0..<rows {
+            let rowTop = CGFloat(row) * cellSize.height
+            let stripeHeight = min(cellSize.height, height - rowTop)
+            if stripeHeight > 0,
+               let stripe = ImageStripes.draw(
+                    sourceCGImage,
+                    boxWidth: width,
+                    imageRect: imageRect,
+                    rowTop: rowTop,
+                    stripeHeight: stripeHeight,
+                    scale: displayScale) {
+                let displaySize = CGSize(
+                    width: CGFloat(stripe.width) / displayScale,
+                    height: CGFloat(stripe.height) / displayScale)
+                let attachedImage = AppleImage(image: stripe, size: displaySize, onCol: terminal.buffer.x)
+                buffer.attachImage(attachedImage, toLineAt: buffer.y + buffer.yBase)
+            }
 
             terminal.updateRange (buffer.y)
 

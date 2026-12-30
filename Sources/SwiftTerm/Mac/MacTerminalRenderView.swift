@@ -262,7 +262,7 @@ open class TerminalRenderView: NSView, CaretHost {
     }
 
     func getImageScale () -> CGFloat {
-        window?.backingScaleFactor ?? 1
+        backingScaleFactor()
     }
 
     func captureFrameViewState () -> FrameViewState? {
