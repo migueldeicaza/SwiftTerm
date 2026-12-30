@@ -48,13 +48,16 @@ struct IOSOptionMetaFunctionalKeysTests {
     private func send(_ code: UIKeyboardHIDUsage, _ text: String = "",
                       _ flags: UIKeyModifierFlags = .alternate,
                       functionalMeta: Bool = true, optionAsMeta: Bool = false,
-                      kittyFlags: Int = 0, controlH: Bool = false) -> String {
+                      kittyFlags: Int = 0, controlH: Bool = false,
+                      accessoryMeta: Bool = false, setup: String = "") -> String {
         let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 160))
         let capture = Capture()
         view.terminalDelegate = capture
         view.optionAsMetaKey = optionAsMeta
         view.optionAsMetaKeyForFunctionalKeys = functionalMeta
         view.backspaceSendsControlH = controlH
+        view.metaModifier = accessoryMeta
+        view.feed(text: setup)
         if kittyFlags != 0 {
             view.feed(text: "\u{1b}[>\(kittyFlags)u")
         }
@@ -110,6 +113,26 @@ struct IOSOptionMetaFunctionalKeysTests {
         #expect(send(.keyboardReturnOrEnter, "\r") == "\u{1b}\r")
         #expect(send(.keyboardDeleteOrBackspace, "\u{8}") == "\u{1b}\u{7f}")
         #expect(send(.keyboardDeleteOrBackspace, "\u{8}", controlH: true) == "\u{1b}\u{8}")
+    }
+
+    /// UIKit supplies U+0008 for Backspace, which is not the byte to send (#948).
+    @Test func metaBackspaceAndEnterWithOptionAsMetaKey() {
+        for flags: UIKeyModifierFlags in [.alternate, [.alternate, .shift], [.alternate, .alphaShift]] {
+            #expect(send(.keyboardDeleteOrBackspace, "\u{8}", flags, functionalMeta: false,
+                         optionAsMeta: true) == "\u{1b}\u{7f}")
+            #expect(send(.keyboardReturnOrEnter, "\r", flags, functionalMeta: false,
+                         optionAsMeta: true) == "\u{1b}\r")
+        }
+        #expect(send(.keyboardDeleteOrBackspace, "\u{8}", functionalMeta: false,
+                     optionAsMeta: true, controlH: true) == "\u{1b}\u{8}")
+        #expect(send(.keyboardDeleteOrBackspace, "\u{8}", functionalMeta: false,
+                     optionAsMeta: true, setup: "\u{1b}[?67h") == "\u{1b}\u{8}")
+        // The Meta modifier of the host, without Option.
+        #expect(send(.keyboardDeleteOrBackspace, "\u{8}", [], functionalMeta: false,
+                     accessoryMeta: true) == "\u{1b}\u{7f}")
+        // Without Meta, the key goes to the text input system.
+        #expect(send(.keyboardDeleteOrBackspace, "\u{8}", [], functionalMeta: false,
+                     optionAsMeta: true) == "")
     }
 
     @Test func enhancedKeyboardReportsOptionOnPressAndRelease() {
