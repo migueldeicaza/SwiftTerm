@@ -2899,7 +2899,7 @@ final class MetalTerminalRenderer {
                 let rowsBelow = rowEnd - 1 - screenRow
                 let rect = CGRect(
                     x: CGFloat(geometry.column) * cellWidth + offsetX,
-                    y: lineOrigin.y - CGFloat(rowsBelow) * cellHeight + offsetY,
+                    y: lineOrigin.y - CGFloat(rowsBelow) * cellHeight,
                     width: max(0, CGFloat(geometry.columns) * cellWidth - offsetX),
                     height: max(0, CGFloat(geometry.rows) * cellHeight - offsetY))
                 guard rect.origin.x.isFinite, rect.origin.y.isFinite,
@@ -3017,7 +3017,7 @@ final class MetalTerminalRenderer {
                 let offsetY = CGFloat(record.pixelOffsetY) / offsetScale
                 let placementOriginX = lineOrigin.x + CGFloat(placeholder.col - placeholder.placeholderCol) * cellWidth + offsetX
                 let placementTopY = lineOrigin.y + CGFloat(placeholder.placeholderRow) * cellHeight
-                let placementOriginY = placementTopY - CGFloat(record.geometry.rows - 1) * cellHeight + offsetY
+                let placementOriginY = placementTopY - CGFloat(record.geometry.rows - 1) * cellHeight - offsetY
                 let placementRect = CGRect(x: placementOriginX,
                                            y: placementOriginY,
                                            width: CGFloat(record.geometry.columns) * cellWidth,
@@ -4457,7 +4457,8 @@ final class MetalTerminalRenderer {
         }
         var texture: MTLTexture?
         if let cgImage = cgImage(from: image.image) {
-            texture = try? textureLoader.newTexture(cgImage: cgImage, options: textureOptions())
+            let uploadImage = Self.premultiplyStraightAlphaIfNeeded(cgImage)
+            texture = try? textureLoader.newTexture(cgImage: uploadImage, options: textureOptions())
         }
         #if os(macOS)
         if texture == nil, let data = image.image.tiffRepresentation {
@@ -4582,6 +4583,43 @@ final class MetalTerminalRenderer {
             index += 4
         }
         return result
+    }
+
+    static func premultiplyStraightAlphaIfNeeded(_ cgImage: CGImage) -> CGImage {
+        switch cgImage.alphaInfo {
+        case .last, .first:
+            break
+        default:
+            return cgImage
+        }
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return cgImage }
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let context: CGContext? = cgImage.colorSpace.flatMap { space in
+            CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: space,
+                bitmapInfo: bitmapInfo)
+        } ?? CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo)
+        guard let context else {
+            return cgImage
+        }
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        context.clear(rect)
+        context.draw(cgImage, in: rect)
+        return context.makeImage() ?? cgImage
     }
 
     private func cgImage(from image: TTImage) -> CGImage? {

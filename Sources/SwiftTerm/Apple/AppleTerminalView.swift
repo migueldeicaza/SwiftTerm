@@ -3857,7 +3857,7 @@ extension CoreGraphicsPaintHost {
                 let rowsBelow = rowEnd - 1 - screenRow
                 let rect = CGRect(
                     x: CGFloat(geometry.column) * kittyCellWidth + offsetX,
-                    y: lineOrigin.y - CGFloat(rowsBelow) * kittyCellHeight + offsetY,
+                    y: lineOrigin.y - CGFloat(rowsBelow) * kittyCellHeight,
                     width: max(0, CGFloat(geometry.columns) * kittyCellWidth - offsetX),
                     height: max(0, CGFloat(geometry.rows) * kittyCellHeight - offsetY))
                 guard rect.origin.x.isFinite, rect.origin.y.isFinite,
@@ -4270,7 +4270,7 @@ extension CoreGraphicsPaintHost {
                     let offsetY = CGFloat(record.pixelOffsetY) / offsetScale
                     let placementOriginX = lineOrigin.x + CGFloat(placeholder.col - placeholder.placeholderCol) * cellDimension.width + offsetX
                     let placementTopY = lineOrigin.y + CGFloat(placeholder.placeholderRow) * cellDimension.height
-                    let placementOriginY = placementTopY - CGFloat(record.geometry.rows - 1) * cellDimension.height + offsetY
+                    let placementOriginY = placementTopY - CGFloat(record.geometry.rows - 1) * cellDimension.height - offsetY
                     let placementRect = CGRect(x: placementOriginX,
                                                y: placementOriginY,
                                                width: CGFloat(record.geometry.columns) * cellDimension.width,

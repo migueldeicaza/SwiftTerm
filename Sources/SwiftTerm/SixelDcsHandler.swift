@@ -41,6 +41,7 @@ class SixelDcsHandler : DcsHandler {
     var data: [UInt8]
     private var invalid = false
     private var pixelWrites = 0
+    private var transparentBackground = false
     // Nested lifetime: created per DCS sequence and held in the parser's
     // `activeDcsHandler` for that sequence only.
     unowned(unsafe) var terminal: Terminal
@@ -59,6 +60,7 @@ class SixelDcsHandler : DcsHandler {
         palette = [:]
         invalid = false
         pixelWrites = 0
+        transparentBackground = parameters.count > 1 && parameters[1] == 1
     }
     
     func put (data : ArraySlice<UInt8>) {
@@ -309,6 +311,10 @@ class SixelDcsHandler : DcsHandler {
         let rgba: UInt32
         if let known = palette[color] {
             rgba = known
+        } else if transparentBackground && color == 0 {
+            // Compatibility rule for encoders such as yazi that emit P2=1 and use
+            // undefined color register #0 to represent fully transparent pixels.
+            rgba = transparent
         } else if color < terminal.defaultAnsiColors.count {
             let standard = terminal.defaultAnsiColors[color]
             rgba = (UInt32(standard.red >> 8) << 24) |
