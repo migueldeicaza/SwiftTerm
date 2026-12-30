@@ -2950,7 +2950,14 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 if key.modifierFlags.contains ([.alternate, .command]) && key.charactersIgnoringModifiers == "o" {
                     optionAsMetaKey.toggle()
                 } else if (key.modifierFlags.contains (.alternate) && optionAsMetaKey) || metaModifier {
-                    data = .text("\u{1b}\(key.charactersIgnoringModifiers)")
+                    if key.keyCode == .keyboardDeleteOrBackspace {
+                        // UIKit supplies U+0008 as the characters of Backspace,
+                        // but the key sends DEL by default.
+                        let sendsControlH = backspaceSendsControlH || key.modifierFlags.contains(.control)
+                        data = .bytes([0x1b, sendsControlH ? 8 : 0x7f])
+                    } else {
+                        data = .text("\u{1b}\(key.charactersIgnoringModifiers)")
+                    }
                     metaModifier = false
                 } else if key.modifierFlags.contains (.control) {
                     let controlBytes = applyControlToEventCharacters(key.charactersIgnoringModifiers)
