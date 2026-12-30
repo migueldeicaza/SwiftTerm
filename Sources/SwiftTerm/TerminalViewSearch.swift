@@ -182,7 +182,7 @@ extension TerminalView {
         terminal.terminalLock.preconditionLocked()
         let range = search?.selectionRange(for: result) ?? (start: Position(col: result.col, row: result.row),
                                                            end: Position(col: result.col, row: result.row))
-        selection.setSelection(start: range.start, end: range.end)
+        selection.setSelection(start: range.start, end: range.end, exclusiveEnd: true)
         return result.row
     }
 

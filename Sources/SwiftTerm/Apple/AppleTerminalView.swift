@@ -592,7 +592,7 @@ struct SnapshotSelectionResolver {
         guard style.selectionActive else { return nil }
         return SelectionService.selectedColumns(
             row: row, cols: cols, start: style.selectionStart, end: style.selectionEnd,
-            block: style.selectionIsBlock, exclusiveEnd: false)
+            block: style.selectionIsBlock, exclusiveEnd: style.selectionExclusiveEnd)
     }
 }
 
@@ -1905,7 +1905,11 @@ extension TerminalView {
         let cursorStyle = terminal.terminalLock.withLock {
             terminal.backgroundColor = Color.defaultBackground
             terminal.foregroundColor = Color.defaultForeground
+#if os(iOS) || os(visionOS)
+            selection = SelectionService(terminal: terminal, exclusiveEnd: true)
+#else
             selection = SelectionService(terminal: terminal)
+#endif
             return terminal.options.cursorStyle
         }
 
@@ -3176,6 +3180,7 @@ extension TerminalView {
             selectionStart: selection?.start ?? Position(col: 0, row: 0),
             selectionEnd: selection?.end ?? Position(col: 0, row: 0),
             selectionIsBlock: selection?.isBlock == true,
+            selectionExclusiveEnd: selection?.usesExclusiveEnd == true,
             linkHighlightRange: linkHighlightRange,
             linkHighlightMode: linkHighlightMode,
             commandActive: commandActive,
@@ -6268,8 +6273,27 @@ extension TerminalView {
     /// end in the last column includes that column. Positions outside the
     /// buffer are clamped to it.
     public func setSelectionRange(start: Position, end: Position) {
-        withTerminal { _ in
-            selection.setSelection(start: start, end: end)
+        withTerminal { terminal in
+            var adjustedStart = start
+            var adjustedEnd = end
+            #if os(iOS) || os(visionOS)
+            if selection.exclusiveEnd {
+                let cols = terminal.displayBuffer.cols
+                if cols > 0 {
+                    let clampedStart = selection.clamp(terminal.displayBuffer, start)
+                    let clampedEnd = selection.clamp(terminal.displayBuffer, end)
+                    switch Position.compare(clampedStart, clampedEnd) {
+                    case .before where clampedEnd.col == cols - 1:
+                        adjustedEnd = Position(col: cols, row: clampedEnd.row)
+                    case .after where clampedStart.col == cols - 1:
+                        adjustedStart = Position(col: cols, row: clampedStart.row)
+                    default:
+                        break
+                    }
+                }
+            }
+            #endif
+            selection.setSelection(start: adjustedStart, end: adjustedEnd)
         }
     }
 
