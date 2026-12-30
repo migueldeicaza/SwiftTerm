@@ -3451,6 +3451,18 @@ extension CoreGraphicsPaintHost {
         return TTImage(cgImage: cgimage, size: CGSize(width: width, height: height))
     }
 
+    /// Draws a Kitty image upright in the bottom-left coordinates of `drawTerminalContents`.
+    nonisolated private func drawKittyImage(_ image: TTImage, in rect: CGRect, context: CGContext) {
+        #if os(iOS) || os(visionOS)
+        // UIImage draws for a top-left origin, so undo the view's flip around the image.
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.translateBy(x: 0, y: rect.minY + rect.maxY)
+        context.scaleBy(x: 1, y: -1)
+        #endif
+        image.draw(in: rect)
+    }
+
     private func kittyAspectFitRect(imageSize: CGSize, in rect: CGRect) -> CGRect {
         guard imageSize.width > 0, imageSize.height > 0, rect.width > 0, rect.height > 0 else {
             return rect
@@ -3865,7 +3877,7 @@ extension CoreGraphicsPaintHost {
                       rect.width > 0, rect.height > 0 else { continue }
                 context.saveGState()
                 context.clip(to: lineRect)
-                image.draw(in: rect)
+                drawKittyImage(image, in: rect, context: context)
                 context.restoreGState()
             }
         }
@@ -4285,7 +4297,7 @@ extension CoreGraphicsPaintHost {
                                           height: cellDimension.height)
                     context.saveGState()
                     context.clip(to: cellRect)
-                    image.draw(in: imageRect)
+                    drawKittyImage(image, in: imageRect, context: context)
                     context.restoreGState()
                 }
             }
