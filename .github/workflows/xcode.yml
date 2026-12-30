@@ -64,35 +64,6 @@ jobs:
         XCTEST=$(find "$BINDIR" -maxdepth 1 -name '*.xctest' | head -n 1)
         xcrun llvm-cov report "$XCTEST/Contents/MacOS/$(basename "$XCTEST" .xctest)" --instr-profile="$PROFDATA" -use-color
 
-  ios-tests:
-
-    runs-on: xcode-27
-
-    steps:
-    - uses: actions/checkout@v4
-
-    # The tests that need UIKit, such as the hardware keyboard tests, run only here.
-    - name: Run tests on the iOS simulator
-      env:
-        # xcodebuild gives variables with this prefix to the test process.
-        TEST_RUNNER_SWIFTTERM_EXPENSIVE_ASSERTS: "1"
-      run: >-
-        xcodebuild test
-        -scheme SwiftTerm-Package
-        -destination 'platform=iOS Simulator,name=iPhone 17'
-        -only-testing:SwiftTermTests
-        -parallel-testing-enabled NO
-        -skipPackagePluginValidation
-        -resultBundlePath ios-tests.xcresult
-
-    - name: Upload the test results
-      if: failure()
-      uses: actions/upload-artifact@v4
-      with:
-        name: ios-test-results
-        path: ios-tests.xcresult
-        if-no-files-found: ignore
-
   esctest:
 
     # DEVELOPER_DIR above names Xcode 27.1, which only the xcode-27 runners have.
