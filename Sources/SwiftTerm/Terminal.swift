@@ -8760,11 +8760,14 @@ open class Terminal {
         bidiArrowKeySwap = options.initialBidiArrowKeySwap
         options.rows = rows
         options.cols = cols
-        let savedCursorHidden = cursorHidden
+        let wasCursorHidden = cursorHidden
         let hadDirectory = hostCurrentDirectory != nil
         setup (isReset: true)
         clearAllKittyImages()
-        cursorHidden = savedCursorHidden
+        setCursorStyle(defaultCursorStyle)
+        if wasCursorHidden {
+            tdel?.showCursor(source: self)
+        }
         refresh (startRow: 0, endRow: rows-1)
         syncScrollArea ()
         // A full reset replaces the buffer, so the view's scroll geometry — which
