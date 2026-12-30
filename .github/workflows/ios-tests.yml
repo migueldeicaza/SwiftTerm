@@ -1,0 +1,36 @@
+name: iOS tests
+
+# Runs only on demand: from the Actions tab, or with
+#   gh workflow run ios-tests.yml --ref <branch>
+on:
+  workflow_dispatch:
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+
+jobs:
+  ios-tests:
+
+    runs-on: macos-15
+
+    steps:
+    - uses: actions/checkout@v4
+
+    # The tests that need UIKit, such as the hardware keyboard tests, run only here.
+    - name: Run tests on the iOS simulator
+      run: >-
+        xcodebuild test
+        -scheme SwiftTerm-Package
+        -destination 'platform=iOS Simulator,name=iPhone 16'
+        -only-testing:SwiftTermTests
+        -parallel-testing-enabled NO
+        -skipPackagePluginValidation
+        -resultBundlePath ios-tests.xcresult
+
+    - name: Upload the test results
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: ios-test-results
+        path: ios-tests.xcresult
+        if-no-files-found: ignore
