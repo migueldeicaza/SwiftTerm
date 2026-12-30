@@ -2,9 +2,9 @@ name: Swift
 
 on:
   push:
-    branches: [ main ]
+    branches: [ v1.x ]
   pull_request:
-    branches: [ main ]
+    branches: [ v1.x ]
 
 env:
   DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
