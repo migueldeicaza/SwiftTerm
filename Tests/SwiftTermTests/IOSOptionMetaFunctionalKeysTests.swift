@@ -101,10 +101,16 @@ struct IOSOptionMetaFunctionalKeysTests {
             #expect(send(.keyboardUpArrow, functionalMeta: functionalMeta) == "\u{1b}[A")
             #expect(send(.keyboardDownArrow, functionalMeta: functionalMeta) == "\u{1b}[B")
         }
-        // More modifiers, the kitty protocol and `optionAsMetaKey` report Option.
+        // With `optionAsMetaKey`, Left and Right still move by word (#949).
+        #expect(send(.keyboardLeftArrow, optionAsMeta: true) == "\u{1b}b")
+        #expect(send(.keyboardRightArrow, optionAsMeta: true) == "\u{1b}f")
+        #expect(send(.keyboardUpArrow, optionAsMeta: true) == "\u{1b}[1;3A")
+        #expect(send(.keyboardDownArrow, optionAsMeta: true) == "\u{1b}[1;3B")
+        #expect(send(.keyboardLeftArrow, "", [.alternate, .shift], optionAsMeta: true) == "\u{1b}[1;4D")
+        #expect(send(.keyboardLeftArrow, optionAsMeta: true, kittyFlags: 1) == "\u{1b}[1;3D")
+        // More modifiers and the kitty protocol report Option.
         #expect(send(.keyboardLeftArrow, "", [.alternate, .shift]) == "\u{1b}[1;4D")
         #expect(send(.keyboardLeftArrow, kittyFlags: 1) == "\u{1b}[1;3D")
-        #expect(send(.keyboardLeftArrow, optionAsMeta: true) == "\u{1b}[1;3D")
     }
 
     @Test func textlessKeysGetTheMetaPrefix() {
