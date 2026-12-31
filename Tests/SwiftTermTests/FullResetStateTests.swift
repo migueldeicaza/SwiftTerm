@@ -291,6 +291,51 @@ struct FullResetStateTests {
         #expect(terminal.getCharData(col: 0, row: 0)?.attribute.fg == .ansi256(code: 1))
     }
 
+    /// The read from the host can end anywhere, so output that follows RIS must
+    /// give the same screen however the bytes are split.
+    @Test("Output after RIS does not depend on where the input is split", arguments: [
+        "old\u{1b}c\u{1b}[31mX",
+        "old\u{1b}c\u{1b}]2;title\u{07}X",
+        "old\u{1b}c\u{1b}]2;title\u{1b}\\X",
+        "old\u{1b}c\u{1b}_Zpayload\u{1b}\\X",
+        "old\u{1b}c\u{1b}P$qm\u{1b}\\X",
+        "old\u{1b}c\u{1b}(BX",
+        "old\u{1b}c\u{e9}X",
+        // RIS also ends a sequence that is still in progress.
+        "old\u{1b}[3\u{1b}c\u{1b}[31mX",
+        "old\u{1b}]2;title\u{1b}c\u{1b}[31mX",
+        "old\u{1b}P$qm\u{1b}c\u{1b}[31mX",
+    ])
+    func outputAfterRisIsIndependentOfSplit(_ input: String) {
+        func run(_ chunks: [ArraySlice<UInt8>]) -> (text: String, foreground: Attribute.Color?) {
+            let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 20, rows: 6)
+            for chunk in chunks {
+                terminal.feed(buffer: chunk)
+            }
+            let text = terminal.buffer.lines[0].translateToString(trimRight: true)
+            return (text, terminal.getCharData(col: 0, row: 0)?.attribute.fg)
+        }
+
+        let bytes = Array(input.utf8)
+        let whole = run([bytes[...]])
+        #expect(whole.text.hasSuffix("X"))
+        #expect(!whole.text.contains("old"))
+        for split in 1..<bytes.count {
+            let result = run([bytes[..<split], bytes[split...]])
+            #expect(result.text == whole.text, "split at byte \(split)")
+            #expect(result.foreground == whole.foreground, "split at byte \(split)")
+        }
+    }
+
+    @Test("A reset command outside a parse drops the incomplete sequence")
+    func resetCommandOutsideParseDropsIncompleteSequence() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 20, rows: 6)
+        terminal.feed(text: "\(esc)[3")
+        terminal.cmdReset()
+        terminal.feed(text: "1mX")
+        TerminalTestHarness.assertLineText(terminal.buffer, row: 0, equals: "1mX")
+    }
+
 #if os(macOS)
     @MainActor
     @Test("TerminalView clears its live progress report and timer on RIS")

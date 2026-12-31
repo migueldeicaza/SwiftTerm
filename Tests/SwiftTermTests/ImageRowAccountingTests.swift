@@ -1,3 +1,4 @@
+#if os(macOS) || os(Linux)
 import Foundation
 import Testing
 
@@ -63,3 +64,4 @@ import Testing
         #expect(!terminal.buffer.hasAnyImages)
     }
 }
+#endif
