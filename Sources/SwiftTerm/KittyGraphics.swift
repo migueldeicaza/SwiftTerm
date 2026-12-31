@@ -22,6 +22,9 @@ import WinSDK
 #else
 import Darwin
 #endif
+#if canImport(Accelerate)
+import Accelerate
+#endif
 #if canImport(Compression)
 import Compression
 #endif
@@ -678,8 +681,82 @@ extension Terminal {
         sendKittyOk(control: control, imageId: control.imageId, imageNumber: control.imageNumber, placementId: control.placementId)
     }
 
+    private static func takeRootPixels(from image: inout KittyGraphicsImage) -> [UInt8] {
+        switch image.payload {
+        case .rgba(let bytes, let width, let height):
+            image.payload = .rgba(bytes: [], width: width, height: height)
+            return bytes
+        }
+    }
+
+    private static func takeAnimation(from image: inout KittyGraphicsImage) -> KittyGraphicsAnimation? {
+        let animation = image.animation
+        image.animation = nil
+        return animation
+    }
+
+    private static func takeFirstFramePixels(from animation: inout KittyGraphicsAnimation) -> [UInt8] {
+        let bytes = animation.frames[0].rgba
+        animation.frames[0].rgba = []
+        return bytes
+    }
+
+    private static func makeKittyBackgroundCanvas(
+        width: Int,
+        height: Int,
+        red: UInt8,
+        green: UInt8,
+        blue: UInt8,
+        alpha: UInt8
+    ) -> [UInt8] {
+        let rowBytes = width * 4
+        let totalBytes = rowBytes * height
+        if red == green && green == blue && blue == alpha {
+            return [UInt8](repeating: red, count: totalBytes)
+        }
+        var row: [UInt8] = []
+        row.reserveCapacity(rowBytes)
+        for _ in 0..<width {
+            row.append(red)
+            row.append(green)
+            row.append(blue)
+            row.append(alpha)
+        }
+        var canvas: [UInt8] = []
+        canvas.reserveCapacity(totalBytes)
+        for _ in 0..<height {
+            canvas.append(contentsOf: row)
+        }
+        return canvas
+    }
+
+    private func kittyImageMetadata(
+        in store: KittyGraphicsScreenState,
+        imageId: UInt32
+    ) -> (width: Int, height: Int, frameCount: Int)? {
+        guard let image = store.imagesById[imageId],
+              case .rgba(_, let width, let height) = image.payload else {
+            return nil
+        }
+        return (width, height, image.animation?.frames.count ?? 1)
+    }
+
+    private func resolveExistingKittyImageId(control: KittyGraphicsControl) -> UInt32? {
+        let store = kittyGraphicsStore
+        if let imageId = control.imageId, store.imagesById[imageId] != nil {
+            return imageId
+        }
+        if let number = control.imageNumber,
+           let imageId = store.imageNumbers[number],
+           store.imagesById[imageId] != nil {
+            return imageId
+        }
+        return nil
+    }
+
     private func handleKittyAnimationFrame(control: KittyGraphicsControl, base64Payload: [UInt8]) {
-        guard let resolved = resolveExistingKittyImage(control: control) else {
+        // Phase 1: validate and reserve storage before detaching or mutating store state.
+        guard let imageId = resolveExistingKittyImageId(control: control) else {
             sendKittyError(control: control, message: control.imageId == nil && control.imageNumber == nil
                 ? "EINVAL: image ID or number required"
                 : "ENOENT: image not found")
@@ -690,8 +767,13 @@ extension Terminal {
             sendKittyError(control: control, message: loaded.errorMessage ?? "EINVAL: invalid data")
             return
         }
-        guard case .rgba(let frameBytes, let frameWidth, let frameHeight) = payload,
-              case .rgba(let rootBytes, let imageWidth, let imageHeight) = resolved.image.payload else {
+        guard case .rgba(let frameBytes, let frameWidth, let frameHeight) = payload else {
+            sendKittyError(control: control, message: "EINVAL: invalid data")
+            return
+        }
+        let store = kittyGraphicsStore
+        guard let (imageWidth, imageHeight, existingFrameCount) = kittyImageMetadata(
+            in: store, imageId: imageId) else {
             sendKittyError(control: control, message: "EINVAL: invalid data")
             return
         }
@@ -700,54 +782,80 @@ extension Terminal {
             return
         }
 
-        var image = resolved.image
-        var animation = image.animation ?? KittyGraphicsAnimation(frames: [
-            KittyGraphicsAnimationFrame(rgba: rootBytes, gapMilliseconds: 0)
-        ])
-        let count = animation.frames.count
         let requested = control.rows
-        let frameNumber = requested == 0 || requested > count + 1 ? count + 1 : requested
-        let overwrite = control.pixelOffsetX == 1
-
-        if frameNumber == count + 1 {
-            let baseFrame = control.columns
-            if baseFrame > 0 && baseFrame > count {
+        let frameNumber = requested == 0 || requested > existingFrameCount + 1
+            ? existingFrameCount + 1
+            : requested
+        let isAppending = frameNumber == existingFrameCount + 1
+        let baseFrame = control.columns
+        if isAppending {
+            if baseFrame > 0 && baseFrame > existingFrameCount {
                 sendKittyError(control: control, message: "EINVAL: base frame not found")
                 return
             }
-            let background = UInt32(truncatingIfNeeded: control.pixelOffsetY)
-            let red = UInt8(truncatingIfNeeded: background >> 24)
-            let green = UInt8(truncatingIfNeeded: background >> 16)
-            let blue = UInt8(truncatingIfNeeded: background >> 8)
-            let alpha = UInt8(truncatingIfNeeded: background)
-            var canvas: [UInt8]
-            if baseFrame > 0 {
-                canvas = animation.frames[baseFrame - 1].rgba
-            } else {
-                canvas = []
-                canvas.reserveCapacity(imageWidth * imageHeight * 4)
-                for _ in 0..<(imageWidth * imageHeight) {
-                    canvas.append(red)
-                    canvas.append(green)
-                    canvas.append(blue)
-                    canvas.append(alpha)
-                }
-            }
-            composeKittyPixels(
-                destination: &canvas,
-                destinationWidth: imageWidth,
-                destinationHeight: imageHeight,
-                source: frameBytes,
-                sourceWidth: frameWidth,
-                sourceHeight: frameHeight,
-                destinationX: control.cropX,
-                destinationY: control.cropY,
-                overwrite: overwrite)
             guard reserveKittyStorageBytes(
-                canvas.count,
-                excludingImageId: resolved.imageId) else {
+                imageWidth * imageHeight * 4,
+                excludingImageId: imageId) else {
                 sendKittyError(control: control, message: "ENOSPC: animation frame storage full")
                 return
+            }
+        }
+
+        let overwrite = control.pixelOffsetX == 1
+        let isFullFrameOverwrite = overwrite
+            && control.cropX == 0
+            && control.cropY == 0
+            && frameWidth == imageWidth
+            && frameHeight == imageHeight
+            && frameBytes.count == imageWidth * imageHeight * 4
+
+        // Phase 2: tight detach -> mutate/compose -> re-insert scope.
+        guard var image = store.imagesById.removeValue(forKey: imageId) else {
+            sendKittyError(control: control, message: "ENOENT: image not found")
+            return
+        }
+        var animation: KittyGraphicsAnimation
+        if let existing = Self.takeAnimation(from: &image) {
+            animation = existing
+        } else {
+            let rootBytes = Self.takeRootPixels(from: &image)
+            animation = KittyGraphicsAnimation(frames: [
+                KittyGraphicsAnimationFrame(rgba: rootBytes, gapMilliseconds: 0)
+            ])
+        }
+
+        var needsRedraw = false
+        if isAppending {
+            var canvas: [UInt8]
+            if isFullFrameOverwrite {
+                canvas = frameBytes
+            } else {
+                if baseFrame > 0 {
+                    canvas = animation.frames[baseFrame - 1].rgba
+                } else {
+                    let background = UInt32(truncatingIfNeeded: control.pixelOffsetY)
+                    let red = UInt8(truncatingIfNeeded: background >> 24)
+                    let green = UInt8(truncatingIfNeeded: background >> 16)
+                    let blue = UInt8(truncatingIfNeeded: background >> 8)
+                    let alpha = UInt8(truncatingIfNeeded: background)
+                    canvas = Self.makeKittyBackgroundCanvas(
+                        width: imageWidth,
+                        height: imageHeight,
+                        red: red,
+                        green: green,
+                        blue: blue,
+                        alpha: alpha)
+                }
+                composeKittyPixels(
+                    destination: &canvas,
+                    destinationWidth: imageWidth,
+                    destinationHeight: imageHeight,
+                    source: frameBytes,
+                    sourceWidth: frameWidth,
+                    sourceHeight: frameHeight,
+                    destinationX: control.cropX,
+                    destinationY: control.cropY,
+                    overwrite: overwrite)
             }
             let gap: UInt32 = control.zIndex > 0
                 ? UInt32(control.zIndex)
@@ -755,44 +863,56 @@ extension Terminal {
             animation.frames.append(KittyGraphicsAnimationFrame(
                 rgba: canvas, gapMilliseconds: gap))
             image.byteSize += canvas.count
-            kittyGraphicsState.totalImageBytes += canvas.count
+            store.totalImageBytes += canvas.count
         } else {
             let index = frameNumber - 1
             if control.zIndex != 0 {
                 animation.frames[index].gapMilliseconds = control.zIndex > 0
                     ? UInt32(control.zIndex) : 0
             }
-            composeKittyPixels(
-                destination: &animation.frames[index].rgba,
-                destinationWidth: imageWidth,
-                destinationHeight: imageHeight,
-                source: frameBytes,
-                sourceWidth: frameWidth,
-                sourceHeight: frameHeight,
-                destinationX: control.cropX,
-                destinationY: control.cropY,
-                overwrite: overwrite)
-            if index == 0 {
-                image.payload = .rgba(
-                    bytes: animation.frames[0].rgba,
-                    width: imageWidth,
-                    height: imageHeight)
+            if isFullFrameOverwrite {
+                animation.frames[index].rgba = frameBytes
+            } else {
+                if index == 0 {
+                    _ = Self.takeRootPixels(from: &image)
+                }
+                composeKittyPixels(
+                    destination: &animation.frames[index].rgba,
+                    destinationWidth: imageWidth,
+                    destinationHeight: imageHeight,
+                    source: frameBytes,
+                    sourceWidth: frameWidth,
+                    sourceHeight: frameHeight,
+                    destinationX: control.cropX,
+                    destinationY: control.cropY,
+                    overwrite: overwrite)
             }
             if index == animation.currentIndex {
                 image.contentGeneration = nextKittyGeneration()
                 animation.frameShownAtNanoseconds = nil
-                updateFullScreen()
+                needsRedraw = true
             }
         }
+
+        let shouldScheduleTimer = animation.playbackState != .stopped
+        image.payload = .rgba(
+            bytes: animation.frames[0].rgba,
+            width: imageWidth,
+            height: imageHeight)
         image.animation = animation
-        kittyGraphicsState.imagesById[resolved.imageId] = image
+        store.imagesById[imageId] = image
+
+        // Phase 3: post-commit side effects with `image` back in `store.imagesById`.
+        if needsRedraw {
+            updateFullScreen()
+        }
         _ = nextKittyGeneration()
-        if animation.playbackState != .stopped {
+        if shouldScheduleTimer {
             scheduleKittyAnimationTimer()
         }
         sendKittyOk(
             control: control,
-            imageId: resolved.imageId,
+            imageId: imageId,
             imageNumber: control.imageNumber,
             placementId: control.placementId,
             frame: UInt32(frameNumber))
@@ -851,26 +971,26 @@ extension Terminal {
     }
 
     private func handleKittyAnimationComposition(control: KittyGraphicsControl) {
-        guard let resolved = resolveExistingKittyImage(control: control) else {
+        // Phase 1: validate before detaching or mutating store state.
+        guard let imageId = resolveExistingKittyImageId(control: control) else {
             sendKittyError(control: control, message: control.imageId == nil && control.imageNumber == nil
                 ? "EINVAL: image ID or number required"
                 : "ENOENT: image not found")
             return
         }
-        guard case .rgba(let rootBytes, let imageWidth, let imageHeight) = resolved.image.payload else {
+        let store = kittyGraphicsStore
+        guard let (imageWidth, imageHeight, frameCount) = kittyImageMetadata(
+            in: store, imageId: imageId) else {
             sendKittyError(control: control, message: "EINVAL: image data incomplete")
             return
         }
-        var animation = resolved.image.animation ?? KittyGraphicsAnimation(frames: [
-            KittyGraphicsAnimationFrame(rgba: rootBytes, gapMilliseconds: 0)
-        ])
         let destinationFrame = control.columns
         let sourceFrame = control.rows
-        guard sourceFrame > 0, sourceFrame <= animation.frames.count else {
+        guard sourceFrame > 0, sourceFrame <= frameCount else {
             sendKittyError(control: control, message: "ENOENT: source frame not found")
             return
         }
-        guard destinationFrame > 0, destinationFrame <= animation.frames.count else {
+        guard destinationFrame > 0, destinationFrame <= frameCount else {
             sendKittyError(control: control, message: "ENOENT: destination frame not found")
             return
         }
@@ -897,37 +1017,104 @@ extension Terminal {
             sendKittyError(control: control, message: "EINVAL: source and destination rectangles overlap")
             return
         }
-        let source = animation.frames[sourceFrame - 1].rgba
-        composeKittyCanvasPixels(
-            destination: &animation.frames[destinationFrame - 1].rgba,
-            source: source,
-            canvasWidth: imageWidth,
-            width: width,
-            height: height,
-            sourceX: sourceX,
-            sourceY: sourceY,
-            destinationX: control.cropX,
-            destinationY: control.cropY,
-            overwrite: control.cursorPolicy != 0)
-        var image = resolved.image
-        if animation.frames.count == 1 {
+
+        // Phase 2: tight detach -> compose -> re-insert scope.
+        guard var image = store.imagesById.removeValue(forKey: imageId) else {
+            sendKittyError(control: control, message: "ENOENT: image not found")
+            return
+        }
+        let overwrite = control.cursorPolicy != 0
+        let srcIndex = sourceFrame - 1
+        let dstIndex = destinationFrame - 1
+        var needsRedraw = false
+
+        if frameCount == 1 {
+            // Handles both root-only images (`image.animation == nil`) and
+            // 1-frame animations created by `a=f,r=1`, collapsing `animation`
+            // back to `nil`.
+            var rootBytes: [UInt8]
+            if var animation = Self.takeAnimation(from: &image) {
+                _ = Self.takeRootPixels(from: &image)
+                rootBytes = Self.takeFirstFramePixels(from: &animation)
+            } else {
+                rootBytes = Self.takeRootPixels(from: &image)
+            }
+            composeKittyCanvasPixelsInPlace(
+                canvas: &rootBytes,
+                canvasWidth: imageWidth,
+                width: width,
+                height: height,
+                sourceX: sourceX,
+                sourceY: sourceY,
+                destinationX: control.cropX,
+                destinationY: control.cropY,
+                overwrite: overwrite)
             image.payload = .rgba(
-                bytes: animation.frames[0].rgba,
+                bytes: rootBytes,
                 width: imageWidth,
                 height: imageHeight)
             image.animation = nil
-        } else {
+            image.contentGeneration = nextKittyGeneration()
+            needsRedraw = true
+        } else if var animation = Self.takeAnimation(from: &image) {
+            if dstIndex == 0 {
+                _ = Self.takeRootPixels(from: &image)
+            }
+            if srcIndex == dstIndex {
+                composeKittyCanvasPixelsInPlace(
+                    canvas: &animation.frames[dstIndex].rgba,
+                    canvasWidth: imageWidth,
+                    width: width,
+                    height: height,
+                    sourceX: sourceX,
+                    sourceY: sourceY,
+                    destinationX: control.cropX,
+                    destinationY: control.cropY,
+                    overwrite: overwrite)
+            } else if overwrite
+                && width == imageWidth
+                && height == imageHeight
+                && sourceX == 0
+                && sourceY == 0
+                && control.cropX == 0
+                && control.cropY == 0 {
+                animation.frames[dstIndex].rgba = animation.frames[srcIndex].rgba
+            } else {
+                let source = animation.frames[srcIndex].rgba
+                composeKittyCanvasPixels(
+                    destination: &animation.frames[dstIndex].rgba,
+                    source: source,
+                    canvasWidth: imageWidth,
+                    width: width,
+                    height: height,
+                    sourceX: sourceX,
+                    sourceY: sourceY,
+                    destinationX: control.cropX,
+                    destinationY: control.cropY,
+                    overwrite: overwrite)
+            }
+            if dstIndex == 0 {
+                image.payload = .rgba(
+                    bytes: animation.frames[0].rgba,
+                    width: imageWidth,
+                    height: imageHeight)
+            }
+            if dstIndex == animation.currentIndex {
+                image.contentGeneration = nextKittyGeneration()
+                needsRedraw = true
+            }
             image.animation = animation
         }
-        if destinationFrame - 1 == animation.currentIndex {
-            image.contentGeneration = nextKittyGeneration()
+        store.imagesById[imageId] = image
+
+        // Phase 3: post-commit side effects with `image` back in `store.imagesById`.
+        if needsRedraw {
             updateFullScreen()
         }
-        kittyGraphicsState.imagesById[resolved.imageId] = image
         _ = nextKittyGeneration()
         sendKittyOk(
             control: control,
-            imageId: resolved.imageId,
+            imageId: imageId,
             imageNumber: control.imageNumber,
             placementId: control.placementId)
     }
@@ -3082,7 +3269,7 @@ extension Terminal {
         Set(kittyGraphicsState.placementsByKey.values.map(\.imageId))
     }
 
-    private func composeKittyPixels(
+    func composeKittyPixels(
         destination: inout [UInt8],
         destinationWidth: Int,
         destinationHeight: Int,
@@ -3101,21 +3288,19 @@ extension Terminal {
         let copyWidth = min(sourceWidth - sourceStartX, destinationWidth - startX)
         let copyHeight = min(sourceHeight - sourceStartY, destinationHeight - startY)
         guard copyWidth > 0, copyHeight > 0 else { return }
-        for row in 0..<copyHeight {
-            for column in 0..<copyWidth {
-                let destinationIndex = ((startY + row) * destinationWidth + startX + column) * 4
-                let sourceIndex = ((sourceStartY + row) * sourceWidth + sourceStartX + column) * 4
-                composeKittyPixel(
-                    destination: &destination,
-                    destinationIndex: destinationIndex,
-                    source: source,
-                    sourceIndex: sourceIndex,
-                    overwrite: overwrite)
-            }
-        }
+        Self.composeKittyRect(
+            destination: &destination,
+            destinationStrideBytes: destinationWidth * 4,
+            destinationOffsetBytes: (startY * destinationWidth + startX) * 4,
+            source: source,
+            sourceStrideBytes: sourceWidth * 4,
+            sourceOffsetBytes: (sourceStartY * sourceWidth + sourceStartX) * 4,
+            width: copyWidth,
+            height: copyHeight,
+            overwrite: overwrite)
     }
 
-    private func composeKittyCanvasPixels(
+    func composeKittyCanvasPixels(
         destination: inout [UInt8],
         source: [UInt8],
         canvasWidth: Int,
@@ -3127,48 +3312,381 @@ extension Terminal {
         destinationY: Int,
         overwrite: Bool
     ) {
-        for row in 0..<height {
-            for column in 0..<width {
-                let destinationIndex = ((destinationY + row) * canvasWidth + destinationX + column) * 4
-                let sourceIndex = ((sourceY + row) * canvasWidth + sourceX + column) * 4
-                composeKittyPixel(
-                    destination: &destination,
-                    destinationIndex: destinationIndex,
-                    source: source,
-                    sourceIndex: sourceIndex,
-                    overwrite: overwrite)
+        guard width > 0, height > 0 else { return }
+        let strideBytes = canvasWidth * 4
+        Self.composeKittyRect(
+            destination: &destination,
+            destinationStrideBytes: strideBytes,
+            destinationOffsetBytes: (destinationY * canvasWidth + destinationX) * 4,
+            source: source,
+            sourceStrideBytes: strideBytes,
+            sourceOffsetBytes: (sourceY * canvasWidth + sourceX) * 4,
+            width: width,
+            height: height,
+            overwrite: overwrite)
+    }
+
+    func composeKittyCanvasPixelsInPlace(
+        canvas: inout [UInt8],
+        canvasWidth: Int,
+        width: Int,
+        height: Int,
+        sourceX: Int,
+        sourceY: Int,
+        destinationX: Int,
+        destinationY: Int,
+        overwrite: Bool
+    ) {
+        guard width > 0, height > 0 else { return }
+        precondition(!kittyRectanglesOverlap(
+            x1: sourceX, y1: sourceY,
+            x2: destinationX, y2: destinationY,
+            width: width, height: height))
+        let strideBytes = canvasWidth * 4
+        let rowBytes = width * 4
+        let destinationOffsetBytes = (destinationY * canvasWidth + destinationX) * 4
+        let sourceOffsetBytes = (sourceY * canvasWidth + sourceX) * 4
+        let destinationEnd = destinationOffsetBytes + (height - 1) * strideBytes + rowBytes
+        let sourceEnd = sourceOffsetBytes + (height - 1) * strideBytes + rowBytes
+        precondition(destinationOffsetBytes >= 0 && destinationEnd <= canvas.count)
+        precondition(sourceOffsetBytes >= 0 && sourceEnd <= canvas.count)
+
+        if overwrite {
+            canvas.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                for row in 0..<height {
+                    let rowOffset = row * strideBytes
+                    let dstRow = base + destinationOffsetBytes + rowOffset
+                    let srcRow = UnsafeRawPointer(base + sourceOffsetBytes + rowOffset)
+                    dstRow.copyMemory(from: srcRow, byteCount: rowBytes)
+                }
+            }
+            return
+        }
+
+        #if canImport(Accelerate)
+        Self.blendKittyRectInPlaceWithAccelerate(
+            canvas: &canvas,
+            strideBytes: strideBytes,
+            destinationOffsetBytes: destinationOffsetBytes,
+            sourceOffsetBytes: sourceOffsetBytes,
+            width: width,
+            height: height)
+        #else
+        Self.blendKittyRectInPlaceWithSpan(
+            canvas: &canvas,
+            strideBytes: strideBytes,
+            destinationOffsetBytes: destinationOffsetBytes,
+            sourceOffsetBytes: sourceOffsetBytes,
+            rowBytes: rowBytes,
+            height: height)
+        #endif
+    }
+
+    private static func composeKittyRect(
+        destination: inout [UInt8],
+        destinationStrideBytes: Int,
+        destinationOffsetBytes: Int,
+        source: [UInt8],
+        sourceStrideBytes: Int,
+        sourceOffsetBytes: Int,
+        width: Int,
+        height: Int,
+        overwrite: Bool
+    ) {
+        let rowBytes = width * 4
+        guard rowBytes > 0, height > 0 else { return }
+        let destinationEnd = destinationOffsetBytes + (height - 1) * destinationStrideBytes + rowBytes
+        let sourceEnd = sourceOffsetBytes + (height - 1) * sourceStrideBytes + rowBytes
+        precondition(destinationOffsetBytes >= 0 && destinationEnd <= destination.count)
+        precondition(sourceOffsetBytes >= 0 && sourceEnd <= source.count)
+
+        if overwrite {
+            if rowBytes == destinationStrideBytes && rowBytes == sourceStrideBytes {
+                let totalBytes = rowBytes * height
+                destination.replaceSubrange(
+                    destinationOffsetBytes..<(destinationOffsetBytes + totalBytes),
+                    with: source[sourceOffsetBytes..<(sourceOffsetBytes + totalBytes)])
+            } else {
+                for row in 0..<height {
+                    let dstStart = destinationOffsetBytes + row * destinationStrideBytes
+                    let srcStart = sourceOffsetBytes + row * sourceStrideBytes
+                    destination.replaceSubrange(
+                        dstStart..<(dstStart + rowBytes),
+                        with: source[srcStart..<(srcStart + rowBytes)])
+                }
+            }
+            return
+        }
+
+        #if canImport(Accelerate)
+        blendKittyRectWithAccelerate(
+            destination: &destination,
+            destinationStrideBytes: destinationStrideBytes,
+            destinationOffsetBytes: destinationOffsetBytes,
+            source: source,
+            sourceStrideBytes: sourceStrideBytes,
+            sourceOffsetBytes: sourceOffsetBytes,
+            width: width,
+            height: height)
+        #else
+        blendKittyRectWithSpan(
+            destination: &destination,
+            destinationStrideBytes: destinationStrideBytes,
+            destinationOffsetBytes: destinationOffsetBytes,
+            source: source,
+            sourceStrideBytes: sourceStrideBytes,
+            sourceOffsetBytes: sourceOffsetBytes,
+            rowBytes: rowBytes,
+            height: height)
+        #endif
+    }
+
+    #if canImport(Accelerate)
+    private static let kittyRgbaToArgbPermuteMap: [UInt8] = [3, 0, 1, 2]
+    private static let kittyArgbToRgbaPermuteMap: [UInt8] = [1, 2, 3, 0]
+
+    static func blendKittyRectWithAccelerate(
+        destination: inout [UInt8],
+        destinationStrideBytes: Int,
+        destinationOffsetBytes: Int,
+        source: [UInt8],
+        sourceStrideBytes: Int,
+        sourceOffsetBytes: Int,
+        width: Int,
+        height: Int
+    ) {
+        let rowBytes = width * 4
+        guard rowBytes > 0, height > 0 else { return }
+        let destinationEnd = destinationOffsetBytes + (height - 1) * destinationStrideBytes + rowBytes
+        let sourceEnd = sourceOffsetBytes + (height - 1) * sourceStrideBytes + rowBytes
+        precondition(destinationOffsetBytes >= 0 && destinationEnd <= destination.count)
+        precondition(sourceOffsetBytes >= 0 && sourceEnd <= source.count)
+
+        destination.withUnsafeMutableBytes { dstRaw in
+            source.withUnsafeBytes { srcRaw in
+                guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
+                blendKittyRectWithAcceleratePointers(
+                    destination: dstBase + destinationOffsetBytes,
+                    destinationStrideBytes: destinationStrideBytes,
+                    source: srcBase + sourceOffsetBytes,
+                    sourceStrideBytes: sourceStrideBytes,
+                    width: width,
+                    height: height)
             }
         }
     }
 
-    private func composeKittyPixel(
-        destination: inout [UInt8],
-        destinationIndex: Int,
-        source: [UInt8],
-        sourceIndex: Int,
-        overwrite: Bool
+    static func blendKittyRectInPlaceWithAccelerate(
+        canvas: inout [UInt8],
+        strideBytes: Int,
+        destinationOffsetBytes: Int,
+        sourceOffsetBytes: Int,
+        width: Int,
+        height: Int
     ) {
-        if overwrite {
-            destination[destinationIndex..<(destinationIndex + 4)] = source[sourceIndex..<(sourceIndex + 4)]
-            return
+        let rowBytes = width * 4
+        guard rowBytes > 0, height > 0 else { return }
+        let destinationEnd = destinationOffsetBytes + (height - 1) * strideBytes + rowBytes
+        let sourceEnd = sourceOffsetBytes + (height - 1) * strideBytes + rowBytes
+        precondition(destinationOffsetBytes >= 0 && destinationEnd <= canvas.count)
+        precondition(sourceOffsetBytes >= 0 && sourceEnd <= canvas.count)
+
+        canvas.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            blendKittyRectWithAcceleratePointers(
+                destination: base + destinationOffsetBytes,
+                destinationStrideBytes: strideBytes,
+                source: UnsafeRawPointer(base + sourceOffsetBytes),
+                sourceStrideBytes: strideBytes,
+                width: width,
+                height: height)
         }
-        let sourceAlpha = Int(source[sourceIndex + 3])
-        if sourceAlpha == 0 { return }
-        if sourceAlpha == 255 || destination[destinationIndex + 3] == 0 {
-            destination[destinationIndex..<(destinationIndex + 4)] = source[sourceIndex..<(sourceIndex + 4)]
-            return
+    }
+
+    private static func blendKittyRectWithAcceleratePointers(
+        destination: UnsafeMutableRawPointer,
+        destinationStrideBytes: Int,
+        source: UnsafeRawPointer,
+        sourceStrideBytes: Int,
+        width: Int,
+        height: Int
+    ) {
+        let rowBytes = width * 4
+        let stripeRows = min(height, 64)
+        let flags = vImage_Flags(width * height < 16_384 ? kvImageDoNotTile : kvImageNoFlags)
+        var srcScratch = [UInt8](repeating: 0, count: stripeRows * rowBytes)
+        srcScratch.withUnsafeMutableBytes { scratchRaw in
+            guard let scratchBase = scratchRaw.baseAddress else { return }
+            var y = 0
+            while y < height {
+                let rows = min(stripeRows, height - y)
+                var srcBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: source + y * sourceStrideBytes),
+                    height: vImagePixelCount(rows),
+                    width: vImagePixelCount(width),
+                    rowBytes: sourceStrideBytes)
+                var scratchBuf = vImage_Buffer(
+                    data: scratchBase,
+                    height: vImagePixelCount(rows),
+                    width: vImagePixelCount(width),
+                    rowBytes: rowBytes)
+                var dstBuf = vImage_Buffer(
+                    data: destination + y * destinationStrideBytes,
+                    height: vImagePixelCount(rows),
+                    width: vImagePixelCount(width),
+                    rowBytes: destinationStrideBytes)
+                var err = vImagePermuteChannels_ARGB8888(
+                    &srcBuf, &scratchBuf, kittyRgbaToArgbPermuteMap, flags)
+                precondition(err == kvImageNoError, "vImagePermuteChannels_ARGB8888(src) failed: \(err)")
+                err = vImagePermuteChannels_ARGB8888(
+                    &dstBuf, &dstBuf, kittyRgbaToArgbPermuteMap, flags)
+                precondition(err == kvImageNoError, "vImagePermuteChannels_ARGB8888(dst) failed: \(err)")
+                err = vImageAlphaBlend_ARGB8888(&scratchBuf, &dstBuf, &dstBuf, flags)
+                precondition(err == kvImageNoError, "vImageAlphaBlend_ARGB8888 failed: \(err)")
+                err = vImagePermuteChannels_ARGB8888(
+                    &dstBuf, &dstBuf, kittyArgbToRgbaPermuteMap, flags)
+                precondition(err == kvImageNoError, "vImagePermuteChannels_ARGB8888(out) failed: \(err)")
+                y += rows
+            }
         }
-        let destinationAlpha = Int(destination[destinationIndex + 3])
-        let inverseSourceAlpha = 255 - sourceAlpha
-        let outputAlphaNumerator = sourceAlpha * 255 + destinationAlpha * inverseSourceAlpha
-        let outputAlpha = (outputAlphaNumerator + 127) / 255
-        for component in 0..<3 {
-            let numerator = Int(source[sourceIndex + component]) * sourceAlpha * 255 +
-                Int(destination[destinationIndex + component]) * destinationAlpha * inverseSourceAlpha
-            destination[destinationIndex + component] = UInt8(
-                min(255, (numerator + outputAlphaNumerator / 2) / outputAlphaNumerator))
+    }
+    #endif
+
+    @available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, watchOS 26.0, *)
+    static func blendKittyRectWithSpan(
+        destination: inout [UInt8],
+        destinationStrideBytes: Int,
+        destinationOffsetBytes: Int,
+        source: [UInt8],
+        sourceStrideBytes: Int,
+        sourceOffsetBytes: Int,
+        rowBytes: Int,
+        height: Int
+    ) {
+        guard rowBytes > 0, height > 0 else { return }
+        let destinationEnd = destinationOffsetBytes + (height - 1) * destinationStrideBytes + rowBytes
+        let sourceEnd = sourceOffsetBytes + (height - 1) * sourceStrideBytes + rowBytes
+        precondition(destinationOffsetBytes >= 0 && destinationEnd <= destination.count)
+        precondition(sourceOffsetBytes >= 0 && sourceEnd <= source.count)
+
+        var dst = destination.mutableSpan
+        let src = source.span
+        for row in 0..<height {
+            var dstIndex = destinationOffsetBytes + row * destinationStrideBytes
+            var srcIndex = sourceOffsetBytes + row * sourceStrideBytes
+            let rowEnd = srcIndex + rowBytes
+            while srcIndex < rowEnd {
+                let sourceAlpha = UInt32(src[srcIndex &+ 3])
+                if sourceAlpha == 0 {
+                    if dst[dstIndex &+ 3] == 0 {
+                        dst[dstIndex] = 0
+                        dst[dstIndex &+ 1] = 0
+                        dst[dstIndex &+ 2] = 0
+                    }
+                    srcIndex &+= 4
+                    dstIndex &+= 4
+                    continue
+                }
+                let destinationAlpha = UInt32(dst[dstIndex &+ 3])
+                if sourceAlpha == 255 || destinationAlpha == 0 {
+                    dst[dstIndex] = src[srcIndex]
+                    dst[dstIndex &+ 1] = src[srcIndex &+ 1]
+                    dst[dstIndex &+ 2] = src[srcIndex &+ 2]
+                    dst[dstIndex &+ 3] = src[srcIndex &+ 3]
+                    srcIndex &+= 4
+                    dstIndex &+= 4
+                    continue
+                }
+                let inverseSourceAlpha = 255 &- sourceAlpha
+                let sourceWeight = sourceAlpha &* 255
+                let destinationWeight = destinationAlpha &* inverseSourceAlpha
+                let outputAlphaNumerator = sourceWeight &+ destinationWeight
+                let halfNumerator = outputAlphaNumerator >> 1
+                dst[dstIndex] = UInt8(truncatingIfNeeded:
+                    (UInt32(src[srcIndex]) &* sourceWeight
+                        &+ UInt32(dst[dstIndex]) &* destinationWeight
+                        &+ halfNumerator) / outputAlphaNumerator)
+                dst[dstIndex &+ 1] = UInt8(truncatingIfNeeded:
+                    (UInt32(src[srcIndex &+ 1]) &* sourceWeight
+                        &+ UInt32(dst[dstIndex &+ 1]) &* destinationWeight
+                        &+ halfNumerator) / outputAlphaNumerator)
+                dst[dstIndex &+ 2] = UInt8(truncatingIfNeeded:
+                    (UInt32(src[srcIndex &+ 2]) &* sourceWeight
+                        &+ UInt32(dst[dstIndex &+ 2]) &* destinationWeight
+                        &+ halfNumerator) / outputAlphaNumerator)
+                dst[dstIndex &+ 3] = UInt8(truncatingIfNeeded: (outputAlphaNumerator &+ 127) / 255)
+                srcIndex &+= 4
+                dstIndex &+= 4
+            }
         }
-        destination[destinationIndex + 3] = UInt8(min(255, outputAlpha))
+    }
+
+    @available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, watchOS 26.0, *)
+    static func blendKittyRectInPlaceWithSpan(
+        canvas: inout [UInt8],
+        strideBytes: Int,
+        destinationOffsetBytes: Int,
+        sourceOffsetBytes: Int,
+        rowBytes: Int,
+        height: Int
+    ) {
+        guard rowBytes > 0, height > 0 else { return }
+        let destinationEnd = destinationOffsetBytes + (height - 1) * strideBytes + rowBytes
+        let sourceEnd = sourceOffsetBytes + (height - 1) * strideBytes + rowBytes
+        precondition(destinationOffsetBytes >= 0 && destinationEnd <= canvas.count)
+        precondition(sourceOffsetBytes >= 0 && sourceEnd <= canvas.count)
+
+        var span = canvas.mutableSpan
+        for row in 0..<height {
+            let rowOffset = row * strideBytes
+            var dstIndex = destinationOffsetBytes + rowOffset
+            var srcIndex = sourceOffsetBytes + rowOffset
+            let rowEnd = srcIndex + rowBytes
+            while srcIndex < rowEnd {
+                let sourceAlpha = UInt32(span[srcIndex &+ 3])
+                if sourceAlpha == 0 {
+                    if span[dstIndex &+ 3] == 0 {
+                        span[dstIndex] = 0
+                        span[dstIndex &+ 1] = 0
+                        span[dstIndex &+ 2] = 0
+                    }
+                    srcIndex &+= 4
+                    dstIndex &+= 4
+                    continue
+                }
+                let destinationAlpha = UInt32(span[dstIndex &+ 3])
+                if sourceAlpha == 255 || destinationAlpha == 0 {
+                    span[dstIndex] = span[srcIndex]
+                    span[dstIndex &+ 1] = span[srcIndex &+ 1]
+                    span[dstIndex &+ 2] = span[srcIndex &+ 2]
+                    span[dstIndex &+ 3] = span[srcIndex &+ 3]
+                    srcIndex &+= 4
+                    dstIndex &+= 4
+                    continue
+                }
+                let inverseSourceAlpha = 255 &- sourceAlpha
+                let sourceWeight = sourceAlpha &* 255
+                let destinationWeight = destinationAlpha &* inverseSourceAlpha
+                let outputAlphaNumerator = sourceWeight &+ destinationWeight
+                let halfNumerator = outputAlphaNumerator >> 1
+                span[dstIndex] = UInt8(truncatingIfNeeded:
+                    (UInt32(span[srcIndex]) &* sourceWeight
+                        &+ UInt32(span[dstIndex]) &* destinationWeight
+                        &+ halfNumerator) / outputAlphaNumerator)
+                span[dstIndex &+ 1] = UInt8(truncatingIfNeeded:
+                    (UInt32(span[srcIndex &+ 1]) &* sourceWeight
+                        &+ UInt32(span[dstIndex &+ 1]) &* destinationWeight
+                        &+ halfNumerator) / outputAlphaNumerator)
+                span[dstIndex &+ 2] = UInt8(truncatingIfNeeded:
+                    (UInt32(span[srcIndex &+ 2]) &* sourceWeight
+                        &+ UInt32(span[dstIndex &+ 2]) &* destinationWeight
+                        &+ halfNumerator) / outputAlphaNumerator)
+                span[dstIndex &+ 3] = UInt8(truncatingIfNeeded: (outputAlphaNumerator &+ 127) / 255)
+                srcIndex &+= 4
+                dstIndex &+= 4
+            }
+        }
     }
 
     private func kittyRectanglesOverlap(
