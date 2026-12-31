@@ -87,11 +87,11 @@ in programs such as `cat`. The server's own signal state does not change.
 
 Each session sets `TMPDIR` to a private directory. Kitty graphics file transfers
 (`t=f` and `t=t`) can read regular files in that directory. Temporary transfers
-(`t=t`) also require names that start with `tty-graphics-protocol`. The server
-checks ownership, rejects links and
-path traversal, and limits files to 64 MiB. It converts these files to direct
-Kitty chunks with at most 4096 base64 bytes each. The output queue still applies
-backpressure. Other local paths stay unsupported. Temporary transfers delete
+(`t=t`) also require `tty-graphics-protocol` in the file name or in the name of a
+subdirectory below the private directory. The server checks ownership, rejects
+links and path traversal, and limits files to 64 MiB. It converts these files to
+direct Kitty chunks with at most 4096 base64 bytes each. The output queue still
+applies backpressure. Other local paths stay unsupported. Temporary transfers delete
 the file after delivery; session close removes the private directory. The
 browser engine can impose a lower total image limit.
 

@@ -236,9 +236,12 @@ final class KittyFileTransfer: @unchecked Sendable {
     private func openFile(_ path: String, temporary: Bool) -> OpenFile? {
         let prefix = temporaryDirectory.path + "/"
         guard path.hasPrefix(prefix) else { return nil }
-        let components = path.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: false)
+        let relativePath = path.dropFirst(prefix.count)
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        // Clients such as tg put the marker in a subdirectory, not in the file name.
         guard !components.isEmpty, components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
-              let last = components.last, !temporary || last.hasPrefix("tty-graphics-protocol") else { return nil }
+              let last = components.last,
+              !temporary || relativePath.contains("tty-graphics-protocol") else { return nil }
         var parent = dup(directoryFD)
         guard parent >= 0 else { return nil }
         for component in components.dropLast() {
