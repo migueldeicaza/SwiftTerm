@@ -6714,7 +6714,7 @@ open class Terminal {
     // http://vt100.net/docs/vt220-rm/table4-10.html
     //
     /* ! - CSI ! p   Soft terminal reset (DECSTR). */
-    func cmdSoftReset ()
+    func cmdSoftReset (resetCursorStyle: Bool = true)
     {
         setCurrentBidiState(options.initialBidiState)
         bidiArrowKeySwap = options.initialBidiArrowKeySwap
@@ -6724,7 +6724,9 @@ open class Terminal {
         let wasCursorHidden = cursorHidden
         let paletteModified = ansiColors != defaultAnsiColors
         cursorHidden = false
-        cursorBlink = false
+        if resetCursorStyle {
+            cursorBlink = false
+        }
         setInsertMode(false)
         keyboardActionMode = false
         sendReceiveMode = true
@@ -6754,12 +6756,14 @@ open class Terminal {
         conformance = .vt500
         activeHyperlink = nil
         lineFeedMode = options.convertEol
-        setCursorStyle(defaultCursorStyle)
         if paletteModified {
             resetAllColors()
         }
         if wasCursorHidden {
             tdel?.showCursor(source: self)
+        }
+        if resetCursorStyle {
+            setCursorStyle(defaultCursorStyle)
         }
         // MIGUEL TODO:
         // TODO: audit any new variables, those in setup might be useful
@@ -6770,6 +6774,13 @@ open class Terminal {
     public func softReset ()
     {
         cmdSoftReset()
+    }
+
+    /// Soft-reset path used by `TerminalView.resize(cols:rows:)`, which must not
+    /// clobber a cursor shape or blink state set by the running application or host.
+    func softResetPreservingCursorStyle ()
+    {
+        cmdSoftReset(resetCursorStyle: false)
     }
     
     //
@@ -8809,7 +8820,12 @@ open class Terminal {
     /// for a soft reset see `softReset`
     public func resetToInitialState ()
     {
-        parser.reset (self)
+        // Only reset the parser when called outside an active parse; resetting
+        // during a delegate callback inside `parse` would drop any trailing
+        // incomplete escape sequence in the same chunk.
+        if parseDepth == 0 {
+            parser.reset (self)
+        }
         setCurrentBidiState(options.initialBidiState)
         bidiArrowKeySwap = options.initialBidiArrowKeySwap
         options.rows = rows
@@ -8826,10 +8842,10 @@ open class Terminal {
             resetAllColors ()
         }
         clearAllKittyImages()
-        setCursorStyle(defaultCursorStyle)
         if wasCursorHidden {
             tdel?.showCursor(source: self)
         }
+        setCursorStyle(defaultCursorStyle)
         refresh (startRow: 0, endRow: rows-1)
         syncScrollArea ()
         // A full reset replaces the buffer, so the view's scroll geometry — which

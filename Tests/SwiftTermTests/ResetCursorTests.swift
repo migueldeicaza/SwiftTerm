@@ -7,11 +7,21 @@ struct ResetCursorTests {
     private final class CursorDelegate: TerminalDelegate {
         var visibility: [Bool] = []
         var styles: [CursorStyle] = []
+        var events: [String] = []
 
         func send(source: Terminal, data: ArraySlice<UInt8>) {}
-        func hideCursor(source: Terminal) { visibility.append(false) }
-        func showCursor(source: Terminal) { visibility.append(true) }
-        func cursorStyleChanged(source: Terminal, newStyle: CursorStyle) { styles.append(newStyle) }
+        func hideCursor(source: Terminal) {
+            visibility.append(false)
+            events.append("hideCursor")
+        }
+        func showCursor(source: Terminal) {
+            visibility.append(true)
+            events.append("showCursor")
+        }
+        func cursorStyleChanged(source: Terminal, newStyle: CursorStyle) {
+            styles.append(newStyle)
+            events.append("cursorStyleChanged")
+        }
     }
 
     @Test(arguments: [false, true], [false, true])
@@ -41,6 +51,10 @@ struct ResetCursorTests {
         #expect(cursor.style == defaultStyle)
         #expect(delegate.visibility == [false, true])
         #expect(delegate.styles == [overriddenCursor.style, defaultStyle])
+        // showCursor must precede cursorStyleChanged so hosts that fold
+        // visibility into cursorStyleChanged (e.g. WasmTerminalHost) observe
+        // visible: true on the reset event.
+        #expect(delegate.events == ["hideCursor", "cursorStyleChanged", "showCursor", "cursorStyleChanged"])
     }
 
     @Test(arguments: [false, true])
@@ -116,6 +130,10 @@ struct ResetCursorTests {
         #expect(cursor.style == defaultStyle)
         #expect(delegate.visibility == [false, true])
         #expect(delegate.styles == [overriddenCursor.style, defaultStyle])
+        // showCursor must precede cursorStyleChanged so hosts that fold
+        // visibility into cursorStyleChanged (e.g. WasmTerminalHost) observe
+        // visible: true on the reset event.
+        #expect(delegate.events == ["hideCursor", "cursorStyleChanged", "showCursor", "cursorStyleChanged"])
     }
 
     @Test(arguments: [false, true])
@@ -154,6 +172,43 @@ struct ResetCursorTests {
 
         view.feed(text: "\u{1b}[!p")
         #expect(view.terminalStateSnapshot().cursorStyle == .steadyBar)
+    }
+
+    @MainActor
+    @Test func terminalViewResizePreservesCursorStyleAndBlinkAndDrawsAFrame() async {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 400, height: 240),
+                                options: TerminalOptions(cursorStyle: .steadyBlock))
+        view.frameDriver.invalidate()
+        let source = ManualTickSource()
+        let driver = FrameDriver(tickSource: source)
+        driver.onTick = { [weak view] in view?.frameTick() }
+        view.frameDriver = driver
+        defer { driver.invalidate() }
+
+        func drainMain() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+
+        // Override both cursor shape and ?12h blink, then flush initial frames.
+        view.feed(text: "\u{1b}[6 q\u{1b}[?12hhello")
+        await drainMain(); source.tick(); await drainMain()
+        for _ in 0..<FrameDriver.idleTickLimit { source.tick() }
+        await drainMain()
+
+        let beforeResize = view.terminal.makeRenderSnapshot(scope: .full).cursor
+        #expect(beforeResize.style == .steadyBar)
+        #expect(beforeResize.blink)
+        let framesBefore = driver.currentCounters.frames
+
+        view.resize(cols: 40, rows: 12)
+        await drainMain(); source.tick(); await drainMain()
+
+        let afterResize = view.terminal.makeRenderSnapshot(scope: .full).cursor
+        #expect(afterResize.style == .steadyBar)
+        #expect(afterResize.blink)
+        #expect(driver.currentCounters.frames > framesBefore)
     }
 #endif
 }

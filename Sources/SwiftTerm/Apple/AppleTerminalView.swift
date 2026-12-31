@@ -5527,12 +5527,13 @@ extension TerminalView {
                 rows: rows,
                 cellWidth: cellPixels.width,
                 cellHeight: cellPixels.height)
-            terminal.softReset()
+            terminal.softResetPreservingCursorStyle()
             // Search positions and highlight ranges are for the old layout.
             search?.invalidate()
         }
         terminalDelegate?.sizeChanged(source: self, newCols: cols, newRows: rows)
         updateScroller()
+        frameDriver.markDirty()
     }
 
     /**

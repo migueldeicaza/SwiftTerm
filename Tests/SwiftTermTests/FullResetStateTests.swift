@@ -265,7 +265,33 @@ struct FullResetStateTests {
         #expect(terminal.getCharData(col: 0, row: 0)?.attribute == CharData.defaultAttr)
     }
 
-#if os(macOS) || os(iOS)
+    @Test("Delegate calling resetToInitialState during a parse keeps trailing incomplete sequences intact")
+    func resetFromDelegateDuringParsePreservesTrailingIncompleteSequence() {
+        final class ResettingTitleDelegate: TerminalDelegate {
+            var didReset = false
+            func send(source: Terminal, data: ArraySlice<UInt8>) {}
+            func setTerminalTitle(source: Terminal, title: String) {
+                if title == "a" && !didReset {
+                    didReset = true
+                    source.resetToInitialState()
+                }
+            }
+        }
+
+        let delegate = ResettingTitleDelegate()
+        let terminal = Terminal(delegate: delegate, options: TerminalOptions(cols: 20, rows: 6))
+
+        // Chunk 1 triggers setTerminalTitle("a") -> resetToInitialState(), followed
+        // by an incomplete CSI sequence split across chunk 2.
+        terminal.feed(text: "\(esc)]2;a\u{07}\(esc)[3")
+        terminal.feed(text: "1mX")
+
+        #expect(delegate.didReset)
+        TerminalTestHarness.assertLineText(terminal.buffer, row: 0, equals: "X")
+        #expect(terminal.getCharData(col: 0, row: 0)?.attribute.fg == .ansi256(code: 1))
+    }
+
+#if os(macOS)
     @MainActor
     @Test("TerminalView clears its live progress report and timer on RIS")
     func terminalViewClearsProgressReportOnRis() async {
