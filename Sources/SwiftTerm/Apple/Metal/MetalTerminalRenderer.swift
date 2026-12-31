@@ -696,7 +696,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                 ? terminalView.buildAttributedString(row: row, line: line, cols: buffer.cols)
                 : nil
             let text = info.flatMap { MetalTextRow($0, line: line, view: terminalView) }
-            let reuse = entry?.reuseText(text, for: line, bidiRevision: bidiParagraphRevision) == true
+            let reuse = entry?.reuseText(text, for: line, generation: lineGeneration, bidiRevision: bidiParagraphRevision) == true
             if reuse {
                 rowCache[row] = entry
             }

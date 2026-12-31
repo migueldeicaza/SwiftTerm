@@ -76,9 +76,11 @@ struct RowCacheEntry {
     var buffers: RowDrawBuffers?
     var textRow: MetalTextRow? = nil
 
-    mutating func reuseText(_ updated: MetalTextRow?, for line: BufferLine, bidiRevision: Int) -> Bool {
+    mutating func reuseText(_ updated: MetalTextRow?, for line: BufferLine,
+                            generation: UInt64, bidiRevision: Int) -> Bool {
         guard lineRef === line, let updated, data != nil, textRow == updated else { return false }
-        generation = line.generation
+        // A feed during text construction must invalidate this entry on the next frame.
+        self.generation = generation
         bidiParagraphRevision = bidiRevision
         return true
     }
