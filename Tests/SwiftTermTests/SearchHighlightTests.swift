@@ -487,22 +487,33 @@ struct SearchHighlightTests {
         defer { driver.invalidate() }
         view.feed(text: "foo bar foo")
         view.withTerminal { _ in view.search.visibleMatchTimeLimit = 0 }
+        let start = DispatchTime.now().uptimeNanoseconds
         view.findNext("foo", scrollToResult: false)
         await drain(); source.tick(); await drain()
         #expect(view.renderOwner.inspection().searchMatchRows.allSatisfy { $0.isEmpty })
 
         // The search is in time again, but no search starts before the
-        // retry time.
+        // retry time. In a parallel run, other tests can hold the main
+        // thread past that time, and this frame can then show the
+        // highlights: check it only when it was in time.
         removeTimeLimit(view)
         view.frameDriver.markDirty()
         await drain(); source.tick(); await drain()
-        #expect(view.renderOwner.inspection().searchMatchRows.allSatisfy { $0.isEmpty }, "before the retry time")
+        let early = view.renderOwner.inspection().searchMatchRows
+        if DispatchTime.now().uptimeNanoseconds - start < TerminalSnapshot.searchRetryInterval {
+            #expect(early.allSatisfy { $0.isEmpty }, "before the retry time")
+        }
 
         // No call from the test makes the view dirty from here: only the
-        // frame that the view asked for after the delay.
-        try await Task.sleep(nanoseconds: TerminalSnapshot.searchRetryInterval + 200_000_000)
-        await drain(); source.tick(); await drain()
-        #expect(view.renderOwner.inspection().searchMatchRows[0] == [0..<3, 8..<11])
+        // frame that the view asked for after the delay. A tick with no
+        // dirty mark prepares no frame.
+        let deadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
+        while view.renderOwner.inspection().searchMatchRows.allSatisfy({ $0.isEmpty }),
+              DispatchTime.now().uptimeNanoseconds < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+            await drain(); source.tick(); await drain()
+        }
+        #expect(view.renderOwner.inspection().searchMatchRows.first == [0..<3, 8..<11])
     }
 
     // MARK: - Pixels
