@@ -4701,8 +4701,16 @@ final class MetalTerminalRenderer {
                     width: vImagePixelCount(scaledWidth),
                     rowBytes: scaledRowBytes)
                 // The channel order does not matter to the ARGB scaler.
-                succeeded = vImageScale_ARGB8888(
-                    &source, &destination, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError
+                guard vImageScale_ARGB8888(
+                    &source, &destination, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError else {
+                    return
+                }
+                // The resampling filter overshoots at sharp edges, which can
+                // leave a color above its alpha. The blend would add the excess
+                // light to the background.
+                var clipped = destination
+                succeeded = vImageClipToAlpha_RGBA8888(
+                    &destination, &clipped, vImage_Flags(kvImageNoFlags)) == kvImageNoError
             }
         }
         return succeeded ? scaled : nil

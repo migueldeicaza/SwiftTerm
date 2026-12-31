@@ -1011,6 +1011,22 @@ struct KittyRendererTests {
         }
     }
 
+    @Test func metalKittyScalingKeepsColorsWithinTranslucentAlpha() throws {
+        // Sharp white and black bars at half opacity make the filter overshoot.
+        let bars: [UInt8] = Array(repeating: [255, 255, 255, 128], count: 4).flatMap { $0 }
+            + Array(repeating: [0, 0, 0, 128], count: 4).flatMap { $0 }
+        let pixels = Array(repeating: bars, count: 1_250).flatMap { $0 }
+        let scaled = try #require(MetalTerminalRenderer.scaledPremultipliedKittyPixels(
+            bytes: pixels, width: 10_000, height: 1, scaledWidth: 8_192, scaledHeight: 1))
+        let excess = stride(from: 0, to: scaled.count, by: 4).filter { offset in
+            scaled[offset..<offset + 3].max()! > scaled[offset + 3]
+        }
+        #expect(excess.count == 0)
+        // Clipping must not flatten the bars.
+        #expect(scaled.contains(0))
+        #expect(stride(from: 0, to: scaled.count, by: 4).contains { scaled[$0] >= 127 })
+    }
+
     @Test func metalSnapshotImageAboveDeviceTextureLimitIsScaledDown() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             return
