@@ -203,37 +203,130 @@ struct KittyRendererTests {
             placementRect: CGRect(x: 0, y: 0, width: 20, height: 20),
             cellRect: CGRect(x: 0, y: 0, width: 20, height: 20),
             scale: 1))
-        #expect(abs(verticalCrop.uvRect.minY - 0.5) < 0.000_001)
+        #expect(abs(verticalCrop.uvRect.minY - 0.25) < 0.000_001)
         #expect(abs(verticalCrop.uvRect.height - 0.25) < 0.000_001)
+
+        // Top half of a Y-up placement rect maps to smaller top-left V than the bottom half.
+        let topCell = try #require(MetalTerminalRenderer.kittyVirtualImageGeometry(
+            source: KittyGraphicsPixelRect(x: 0, y: 1, width: 1, height: 2),
+            textureWidth: 1,
+            textureHeight: 4,
+            placementRect: CGRect(x: 0, y: 0, width: 20, height: 40),
+            cellRect: CGRect(x: 0, y: 20, width: 20, height: 20),
+            scale: 1))
+        let bottomCell = try #require(MetalTerminalRenderer.kittyVirtualImageGeometry(
+            source: KittyGraphicsPixelRect(x: 0, y: 1, width: 1, height: 2),
+            textureWidth: 1,
+            textureHeight: 4,
+            placementRect: CGRect(x: 0, y: 0, width: 20, height: 40),
+            cellRect: CGRect(x: 0, y: 0, width: 20, height: 20),
+            scale: 1))
+        #expect(abs(topCell.uvRect.minY - 0.25) < 0.000_001)
+        #expect(abs(topCell.uvRect.maxY - 0.5) < 0.000_001)
+        #expect(abs(bottomCell.uvRect.minY - 0.5) < 0.000_001)
+        #expect(abs(bottomCell.uvRect.maxY - 0.75) < 0.000_001)
     }
 
-    @Test func metalKittyTextureUploadPremultipliesStraightAlpha() {
-        let pixels = MetalTerminalRenderer.kittyPremultipliedRGBA([
-            255, 64, 0, 128,
-            10, 20, 30, 0,
-            1, 2, 3, 255
-        ])
-        #expect(pixels == [
+    private func collectPremultipliedKittyStrips(
+        bytes: [UInt8],
+        width: Int,
+        height: Int
+    ) -> (pixels: [UInt8], strips: [(row: Int, rowCount: Int)]) {
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        var strips: [(row: Int, rowCount: Int)] = []
+        MetalTerminalRenderer.forEachPremultipliedKittyStrip(
+            bytes: bytes,
+            width: width,
+            height: height
+        ) { row, rowCount, baseAddress, bytesPerRow in
+            #expect(bytesPerRow == width * 4)
+            strips.append((row, rowCount))
+            let byteCount = rowCount * bytesPerRow
+            let slice = UnsafeBufferPointer(
+                start: baseAddress.assumingMemoryBound(to: UInt8.self),
+                count: byteCount)
+            let startOffset = row * bytesPerRow
+            pixels.replaceSubrange(startOffset..<(startOffset + byteCount), with: slice)
+        }
+        return (pixels, strips)
+    }
+
+    @Test func metalKittyTextureUploadPremultipliesStraightAlphaInStrips() {
+        let spot = collectPremultipliedKittyStrips(
+            bytes: [
+                255, 64, 0, 128,
+                10, 20, 30, 0,
+                1, 2, 3, 255
+            ],
+            width: 3,
+            height: 1)
+        #expect(spot.strips.count == 1)
+        #expect(spot.strips[0].row == 0)
+        #expect(spot.strips[0].rowCount == 1)
+        #expect(spot.pixels == [
             128, 32, 0, 128,
             0, 0, 0, 0,
             1, 2, 3, 255
         ])
-    }
 
-    @Test func metalKittyTextureUploadConvertsTopFirstRowsToBottomLeftOrigin() {
-        // A red top row and blue bottom row make a vertical mirror visible.
-        let pixels = MetalTerminalRenderer.kittyPremultipliedRGBA(
-            [
-                255, 0, 0, 255,
-                0, 0, 255, 255
-            ],
-            width: 1,
-            height: 2,
-            flipVertically: true)
-        #expect(pixels == [
-            0, 0, 255, 255,
-            255, 0, 0, 255
-        ])
+        // Exhaustively verify all 256x256 (channel, alpha) pairs across 4 strips of 64 rows.
+        let width = 256
+        let height = 256
+        var input = [UInt8](repeating: 0, count: width * height * 4)
+        var expected = [UInt8](repeating: 0, count: width * height * 4)
+        for alpha in 0..<256 {
+            for channel in 0..<256 {
+                let offset = (alpha * width + channel) * 4
+                let c = UInt8(channel)
+                let a = UInt8(alpha)
+                let g = UInt8(255 - channel)
+                let b = UInt8((channel &* 3) & 255)
+                input[offset] = c
+                input[offset + 1] = g
+                input[offset + 2] = b
+                input[offset + 3] = a
+                expected[offset] = UInt8((Int(c) * alpha + 127) / 255)
+                expected[offset + 1] = UInt8((Int(g) * alpha + 127) / 255)
+                expected[offset + 2] = UInt8((Int(b) * alpha + 127) / 255)
+                expected[offset + 3] = a
+            }
+        }
+        let exhaustive = collectPremultipliedKittyStrips(bytes: input, width: width, height: height)
+        #expect(exhaustive.strips.count == 4)
+        #expect(exhaustive.strips[0] == (0, 64))
+        #expect(exhaustive.strips[1] == (64, 64))
+        #expect(exhaustive.strips[2] == (128, 64))
+        #expect(exhaustive.strips[3] == (192, 64))
+        #expect(exhaustive.pixels == expected)
+
+        // Verify non-multiple-of-64 heights preserve strip boundaries and top-first row order.
+        for testHeight in [1, 63, 64, 65, 130] {
+            let testWidth = 5
+            var src = [UInt8](repeating: 0, count: testWidth * testHeight * 4)
+            var want = [UInt8](repeating: 0, count: testWidth * testHeight * 4)
+            for y in 0..<testHeight {
+                for x in 0..<testWidth {
+                    let offset = (y * testWidth + x) * 4
+                    let r = UInt8((y * 7 + x) & 255)
+                    let g = UInt8((y * 3 + x * 11) & 255)
+                    let b = UInt8((y + x * 19) & 255)
+                    let a = UInt8((y * 5 + x * 17) & 255)
+                    src[offset] = r
+                    src[offset + 1] = g
+                    src[offset + 2] = b
+                    src[offset + 3] = a
+                    want[offset] = UInt8((Int(r) * Int(a) + 127) / 255)
+                    want[offset + 1] = UInt8((Int(g) * Int(a) + 127) / 255)
+                    want[offset + 2] = UInt8((Int(b) * Int(a) + 127) / 255)
+                    want[offset + 3] = a
+                }
+            }
+            let result = collectPremultipliedKittyStrips(bytes: src, width: testWidth, height: testHeight)
+            let expectedStrips = (testHeight + MetalTerminalRenderer.kittyUploadStripRows - 1) / MetalTerminalRenderer.kittyUploadStripRows
+            #expect(result.strips.count == expectedStrips)
+            #expect(result.strips.reduce(0) { $0 + $1.rowCount } == testHeight)
+            #expect(result.pixels == want)
+        }
     }
 
     private func renderMetal(_ view: TerminalView) throws -> (bytes: [UInt8], width: Int, height: Int, scale: CGFloat)? {
@@ -544,6 +637,167 @@ struct KittyRendererTests {
         let cgBottom = try #require(lastRedRow(in: bitmap, maxX: bitmap.pixelsWide))
         #expect(cgTop == 0)
         #expect(abs((cgBottom - cgTop + 1) - expectedHeightPx) <= 1)
+    }
+
+    private func colorRowBounds(
+        in bgra: [UInt8],
+        width: Int,
+        height: Int,
+        maxX: Int,
+        matches: (_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool
+    ) -> (first: Int, last: Int)? {
+        var first: Int?
+        var last: Int?
+        let xLimit = min(maxX, width)
+        for y in 0..<height {
+            for x in 0..<xLimit {
+                let idx = (y * width + x) * 4
+                let b = bgra[idx]
+                let g = bgra[idx + 1]
+                let r = bgra[idx + 2]
+                if matches(r, g, b) {
+                    if first == nil {
+                        first = y
+                    }
+                    last = y
+                    break
+                }
+            }
+        }
+        guard let first, let last else {
+            return nil
+        }
+        return (first, last)
+    }
+
+    @Test func metalDirectKittyPlacementOrientationDrawsTopRowAboveBottomRow() throws {
+        let view = makeView()
+        view.nativeBackgroundColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        view.feed(text: "\u{1b}[?25l")
+        send(
+            view,
+            control: "a=T,f=32,s=1,v=2,i=1,c=2,r=2,C=1",
+            payload: [
+                255, 0, 0, 255,
+                0, 0, 255, 255
+            ])
+
+        guard let metal = try renderMetal(view) else {
+            return
+        }
+        let maxX = Int((view.cellDimension.width * 2 * metal.scale).rounded())
+        let red = try #require(colorRowBounds(in: metal.bytes, width: metal.width, height: metal.height, maxX: maxX) { r, g, b in
+            r > 200 && g < 50 && b < 50
+        })
+        let blue = try #require(colorRowBounds(in: metal.bytes, width: metal.width, height: metal.height, maxX: maxX) { r, g, b in
+            r < 50 && g < 50 && b > 200
+        })
+        #expect(red.first == 0)
+        #expect(red.last < blue.first)
+    }
+
+    @Test func metalDirectKittyPlacementVerticalSourceCropOrientation() throws {
+        let view = makeView()
+        view.nativeBackgroundColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        view.feed(text: "\u{1b}[?25l")
+        send(
+            view,
+            control: "a=T,f=32,s=1,v=4,i=1,y=1,h=2,c=2,r=2,C=1",
+            payload: [
+                255, 0, 0, 255,
+                0, 255, 0, 255,
+                0, 0, 255, 255,
+                255, 255, 0, 255
+            ])
+
+        guard let metal = try renderMetal(view) else {
+            return
+        }
+        let maxX = Int((view.cellDimension.width * 2 * metal.scale).rounded())
+        let red = colorRowBounds(in: metal.bytes, width: metal.width, height: metal.height, maxX: maxX) { r, g, b in
+            r > 200 && g < 50 && b < 50
+        }
+        let yellow = colorRowBounds(in: metal.bytes, width: metal.width, height: metal.height, maxX: maxX) { r, g, b in
+            r > 200 && g > 200 && b < 50
+        }
+        let green = try #require(colorRowBounds(in: metal.bytes, width: metal.width, height: metal.height, maxX: maxX) { r, g, b in
+            r < 50 && g > 200 && b < 50
+        })
+        let blue = try #require(colorRowBounds(in: metal.bytes, width: metal.width, height: metal.height, maxX: maxX) { r, g, b in
+            r < 50 && g < 50 && b > 200
+        })
+        let cellH = Int((view.cellDimension.height * metal.scale).rounded())
+        #expect(red == nil)
+        #expect(yellow == nil)
+        // Linear filtering blends the top crop boundary against row 0; pure green
+        // begins inside row 0 and stays strictly above blue in row 1.
+        #expect(green.first < cellH)
+        #expect(green.last < blue.first)
+        #expect(blue.last >= cellH)
+    }
+
+    @Test func metalVirtualKittyPlacementOrientationDrawsTopRowAboveBottomRow() throws {
+        let view = makeView()
+        view.nativeBackgroundColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        view.feed(text: "\u{1b}[?25l")
+        let topRed = Array(repeating: [UInt8(255), UInt8(0), UInt8(0), UInt8(255)], count: 4).flatMap { $0 }
+        let bottomBlue = Array(repeating: [UInt8(0), UInt8(0), UInt8(255), UInt8(255)], count: 4).flatMap { $0 }
+        send(
+            view,
+            control: "a=T,f=32,s=1,v=8,i=1,c=2,r=2,U=1,C=1",
+            payload: topRed + bottomBlue)
+        view.feed(text: "\u{1b}[38;2;0;0;1m\u{10eeee}\u{0305}\u{10eeee}\r\n\u{10eeee}\u{030d}\u{10eeee}")
+
+        guard let metal = try renderMetal(view) else {
+            return
+        }
+        let maxX = Int((view.cellDimension.width * 2 * metal.scale).rounded())
+        let red = try #require(colorRowBounds(in: metal.bytes, width: metal.width, height: metal.height, maxX: maxX) { r, g, b in
+            r > 200 && g < 50 && b < 50
+        })
+        let blue = try #require(colorRowBounds(in: metal.bytes, width: metal.width, height: metal.height, maxX: maxX) { r, g, b in
+            r < 50 && g < 50 && b > 200
+        })
+        #expect(red.first == 0)
+        #expect(red.last < blue.first)
+    }
+
+    @Test func metalDecDoubleHeightKittyPlacementOrientation() throws {
+        let view = makeView()
+        view.nativeBackgroundColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        view.feed(text: "\u{1b}[?25l")
+        // Row 0 is DEC double-height top (ESC#3); row 1 is DEC double-height bottom (ESC#4).
+        view.feed(text: "\u{1b}#3\r\n\u{1b}#4")
+        view.feed(text: "\u{1b}[1;1H")
+        send(
+            view,
+            control: "a=T,f=32,s=1,v=2,i=1,c=1,r=1,C=1",
+            payload: [
+                255, 0, 0, 255,
+                0, 0, 255, 255
+            ])
+        view.feed(text: "\u{1b}[2;1H")
+        send(
+            view,
+            control: "a=p,i=1,p=2,c=1,r=1,C=1")
+
+        guard let metal = try renderMetal(view) else {
+            return
+        }
+        let cellH = Int((view.cellDimension.height * metal.scale).rounded())
+        let maxX = Int((view.cellDimension.width * 2 * metal.scale).rounded())
+        // Row 0 (.doubledTop) clips to the top half of the 2x-scaled image (red).
+        // Row 1 (.doubledDown) clips to the bottom half of the 2x-scaled image (blue).
+        let red = try #require(colorRowBounds(in: metal.bytes, width: metal.width, height: metal.height, maxX: maxX) { r, g, b in
+            r > 200 && g < 50 && b < 50
+        })
+        let blue = try #require(colorRowBounds(in: metal.bytes, width: metal.width, height: metal.height, maxX: maxX) { r, g, b in
+            r < 50 && g < 50 && b > 200
+        })
+        #expect(red.first == 0)
+        #expect(red.last < cellH)
+        #expect(blue.first >= cellH)
+        #expect(blue.last < cellH * 2)
     }
 }
 #endif

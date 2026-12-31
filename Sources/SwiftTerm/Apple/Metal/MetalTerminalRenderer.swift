@@ -1,6 +1,7 @@
 #if !SWIFTTERM_EMBEDDED
 #if os(macOS) || os(iOS) || os(visionOS)
 import Foundation
+import Accelerate
 #if canImport(os)
 import os
 #endif
@@ -2921,16 +2922,16 @@ final class MetalTerminalRenderer {
                       rect.width.isFinite, rect.height.isFinite,
                       rect.width > 0, rect.height > 0 else { continue }
                 let source = placement.visibleSource
-                let sourceBottom = image.height - source.y - source.height
                 let uvRect = CGRect(
                     x: CGFloat(source.x) / CGFloat(image.width),
-                    y: CGFloat(sourceBottom) / CGFloat(image.height),
+                    y: CGFloat(source.y) / CGFloat(image.height),
                     width: CGFloat(source.width) / CGFloat(image.width),
                     height: CGFloat(source.height) / CGFloat(image.height))
                 guard let draw = imageDraw(
                     texture: texture,
                     rect: rect,
                     uvRect: uvRect,
+                    textureOriginTopLeft: true,
                     renderMode: renderMode,
                     clipRect: kittyLineClip,
                     pivotY: pivotY,
@@ -3055,6 +3056,7 @@ final class MetalTerminalRenderer {
                 if let draw = imageDraw(texture: texture,
                                         rect: geometry.visibleRect,
                                         uvRect: geometry.uvRect,
+                                        textureOriginTopLeft: true,
                                         renderMode: renderMode,
                                         clipRect: clipRect,
                                         pivotY: pivotY,
@@ -4540,7 +4542,16 @@ final class MetalTerminalRenderer {
         return hash
     }
 
+    static let kittyUploadStripRows = 64
+
     private func textureFromRGBA(bytes: [UInt8], width: Int, height: Int) -> MTLTexture? {
+        guard width > 0, height > 0 else {
+            return nil
+        }
+        let rowBytes = width * 4
+        guard bytes.count >= rowBytes * height else {
+            return nil
+        }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm,
                                                                   width: width,
                                                                   height: height,
@@ -4550,53 +4561,69 @@ final class MetalTerminalRenderer {
         guard let texture = device.makeTexture(descriptor: descriptor) else {
             return nil
         }
-        // The terminal image quads expect bottom-up rows. Kitty RGBA rows
-        // start at the top of the image, so reverse them here. Image stripes
-        // get there through textureOptions: a bottom-left load on macOS, a
-        // top-left load of the already flipped stripe on iOS and visionOS.
-        let premultiplied = Self.kittyPremultipliedRGBA(
-            bytes, width: width, height: height, flipVertically: true)
-        let region = MTLRegionMake2D(0, 0, width, height)
-        texture.replace(
-            region: region,
-            mipmapLevel: 0,
-            withBytes: premultiplied,
-            bytesPerRow: width * 4)
+        // Kitty RGBA rows start at the top of the image. Upload them top-first
+        // in L2-friendly strips and flip V in the quad texture coordinates
+        // instead of reversing rows on the CPU.
+        Self.forEachPremultipliedKittyStrip(
+            bytes: bytes,
+            width: width,
+            height: height
+        ) { row, count, baseAddress, bytesPerRow in
+            let region = MTLRegionMake2D(0, row, width, count)
+            texture.replace(
+                region: region,
+                mipmapLevel: 0,
+                withBytes: baseAddress,
+                bytesPerRow: bytesPerRow)
+        }
         return texture
     }
 
-    static func kittyPremultipliedRGBA(
-        _ bytes: [UInt8],
-        width: Int? = nil,
-        height: Int? = nil,
-        flipVertically: Bool = false
-    ) -> [UInt8] {
-        let flipWidth = width ?? 0
-        let flipHeight = height ?? 0
-        let canFlip = flipVertically && flipWidth > 0 && flipHeight > 1
-            && flipWidth * flipHeight * 4 == bytes.count
-        var result = canFlip
-            ? [UInt8](repeating: 0, count: bytes.count)
-            : bytes
-        var index = 0
-        let rowBytes = flipWidth * 4
-        while index + 3 < bytes.count {
-            let destination: Int
-            if canFlip {
-                let row = index / rowBytes
-                let columnByte = index % rowBytes
-                destination = (flipHeight - 1 - row) * rowBytes + columnByte
-            } else {
-                destination = index
-            }
-            let alpha = Int(bytes[index + 3])
-            result[destination] = UInt8((Int(bytes[index]) * alpha + 127) / 255)
-            result[destination + 1] = UInt8((Int(bytes[index + 1]) * alpha + 127) / 255)
-            result[destination + 2] = UInt8((Int(bytes[index + 2]) * alpha + 127) / 255)
-            result[destination + 3] = bytes[index + 3]
-            index += 4
+    static func forEachPremultipliedKittyStrip(
+        bytes: [UInt8],
+        width: Int,
+        height: Int,
+        stripRows: Int = kittyUploadStripRows,
+        _ body: (_ row: Int, _ rowCount: Int, _ baseAddress: UnsafeRawPointer, _ bytesPerRow: Int) -> Void
+    ) {
+        guard width > 0, height > 0, stripRows > 0 else {
+            return
         }
-        return result
+        let rowBytes = width * 4
+        guard bytes.count >= rowBytes * height else {
+            return
+        }
+        let rowsPerStrip = min(height, stripRows)
+        var strip = [UInt8](repeating: 0, count: rowsPerStrip * rowBytes)
+        let flags = vImage_Flags(kvImageDoNotTile)
+        bytes.withUnsafeBytes { srcRaw in
+            guard let srcBase = srcRaw.baseAddress else {
+                return
+            }
+            strip.withUnsafeMutableBytes { dstRaw in
+                guard let dstBase = dstRaw.baseAddress else {
+                    return
+                }
+                var row = 0
+                while row < height {
+                    let count = min(rowsPerStrip, height - row)
+                    var srcBuf = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(mutating: srcBase + row * rowBytes),
+                        height: vImagePixelCount(count),
+                        width: vImagePixelCount(width),
+                        rowBytes: rowBytes)
+                    var dstBuf = vImage_Buffer(
+                        data: dstBase,
+                        height: vImagePixelCount(count),
+                        width: vImagePixelCount(width),
+                        rowBytes: rowBytes)
+                    let error = vImagePremultiplyData_RGBA8888(&srcBuf, &dstBuf, flags)
+                    precondition(error == kvImageNoError, "vImagePremultiplyData_RGBA8888 failed: \(error)")
+                    body(row, count, UnsafeRawPointer(dstBase), rowBytes)
+                    row += count
+                }
+            }
+        }
     }
 
     static func premultiplyStraightAlphaIfNeeded(_ cgImage: CGImage) -> CGImage {
@@ -4648,6 +4675,7 @@ final class MetalTerminalRenderer {
     private func imageDraw(texture: MTLTexture,
                            rect: CGRect,
                            uvRect: CGRect,
+                           textureOriginTopLeft: Bool = false,
                            renderMode: BufferLine.RenderLineMode,
                            clipRect: ClipRect?,
                            pivotY: CGFloat,
@@ -4658,9 +4686,9 @@ final class MetalTerminalRenderer {
         let y1 = rect.maxY * scale
         let (tx0, ty0, tx1, ty1) = transformImageRect(x0: x0, y0: y0, x1: x1, y1: y1, renderMode: renderMode, pivotY: pivotY)
         let u0 = Float(uvRect.minX)
-        let v0 = Float(uvRect.minY)
         let u1 = Float(uvRect.maxX)
-        let v1 = Float(uvRect.maxY)
+        let v0 = Float(textureOriginTopLeft ? uvRect.maxY : uvRect.minY)
+        let v1 = Float(textureOriginTopLeft ? uvRect.minY : uvRect.maxY)
         guard let clipped = self.clipRect(tx0, ty0, tx1, ty1, u0, v0, u1, v1, clipRect) else {
             return nil
         }
@@ -4774,17 +4802,17 @@ final class MetalTerminalRenderer {
         let textureWidth = CGFloat(textureWidth)
         let textureHeight = CGFloat(textureHeight)
         let u0 = (CGFloat(source.x) + localU0 * sourceWidth) / textureWidth
-        // The upload reverses Kitty's top-first rows to the Metal texture's
-        // bottom-left origin. The bottom of the source crop is therefore the
-        // first V coordinate for the bottom of the placement rectangle.
-        let sourceBottom = textureHeight - CGFloat(source.y + source.height)
-        let v0 = (sourceBottom + localV0 * sourceHeight) / textureHeight
         let u1 = (CGFloat(source.x) + localU1 * sourceWidth) / textureWidth
-        let v1 = (sourceBottom + localV1 * sourceHeight) / textureHeight
+        // Kitty textures store row 0 at the top (v = 0). `localV0` / `localV1`
+        // measure bottom-to-top in Y-up placement space, so `localV1` (cell top)
+        // maps to the smaller V coordinate and `localV0` (cell bottom) to the
+        // larger V coordinate.
+        let vTop = (CGFloat(source.y) + (1 - localV1) * sourceHeight) / textureHeight
+        let vBottom = (CGFloat(source.y) + (1 - localV0) * sourceHeight) / textureHeight
         return (
             imageRect,
             visible,
-            CGRect(x: u0, y: v0, width: u1 - u0, height: v1 - v0))
+            CGRect(x: u0, y: vTop, width: u1 - u0, height: vBottom - vTop))
     }
 
     private static func kittyAspectFitRect(imageSize: CGSize, in rect: CGRect) -> CGRect {
