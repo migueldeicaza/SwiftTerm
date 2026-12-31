@@ -360,12 +360,17 @@ extension Terminal {
     }
 
     private func nextKittyGeneration() -> UInt64 {
+        nextKittyGeneration(for: kittyGraphicsStore)
+    }
+
+    @discardableResult
+    private func nextKittyGeneration(for store: KittyGraphicsScreenState) -> UInt64 {
         let result = kittyGraphicsState.nextGeneration
         kittyGraphicsState.nextGeneration &+= 1
         if kittyGraphicsState.nextGeneration == 0 {
             kittyGraphicsState.nextGeneration = 1
         }
-        kittyGraphicsStore.generation = result
+        store.generation = result
         return result
     }
 
@@ -2836,6 +2841,72 @@ extension Terminal {
         }
     }
 
+    /// Runs `change`, which can add, remove or reflow rows of `buffer`, and then moves each
+    /// placement of that screen to the new row and column of its text.
+    ///
+    /// A placement goes away with its text when the rows that it covers leave the buffer. The
+    /// images stay, as they do when the scrollback buffer recycles a row.
+    ///
+    /// - Parameter newCols: The new width if `change` is a resize, or `nil`.
+    func keepKittyPlacementsOnText(in buffer: Buffer, reflowingTo newCols: Int?, _ change: () -> Void) {
+        let isAlternate = buffer === altBuffer
+        let store = isAlternate ? kittyGraphicsState.alternate : kittyGraphicsState.primary
+        guard !store.placementsByKey.isEmpty else {
+            change()
+            return
+        }
+
+        // Relative placements follow their parents. A virtual placement shows at its
+        // placeholder cells, but its own cell is the origin of its relative placements.
+        let cellSize = currentKittyCellSize()
+        var keys: [KittyPlacementKey] = []
+        var anchors: [BufferCellAnchor] = []
+        for (key, record) in store.placementsByKey where record.parentImageId == nil {
+            let rowSpan = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize).rows
+            guard let anchor = buffer.makeCellAnchor(
+                row: record.row, col: record.col, rowCount: rowSpan, reflowingTo: newCols) else { continue }
+            keys.append(key)
+            anchors.append(anchor)
+        }
+
+        change()
+
+        var lost = Set<KittyPlacementKey>()
+        var moved = false
+        for (key, cell) in zip(keys, buffer.resolveCellAnchors(anchors)) {
+            guard let record = store.placementsByKey[key] else { continue }
+            guard let cell else {
+                lost.insert(key)
+                continue
+            }
+            if record.row != cell.row || record.col != cell.col {
+                store.placementsByKey[key]?.row = cell.row
+                store.placementsByKey[key]?.col = cell.col
+                moved = true
+            }
+        }
+        if moved {
+            nextKittyGeneration(for: store)
+        }
+        guard !lost.isEmpty else { return }
+
+        // The other screen can be the active one, see `resizeNormalBufferToCurrentGridIfNeeded`.
+        kittyGraphicsState.activeIsAlternate = isAlternate
+        defer { kittyGraphicsState.activeIsAlternate = isCurrentBufferAlternate }
+        // A virtual placement stays, because a program can write its placeholders again. Its
+        // relative placements have no origin now, so they go.
+        _ = removePlacementRecords { record in
+            if let parentImageId = record.parentImageId {
+                return lost.contains(KittyPlacementKey(
+                    imageId: parentImageId,
+                    placementId: record.parentPlacementId ?? 0,
+                    isAnonymous: record.parentPlacementIsAnonymous))
+            }
+            return !record.isVirtual && lost.contains(record.key)
+        }
+        _ = removeOrphanedKittyPlacements()
+    }
+
     /// Translate absolute row anchors when the bounded scrollback buffer
     /// recycles its oldest row.
     func trimKittyPlacementRows() {
@@ -3022,8 +3093,8 @@ extension Terminal {
         let screenTop = buffer.yBase
         var resolved: [KittyPlacementKey: (row: Int, col: Int)] = [:]
         // Only the rows decide: after DECCOLM, a placement can start past the right edge.
-        // There is no test for the last row: a placement is below it only after the screen
-        // became shorter, and it must not come back when the screen becomes taller.
+        // There is no test for the last row: a relative placement can be below it, and it must
+        // not show when the screen becomes taller.
         _ = removePlacementRecords { record in
             guard !record.isVirtual else { return false }
             var visiting = Set<KittyPlacementKey>()
@@ -3167,8 +3238,9 @@ extension Terminal {
     }
 
     private func removePlacementRecords(_ predicate: (KittyPlacementRecord) -> Bool) -> Set<KittyPlacementKey> {
-        // `clearKittyImages(in:isAlternateBuffer:)` points the state at the
-        // other screen around this call, so read `active` rather than the
+        // `clearKittyImages(in:isAlternateBuffer:)` and
+        // `keepKittyPlacementsOnText(in:reflowingTo:_:)` point the state at
+        // the other screen around this call, so read `active` rather than the
         // `kittyGraphicsStore` accessor, which would point it back.
         let store = kittyGraphicsState.active
         var removed = Set<KittyPlacementKey>()
@@ -3189,7 +3261,7 @@ extension Terminal {
             updateFullScreen()
         }
         if !removed.isEmpty {
-            _ = nextKittyGeneration()
+            nextKittyGeneration(for: store)
         }
         return removed
     }

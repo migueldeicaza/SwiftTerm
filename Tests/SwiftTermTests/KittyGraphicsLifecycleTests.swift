@@ -233,7 +233,8 @@ final class KittyGraphicsLifecycleTests {
         #expect(t.kittyGraphicsRenderSnapshot().placements.map(\.geometry.row) == [-1])
     }
 
-    /// ED 2 removes an image that is below the last row because the screen became shorter.
+    /// The resize removes the row of the image and its placement. ED 2 then removes the image,
+    /// and nothing comes back when the screen becomes taller.
     @Test func testEraseDisplayRemovesPlacementBelowShorterScreen() {
         let h = makeHeadlessTerminal()
         let t = h.terminal!
@@ -243,9 +244,8 @@ final class KittyGraphicsLifecycleTests {
         sendOneCellImage(terminal: t, id: 1)
         t.feed(text: "\u{1b}[1;1H")
         t.resize(cols: 10, rows: 5)
-        #expect(t.kittyGraphicsRenderSnapshot().placements.map(\.geometry.row) == [9])
-
         t.feed(text: "\u{1b}[2J")
+        t.resize(cols: 10, rows: 12)
 
         #expect(t.kittyGraphicsState.placementsByKey.isEmpty)
         #expect(t.kittyGraphicsState.imagesById.isEmpty)
