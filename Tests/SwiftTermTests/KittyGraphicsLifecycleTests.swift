@@ -157,6 +157,183 @@ final class KittyGraphicsLifecycleTests {
         #expect(!t.kittyGraphicsState.placementsByKey.isEmpty)
     }
 
+    /// ED 2 keeps an image that is fully in scrollback.
+    @Test func testEraseDisplayKeepsPlacementInScrollback() {
+        let h = makeHeadlessTerminal()
+        let t = h.terminal!
+
+        sendOneCellImage(terminal: t, id: 1)
+        feedLines(terminal: t, count: 20)
+        t.feed(text: "\u{1b}[2J")
+
+        #expect(t.kittyGraphicsState.imagesById[1] != nil)
+        #expect(t.kittyGraphicsState.placementsByKey.values.map(\.row) == [0])
+    }
+
+    /// The `clear` command sends ED 3, then ED 2. ED 3 moves the rows of the screen, so the
+    /// placements must move with them for ED 2 to find them.
+    @Test func testClearCommandRemovesPlacementOnScreen() {
+        let h = makeHeadlessTerminal()
+        let t = h.terminal!
+
+        feedLines(terminal: t, count: 20)
+        sendOneCellImage(terminal: t, id: 1)
+        t.feed(text: "\u{1b}[3J\u{1b}[H\u{1b}[2J")
+
+        #expect(t.kittyGraphicsState.placementsByKey.isEmpty)
+        #expect(t.kittyGraphicsState.imagesById.isEmpty)
+    }
+
+    /// An image in the erased scrollback does not show on the screen after ED 2 and ED 3.
+    @Test func testEraseScrollbackRemovesPlacementInScrollback() {
+        let h = makeHeadlessTerminal()
+        let t = h.terminal!
+
+        sendOneCellImage(terminal: t, id: 1)
+        feedLines(terminal: t, count: 20)
+        t.feed(text: "\u{1b}[H\u{1b}[2J\u{1b}[3J")
+
+        #expect(t.kittyGraphicsState.placementsByKey.isEmpty)
+        #expect(t.kittyGraphicsRenderSnapshot().placements.isEmpty)
+    }
+
+    /// ED 3 keeps an image on the screen at the same screen row.
+    @Test func testEraseScrollbackKeepsPlacementOnScreen() {
+        let h = makeHeadlessTerminal()
+        let t = h.terminal!
+
+        feedLines(terminal: t, count: 20)
+        t.feed(text: "\u{1b}[3;1H")
+        sendOneCellImage(terminal: t, id: 1)
+        #expect(t.buffer.yBase > 0)
+        #expect(t.kittyGraphicsRenderSnapshot().placements.map(\.geometry.row) == [2])
+
+        t.feed(text: "\u{1b}[3J")
+
+        #expect(t.buffer.yBase == 0)
+        #expect(t.kittyGraphicsRenderSnapshot().placements.map(\.geometry.row) == [2])
+    }
+
+    /// ED 3 keeps an image that starts in scrollback and ends on the screen.
+    @Test func testEraseScrollbackKeepsPlacementThatReachesTheScreen() {
+        let h = makeHeadlessTerminal()
+        let t = h.terminal!
+
+        t.feed(text: "\u{1b}[4;1H")
+        sendKitty(terminal: t,
+                  control: "a=T,f=24,s=1,v=1,t=d,c=1,r=2,i=1,C=1,q=2",
+                  payload: [1, 2, 3])
+        t.feed(text: "\u{1b}[5;1H\n\n\n\n")
+        #expect(t.buffer.yBase == 4)
+        #expect(t.kittyGraphicsRenderSnapshot().placements.map(\.geometry.row) == [-1])
+
+        t.feed(text: "\u{1b}[3J")
+
+        #expect(t.buffer.yBase == 0)
+        #expect(t.kittyGraphicsRenderSnapshot().placements.map(\.geometry.row) == [-1])
+    }
+
+    /// ED 2 removes an image that is below the last row because the screen became shorter.
+    @Test func testEraseDisplayRemovesPlacementBelowShorterScreen() {
+        let h = makeHeadlessTerminal()
+        let t = h.terminal!
+
+        t.resize(cols: 10, rows: 12)
+        t.feed(text: "\u{1b}[10;1H")
+        sendOneCellImage(terminal: t, id: 1)
+        t.feed(text: "\u{1b}[1;1H")
+        t.resize(cols: 10, rows: 5)
+        #expect(t.kittyGraphicsRenderSnapshot().placements.map(\.geometry.row) == [9])
+
+        t.feed(text: "\u{1b}[2J")
+
+        #expect(t.kittyGraphicsState.placementsByKey.isEmpty)
+        #expect(t.kittyGraphicsState.imagesById.isEmpty)
+    }
+
+    /// ED 2 removes a relative placement on the screen, but keeps its virtual parent.
+    @Test func testEraseDisplayRemovesChildOfVirtualPlacement() {
+        let h = makeHeadlessTerminal()
+        let t = h.terminal!
+
+        sendVirtualParentAndChild(terminal: t)
+        #expect(t.kittyGraphicsState.placementsByKey.count == 2)
+
+        t.feed(text: "\u{1b}[2J")
+
+        #expect(t.kittyGraphicsState.placementsByKey.values.map(\.imageId) == [1])
+        #expect(t.kittyGraphicsState.imagesById[1] != nil)
+        #expect(t.kittyGraphicsState.imagesById[2] == nil)
+    }
+
+    /// ED 2 removes a relative placement on the screen, but keeps its parent in scrollback.
+    @Test func testEraseDisplayRemovesChildOfPlacementInScrollback() {
+        let h = makeHeadlessTerminal()
+        let t = h.terminal!
+
+        sendKitty(terminal: t,
+                  control: "a=T,f=24,s=1,v=1,t=d,c=1,r=1,i=1,p=1,C=1,q=2",
+                  payload: [1, 2, 3])
+        sendKitty(terminal: t, control: "a=t,f=24,s=1,v=1,t=d,i=2,q=2", payload: [1, 2, 3])
+        t.feed(text: "\u{1b}_Ga=p,i=2,p=1,P=1,Q=1,V=3,c=1,r=1,C=1,q=2\u{1b}\\")
+        t.feed(text: "\u{1b}[5;1H\n\n")
+        #expect(t.buffer.yBase == 2)
+        #expect(t.kittyGraphicsState.placementsByKey.count == 2)
+
+        t.feed(text: "\u{1b}[2J")
+
+        #expect(t.kittyGraphicsState.placementsByKey.values.map(\.imageId) == [1])
+    }
+
+    /// ED 3 does not move the child of a virtual placement from scrollback to the screen.
+    @Test func testEraseScrollbackRemovesChildOfVirtualPlacement() {
+        let h = makeHeadlessTerminal()
+        let t = h.terminal!
+
+        sendVirtualParentAndChild(terminal: t)
+        feedLines(terminal: t, count: 20)
+        t.feed(text: "\u{1b}[3J")
+
+        #expect(t.kittyGraphicsState.placementsByKey.values.map(\.imageId) == [1])
+    }
+
+    /// ED 3 keeps the child of a virtual placement at the same screen row.
+    @Test func testEraseScrollbackKeepsChildOfVirtualPlacementOnScreen() {
+        let h = makeHeadlessTerminal()
+        let t = h.terminal!
+
+        feedLines(terminal: t, count: 20)
+        t.feed(text: "\u{1b}[3;1H")
+        sendVirtualParentAndChild(terminal: t)
+        t.feed(text: "\u{1b}[3J")
+
+        let child = t.kittyGraphicsRenderSnapshot().placements.filter { $0.imageId == 2 }
+        #expect(child.map(\.geometry.row) == [2])
+    }
+
+    private func sendOneCellImage(terminal: Terminal, id: Int) {
+        sendKitty(terminal: terminal,
+                  control: "a=T,f=24,s=1,v=1,t=d,c=1,r=1,i=\(id),C=1,q=2",
+                  payload: [1, 2, 3])
+    }
+
+    private func feedLines(terminal: Terminal, count: Int) {
+        for line in 0..<count {
+            terminal.feed(text: "\(line)\r\n")
+        }
+    }
+
+    /// Image 1 has a virtual placement at the cursor. Image 2 has a placement relative to it.
+    private func sendVirtualParentAndChild(terminal: Terminal) {
+        for id in 1...2 {
+            sendKitty(terminal: terminal,
+                      control: "a=t,f=24,s=1,v=1,t=d,i=\(id),q=2",
+                      payload: [1, 2, 3])
+        }
+        terminal.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=2,r=1,q=2\u{1b}\\")
+        terminal.feed(text: "\u{1b}_Ga=p,i=2,p=1,P=1,Q=1,H=2,c=1,r=1,C=1,q=2\u{1b}\\")
+    }
+
     /// Test delete visible placements AND cleanup unreferenced images (d=A uppercase)
     /// From Ghostty: "storage: delete all placements and images"
     @Test func testDeleteVisiblePlacementsAndCleanupImages() {

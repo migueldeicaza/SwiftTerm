@@ -5129,6 +5129,7 @@ open class Terminal {
             if scrollBackSize > 0 {
                 styleReclamationRetryBytes = 0
                 buffer.lines.trimStart (count: scrollBackSize)
+                eraseKittyPlacementsInScrollback (rowCount: scrollBackSize)
                 buffer.linesTop = 0
                 buffer.yBase = max (buffer.yBase - scrollBackSize, 0)
                 buffer.yDisp = max (buffer.yDisp - scrollBackSize, 0)
