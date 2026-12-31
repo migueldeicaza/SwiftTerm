@@ -185,12 +185,16 @@ class ViewController: NSViewController, @MainActor LocalProcessTerminalViewDeleg
         
     }
 
+    // Give each shell a private directory. Nil disables temporary file transfers.
+    private let shellTemporaryDirectory = ShellTemporaryDirectory()
+
     override func viewDidLoad() {
         super.viewDidLoad()
         let options = TerminalOptions(
             kittyGraphics: KittyGraphicsConfiguration(
                 storageLimitBytesPerScreen: 320_000_000,
-                localMediaPolicy: [.regularFiles]),
+                localMediaPolicy: .all,
+                trustedTemporaryDirectory: shellTemporaryDirectory?.url),
             // iTerm2 feature report for TERM_FEATURES and OSC 1337
             // Capabilities. The library default is nil, which suppresses
             // the reply, because parts of it depend on the host: T3 both
@@ -266,7 +270,11 @@ class ViewController: NSViewController, @MainActor LocalProcessTerminalViewDeleg
         let shellIdiom = "-" + NSString(string: shell).lastPathComponent
         
         FileManager.default.changeCurrentDirectoryPath (FileManager.default.homeDirectoryForCurrentUser.path)
-        terminal.startProcess (executable: shell, execName: shellIdiom)
+        var environment = Terminal.getEnvironmentVariables()
+        if let shellTemporaryDirectory {
+            environment.append("TMPDIR=\(shellTemporaryDirectory.url.path)/")
+        }
+        terminal.startProcess (executable: shell, environment: environment, execName: shellIdiom)
         view.addSubview(terminal)
         logging = NSUserDefaultsController.shared.defaults.bool(forKey: "LogHostOutput")
         updateLogging ()
@@ -321,6 +329,8 @@ class ViewController: NSViewController, @MainActor LocalProcessTerminalViewDeleg
                     self.terminalWindowCloseObserver = nil
                 }
                 Self.closeTerminalUIWhenMetalIsIdle(self.terminal)
+                // A shell exit also closes the window.
+                self.shellTemporaryDirectory?.remove()
             }
         }
     }

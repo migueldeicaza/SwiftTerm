@@ -46,14 +46,61 @@ the media that the session needs:
   name a regular file that the host can read.
 - ``KittyGraphicsConfiguration/LocalMediaPolicy/temporaryFiles`` accepts files
   only in ``KittyGraphicsConfiguration/trustedTemporaryDirectory``. The base
-  name must start with `tty-graphics-protocol`.
+  name must contain `tty-graphics-protocol`.
 - ``KittyGraphicsConfiguration/LocalMediaPolicy/sharedMemory`` lets the client
-  name a POSIX shared-memory object.
+  name a POSIX shared-memory object. The name can include an app group on macOS.
 
-SwiftTerm removes an accepted temporary file or shared-memory object after it
-reads the object. Do not use an object that another part of the host must keep.
-Do not use a broad directory as the trusted temporary directory. Use a directory
-that the host controls for this terminal integration.
+Use the following example only for a trusted local shell. Commands in a file
+or output from an SSH connection can also request access. Keep local media
+disabled if the shell can receive untrusted output.
+
+After a successful temporary file probe, `kitten icat` can send a small PNG
+as a regular file (`t=f`). It can also suppress errors with `q=2`. Without
+`regularFiles`, the image can be missing with no error message. This
+permission lets the client read any regular file that the host can read.
+The trusted directory limit applies only to `temporaryFiles`.
+
+Create a private directory for each shell. Pass its path to the shell in
+`TMPDIR`. If directory creation fails, do not enable temporary file transfers.
+
+```swift
+let directory = FileManager.default.temporaryDirectory
+    .appendingPathComponent("swiftterm-\(UUID().uuidString)", isDirectory: true)
+try FileManager.default.createDirectory(
+    at: directory, withIntermediateDirectories: false,
+    attributes: [.posixPermissions: 0o700]
+)
+let graphics = KittyGraphicsConfiguration(
+    localMediaPolicy: [.regularFiles, .temporaryFiles, .sharedMemory],
+    trustedTemporaryDirectory: directory
+)
+let options = TerminalOptions(kittyGraphics: graphics)
+let environment = Terminal.getEnvironmentVariables() + ["TMPDIR=\(directory.path)/"]
+```
+
+Use `options` to create the terminal and `environment` to start its shell.
+
+The host creates the directory, so the host must remove it:
+
+- Remove the directory only if it is empty. Other programs also put files in
+  `TMPDIR`. The host did not create these files, so it must not delete them.
+  Use `rmdir`. Do not use `FileManager.removeItem(at:)`, which also deletes
+  the contents.
+- Try to remove the directory when the terminal closes or the shell exits.
+- Try again for all the directories when the application quits. If a macOS application
+  sets `NSSupportsSuddenTermination`, call
+  `ProcessInfo.disableSuddenTermination()` while a directory exists. If not,
+  macOS can stop the application before it removes the directories.
+- At launch, remove the empty directories that a crash or a forced quit left. Put the
+  process ID in the directory name, and remove a directory only if that process
+  does not exist.
+
+For an example that does all these steps, refer to
+`TerminalApp/MacTerminal/ShellTemporaryDirectory.swift` in the SwiftTerm
+repository.
+
+SwiftTerm removes accepted temporary files and the names of shared memory
+objects that it decodes. Do not use a file or object that the host must keep.
 
 ## Take a render snapshot
 
