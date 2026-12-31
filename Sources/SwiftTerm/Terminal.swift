@@ -9318,7 +9318,10 @@ open class Terminal {
     //
     func cmdReset ()
     {
-            parser.reset (self)
+            // Do not reset the parser here. The ESC of this sequence already
+            // cleared it, and a reset during a parse drops an incomplete
+            // sequence at the end of the same chunk. For a call outside a
+            // parse, `resetToInitialState` resets it.
             // As xterm, RIS leaves 132-column mode when DECCOLM can change it.
             if allow80To132 && cols == 132 {
                 resize (cols: 80, rows: rows)
