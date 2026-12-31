@@ -183,8 +183,8 @@ struct KittyRendererTests {
     @Test func metalVirtualPlacementGeometryAppliesSourceCrop() throws {
         let geometry = try #require(MetalTerminalRenderer.kittyVirtualImageGeometry(
             source: KittyGraphicsPixelRect(x: 1, y: 0, width: 1, height: 1),
-            textureWidth: 2,
-            textureHeight: 1,
+            imageWidth: 2,
+            imageHeight: 1,
             placementRect: CGRect(x: 0, y: 0, width: 20, height: 20),
             cellRect: CGRect(x: 0, y: 0, width: 20, height: 20),
             scale: 1))
@@ -198,8 +198,8 @@ struct KittyRendererTests {
 
         let verticalCrop = try #require(MetalTerminalRenderer.kittyVirtualImageGeometry(
             source: KittyGraphicsPixelRect(x: 0, y: 1, width: 1, height: 1),
-            textureWidth: 1,
-            textureHeight: 4,
+            imageWidth: 1,
+            imageHeight: 4,
             placementRect: CGRect(x: 0, y: 0, width: 20, height: 20),
             cellRect: CGRect(x: 0, y: 0, width: 20, height: 20),
             scale: 1))
@@ -209,15 +209,15 @@ struct KittyRendererTests {
         // Top half of a Y-up placement rect maps to smaller top-left V than the bottom half.
         let topCell = try #require(MetalTerminalRenderer.kittyVirtualImageGeometry(
             source: KittyGraphicsPixelRect(x: 0, y: 1, width: 1, height: 2),
-            textureWidth: 1,
-            textureHeight: 4,
+            imageWidth: 1,
+            imageHeight: 4,
             placementRect: CGRect(x: 0, y: 0, width: 20, height: 40),
             cellRect: CGRect(x: 0, y: 20, width: 20, height: 20),
             scale: 1))
         let bottomCell = try #require(MetalTerminalRenderer.kittyVirtualImageGeometry(
             source: KittyGraphicsPixelRect(x: 0, y: 1, width: 1, height: 2),
-            textureWidth: 1,
-            textureHeight: 4,
+            imageWidth: 1,
+            imageHeight: 4,
             placementRect: CGRect(x: 0, y: 0, width: 20, height: 40),
             cellRect: CGRect(x: 0, y: 0, width: 20, height: 20),
             scale: 1))
@@ -929,6 +929,118 @@ struct KittyRendererTests {
         #expect(second.texture.height == 3)
         #expect(colorRowBounds(in: second.bytes, width: second.width, height: second.height, maxX: second.width) { r, g, b in
             r < 50 && g > 200 && b < 50
+        } != nil)
+    }
+
+    @Test func metalKittyImageAboveDeviceTextureLimitIsScaledDown() throws {
+        guard let harness = try SingleRendererHarness() else {
+            return
+        }
+        // One pixel past the real limit: creating this texture unscaled aborts.
+        let limit = harness.renderer.maximumTextureDimension
+        #expect(limit >= 8_192)
+        harness.view.terminal.options.kittyGraphics.maximumImageDimension = limit + 1
+        let red = Array(repeating: [UInt8(255), UInt8(0), UInt8(0), UInt8(255)], count: limit + 1).flatMap { $0 }
+        send(harness.view, control: "a=T,f=32,s=\(limit + 1),v=1,i=1,c=2,r=2,C=1", payload: red)
+        let frame = try harness.renderFrame()
+        #expect(frame.texture.width == limit)
+        #expect(frame.texture.height == 1)
+        #expect(colorRowBounds(in: frame.bytes, width: frame.width, height: frame.height, maxX: frame.width) { r, g, b in
+            r > 200 && g < 50 && b < 50
+        } != nil)
+    }
+
+    /// 16 rows of 4 pixels: 4 red rows, 4 green rows, 4 blue rows, 4 yellow rows.
+    private var bandedKittyPixels: [UInt8] {
+        let bands: [[UInt8]] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]]
+        return bands.flatMap { band in
+            Array(repeating: band, count: 16).flatMap { $0 }
+        }
+    }
+
+    /// Checks that a crop of the green and blue bands of `bandedKittyPixels`
+    /// shows green above blue with neither neighbor filling a visible area.
+    private func expectGreenAboveBlue(
+        _ frame: (bytes: [UInt8], width: Int, height: Int, texture: MTLTexture)
+    ) throws {
+        #expect(frame.texture.width == 4)
+        #expect(frame.texture.height == 8)
+        let green = try #require(colorRowBounds(in: frame.bytes, width: frame.width, height: frame.height, maxX: frame.width) { r, g, b in
+            r < 50 && g > 200 && b < 50
+        })
+        let blue = try #require(colorRowBounds(in: frame.bytes, width: frame.width, height: frame.height, maxX: frame.width) { r, g, b in
+            r < 50 && g < 50 && b > 200
+        })
+        #expect(green.last < blue.first)
+        #expect(colorRowBounds(in: frame.bytes, width: frame.width, height: frame.height, maxX: frame.width) { r, g, b in
+            r > 200 && b < 50 && (g < 50 || g > 200)
+        } == nil)
+    }
+
+    @Test func metalScaledDownKittyImageKeepsDirectSourceCrop() throws {
+        guard let harness = try SingleRendererHarness() else {
+            return
+        }
+        harness.renderer.maximumTextureDimension = 8
+        send(harness.view, control: "a=T,f=32,s=4,v=16,i=1,y=4,h=8,c=2,r=2,C=1", payload: bandedKittyPixels)
+        try expectGreenAboveBlue(try harness.renderFrame())
+    }
+
+    @Test func metalScaledDownKittyImageKeepsVirtualSourceCrop() throws {
+        guard let harness = try SingleRendererHarness() else {
+            return
+        }
+        harness.renderer.maximumTextureDimension = 8
+        send(harness.view, control: "a=T,U=1,f=32,s=4,v=16,i=1,y=4,h=8,c=2,r=2", payload: bandedKittyPixels)
+        let placeholder = "\u{10EEEE}"
+        harness.view.feed(text: "\u{1b}[38;5;1m\(placeholder)\u{0305}\u{0305}\(placeholder)\u{0305}\u{030D}\r\n")
+        harness.view.feed(text: "\(placeholder)\u{030D}\u{0305}\(placeholder)\u{030D}\u{030D}\u{1b}[0m")
+        try expectGreenAboveBlue(try harness.renderFrame())
+    }
+
+    @Test func metalKittyScalingPremultipliesBeforeResampling() throws {
+        // Transparent green next to opaque red: no green may survive.
+        let pair: [UInt8] = [255, 0, 0, 255, 0, 255, 0, 0]
+        let pixels = Array(repeating: pair, count: 8).flatMap { $0 }
+        let scaled = try #require(MetalTerminalRenderer.scaledPremultipliedKittyPixels(
+            bytes: pixels, width: 16, height: 1, scaledWidth: 8, scaledHeight: 1))
+        #expect(scaled.count == 32)
+        for pixel in 0..<8 {
+            #expect(scaled[pixel * 4 + 1] == 0)
+            #expect(scaled[pixel * 4 + 3] > 0)
+        }
+    }
+
+    @Test func metalSnapshotImageAboveDeviceTextureLimitIsScaledDown() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            return
+        }
+        let limit = GlyphAtlas.maxTextureDimension(of: device)
+        let context = try #require(CGContext(
+            data: nil,
+            width: limit + 1,
+            height: 8,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: limit + 1, height: 8))
+        let cgImage = try #require(context.makeImage())
+        let fitted = try #require(MetalTerminalRenderer.scaleToFit(cgImage, maximumDimension: limit))
+        #expect(fitted.width == limit)
+        #expect(fitted.height == 8)
+
+        let view = makeView()
+        view.nativeBackgroundColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        view.feed(text: "\u{1b}[?25l")
+        let attached = TerminalView.AppleImage(image: cgImage, size: CGSize(width: 16, height: 8), onCol: 0)
+        view.terminal.buffer.attachImage(attached, toLineAt: view.terminal.buffer.yBase)
+        guard let metal = try renderMetal(view) else {
+            return
+        }
+        #expect(colorRowBounds(in: metal.bytes, width: metal.width, height: metal.height, maxX: metal.width) { r, g, b in
+            r > 200 && g < 50 && b < 50
         } != nil)
     }
 }
