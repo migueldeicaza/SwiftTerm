@@ -1,6 +1,7 @@
 #if !SWIFTTERM_EMBEDDED
 #if os(macOS) || os(iOS) || os(visionOS)
 import Foundation
+import Accelerate
 #if canImport(os)
 import os
 #endif
@@ -1133,6 +1134,9 @@ final class MetalTerminalRenderer {
     private let cellBackgroundReplacePipeline: MTLRenderPipelineState
     private let sampler: MTLSamplerState
     private let textureLoader: MTKTextureLoader
+    /// Largest texture width or height the device accepts. Images above it are
+    /// scaled down before upload. Tests lower it to exercise the scaling.
+    var maximumTextureDimension: Int
     private let bufferPool: BufferPool
     private let shaperCache = ShaperCache(maxEntries: 2048)
     private let grayscaleAtlas: GlyphAtlas
@@ -1309,6 +1313,7 @@ final class MetalTerminalRenderer {
         target.renderDevice = device
         renderSurface = target.detachedRenderSurface
         self.textureLoader = MTKTextureLoader(device: device)
+        self.maximumTextureDimension = GlyphAtlas.maxTextureDimension(of: device)
         self.bufferPool = BufferPool(device: device)
         guard let commandQueue = device.makeCommandQueue() else {
             throw MetalError.commandQueueUnavailable
@@ -2921,16 +2926,16 @@ final class MetalTerminalRenderer {
                       rect.width.isFinite, rect.height.isFinite,
                       rect.width > 0, rect.height > 0 else { continue }
                 let source = placement.visibleSource
-                let sourceBottom = image.height - source.y - source.height
                 let uvRect = CGRect(
                     x: CGFloat(source.x) / CGFloat(image.width),
-                    y: CGFloat(sourceBottom) / CGFloat(image.height),
+                    y: CGFloat(source.y) / CGFloat(image.height),
                     width: CGFloat(source.width) / CGFloat(image.width),
                     height: CGFloat(source.height) / CGFloat(image.height))
                 guard let draw = imageDraw(
                     texture: texture,
                     rect: rect,
                     uvRect: uvRect,
+                    textureOriginTopLeft: true,
                     renderMode: renderMode,
                     clipRect: kittyLineClip,
                     pivotY: pivotY,
@@ -3022,7 +3027,8 @@ final class MetalTerminalRenderer {
                 }) else {
                     continue
                 }
-                guard let texture = kittyTexture(imageId: placeholder.imageId,
+                guard let image = snapshot.kitty.renderSnapshot.imagesById[placeholder.imageId],
+                      let texture = kittyTexture(imageId: placeholder.imageId,
                                                  renderSnapshot: snapshot.kitty.renderSnapshot) else {
                     continue
                 }
@@ -3045,8 +3051,8 @@ final class MetalTerminalRenderer {
                                       height: cellHeight)
                 guard let geometry = Self.kittyVirtualImageGeometry(
                     source: record.visibleSource,
-                    textureWidth: texture.width,
-                    textureHeight: texture.height,
+                    imageWidth: image.width,
+                    imageHeight: image.height,
                     placementRect: placementRect,
                     cellRect: cellRect,
                     scale: scale) else {
@@ -3055,6 +3061,7 @@ final class MetalTerminalRenderer {
                 if let draw = imageDraw(texture: texture,
                                         rect: geometry.visibleRect,
                                         uvRect: geometry.uvRect,
+                                        textureOriginTopLeft: true,
                                         renderMode: renderMode,
                                         clipRect: clipRect,
                                         pivotY: pivotY,
@@ -4471,16 +4478,15 @@ final class MetalTerminalRenderer {
         }
         var texture: MTLTexture?
         if let cgImage = image.cgImage {
-            let uploadImage = Self.premultiplyStraightAlphaIfNeeded(cgImage)
-            texture = try? textureLoader.newTexture(cgImage: uploadImage, options: textureOptions())
+            texture = loadTexture(cgImage: cgImage)
         }
         #if os(macOS)
         if texture == nil, let data = image.externalImage?.tiffRepresentation {
-            texture = try? textureLoader.newTexture(data: data, options: textureOptions())
+            texture = loadTexture(data: data)
         }
         #else
         if texture == nil, let data = image.externalImage?.pngData() {
-            texture = try? textureLoader.newTexture(data: data, options: textureOptions())
+            texture = loadTexture(data: data)
         }
         #endif
         if let texture {
@@ -4497,22 +4503,60 @@ final class MetalTerminalRenderer {
         return texture
     }
 
+    private func loadTexture(cgImage: CGImage) -> MTLTexture? {
+        // MTKTextureLoader aborts on an oversized image instead of throwing.
+        guard let fitted = Self.scaleToFit(cgImage, maximumDimension: maximumTextureDimension) else {
+            return nil
+        }
+        let uploadImage = Self.premultiplyStraightAlphaIfNeeded(fitted)
+        return try? textureLoader.newTexture(cgImage: uploadImage, options: textureOptions())
+    }
+
+    private func loadTexture(data: Data) -> MTLTexture? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int else {
+            return nil
+        }
+        if max(width, height) > maximumTextureDimension {
+            guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                return nil
+            }
+            return loadTexture(cgImage: cgImage)
+        }
+        return try? textureLoader.newTexture(data: data, options: textureOptions())
+    }
+
     private func kittyTexture(
         imageId: UInt32,
         renderSnapshot: KittyGraphicsRenderSnapshot
     ) -> MTLTexture? {
-        guard let image = renderSnapshot.imagesById[imageId] else { return nil }
+        guard let image = renderSnapshot.imagesById[imageId] else {
+            return nil
+        }
         let signature = KittyImageSignature(
             kind: 2,
             width: image.width,
             height: image.height,
             byteCount: image.rgba.count,
             headHash: UInt32(truncatingIfNeeded: image.contentGeneration))
-        if let cached = kittyTextureCache[imageId], cached.signature == signature {
-            return cached.texture
+        let existingTexture: MTLTexture?
+        if let cached = kittyTextureCache[imageId] {
+            if cached.signature == signature {
+                return cached.texture
+            }
+            existingTexture = cached.texture
+        } else {
+            existingTexture = nil
         }
         guard let texture = textureFromRGBA(
-            bytes: image.rgba, width: image.width, height: image.height) else {
+            bytes: image.rgba,
+            width: image.width,
+            height: image.height,
+            reusing: existingTexture
+        ) else {
+            kittyTextureCache.removeValue(forKey: imageId)
 #if DEBUG
             if kittyTextureFailures.insert(imageId).inserted {
                 print("Metal: failed to create Kitty texture id=\(imageId) size=\(image.width)x\(image.height) bytes=\(image.rgba.count)")
@@ -4540,63 +4584,183 @@ final class MetalTerminalRenderer {
         return hash
     }
 
-    private func textureFromRGBA(bytes: [UInt8], width: Int, height: Int) -> MTLTexture? {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm,
-                                                                  width: width,
-                                                                  height: height,
-                                                                  mipmapped: false)
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
-        guard let texture = device.makeTexture(descriptor: descriptor) else {
+    static let kittyUploadStripRows = 64
+
+    /// Uploads premultiplied Kitty RGBA pixels into `reusing` when its
+    /// dimensions and pixel format match, or into a newly allocated texture.
+    ///
+    /// An axis longer than `maximumTextureDimension` is scaled down to it. The
+    /// axes are independent: texture coordinates are normalized to the original
+    /// image, so the placement keeps its aspect ratio.
+    ///
+    /// Writing into a texture an earlier frame drew from is safe only because
+    /// `render` holds the single frame permit (`frameSemaphore`, value 1) while
+    /// it builds: every frame before this one has completed on the GPU.
+    private func textureFromRGBA(
+        bytes: [UInt8],
+        width: Int,
+        height: Int,
+        reusing existing: MTLTexture? = nil
+    ) -> MTLTexture? {
+        guard width > 0, height > 0 else {
             return nil
         }
-        // The terminal image quads expect bottom-up rows. Kitty RGBA rows
-        // start at the top of the image, so reverse them here. Image stripes
-        // get there through textureOptions: a bottom-left load on macOS, a
-        // top-left load of the already flipped stripe on iOS and visionOS.
-        let premultiplied = Self.kittyPremultipliedRGBA(
-            bytes, width: width, height: height, flipVertically: true)
-        let region = MTLRegionMake2D(0, 0, width, height)
-        texture.replace(
-            region: region,
-            mipmapLevel: 0,
-            withBytes: premultiplied,
-            bytesPerRow: width * 4)
+        let rowBytes = width * 4
+        guard bytes.count >= rowBytes * height else {
+            return nil
+        }
+        let textureWidth = min(width, maximumTextureDimension)
+        let textureHeight = min(height, maximumTextureDimension)
+        var scaledPixels: [UInt8]?
+        if textureWidth != width || textureHeight != height {
+            guard let scaled = Self.scaledPremultipliedKittyPixels(
+                bytes: bytes,
+                width: width,
+                height: height,
+                scaledWidth: textureWidth,
+                scaledHeight: textureHeight) else {
+                return nil
+            }
+            scaledPixels = scaled
+        }
+        let texture: MTLTexture
+        if let existing,
+           existing.width == textureWidth,
+           existing.height == textureHeight,
+           existing.pixelFormat == .rgba8Unorm {
+            texture = existing
+        } else {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm,
+                                                                      width: textureWidth,
+                                                                      height: textureHeight,
+                                                                      mipmapped: false)
+            descriptor.usage = [.shaderRead]
+            descriptor.storageMode = .shared
+            guard let created = device.makeTexture(descriptor: descriptor) else {
+                return nil
+            }
+            texture = created
+        }
+        if let scaledPixels {
+            texture.replace(
+                region: MTLRegionMake2D(0, 0, textureWidth, textureHeight),
+                mipmapLevel: 0,
+                withBytes: scaledPixels,
+                bytesPerRow: textureWidth * 4)
+            return texture
+        }
+        // Kitty RGBA rows start at the top of the image. Upload them top-first
+        // in L2-friendly strips and flip V in the quad texture coordinates
+        // instead of reversing rows on the CPU.
+        Self.forEachPremultipliedKittyStrip(
+            bytes: bytes,
+            width: width,
+            height: height
+        ) { row, count, baseAddress, bytesPerRow in
+            let region = MTLRegionMake2D(0, row, width, count)
+            texture.replace(
+                region: region,
+                mipmapLevel: 0,
+                withBytes: baseAddress,
+                bytesPerRow: bytesPerRow)
+        }
         return texture
     }
 
-    static func kittyPremultipliedRGBA(
-        _ bytes: [UInt8],
-        width: Int? = nil,
-        height: Int? = nil,
-        flipVertically: Bool = false
-    ) -> [UInt8] {
-        let flipWidth = width ?? 0
-        let flipHeight = height ?? 0
-        let canFlip = flipVertically && flipWidth > 0 && flipHeight > 1
-            && flipWidth * flipHeight * 4 == bytes.count
-        var result = canFlip
-            ? [UInt8](repeating: 0, count: bytes.count)
-            : bytes
-        var index = 0
-        let rowBytes = flipWidth * 4
-        while index + 3 < bytes.count {
-            let destination: Int
-            if canFlip {
-                let row = index / rowBytes
-                let columnByte = index % rowBytes
-                destination = (flipHeight - 1 - row) * rowBytes + columnByte
-            } else {
-                destination = index
-            }
-            let alpha = Int(bytes[index + 3])
-            result[destination] = UInt8((Int(bytes[index]) * alpha + 127) / 255)
-            result[destination + 1] = UInt8((Int(bytes[index + 1]) * alpha + 127) / 255)
-            result[destination + 2] = UInt8((Int(bytes[index + 2]) * alpha + 127) / 255)
-            result[destination + 3] = bytes[index + 3]
-            index += 4
+    /// Premultiplies straight-alpha RGBA pixels, then resamples them. The order
+    /// matters: scaling straight alpha bleeds the color of transparent pixels.
+    static func scaledPremultipliedKittyPixels(
+        bytes: [UInt8],
+        width: Int,
+        height: Int,
+        scaledWidth: Int,
+        scaledHeight: Int
+    ) -> [UInt8]? {
+        guard scaledWidth > 0, scaledHeight > 0 else {
+            return nil
         }
-        return result
+        let scaledRowBytes = scaledWidth * 4
+        var scaled = [UInt8](repeating: 0, count: scaledRowBytes * scaledHeight)
+        var succeeded = false
+        // One strip that holds every row: the scaler needs the whole image.
+        forEachPremultipliedKittyStrip(
+            bytes: bytes,
+            width: width,
+            height: height,
+            stripRows: height
+        ) { _, rowCount, baseAddress, bytesPerRow in
+            scaled.withUnsafeMutableBytes { raw in
+                var source = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: baseAddress),
+                    height: vImagePixelCount(rowCount),
+                    width: vImagePixelCount(width),
+                    rowBytes: bytesPerRow)
+                var destination = vImage_Buffer(
+                    data: raw.baseAddress,
+                    height: vImagePixelCount(scaledHeight),
+                    width: vImagePixelCount(scaledWidth),
+                    rowBytes: scaledRowBytes)
+                // The channel order does not matter to the ARGB scaler.
+                guard vImageScale_ARGB8888(
+                    &source, &destination, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError else {
+                    return
+                }
+                // The resampling filter overshoots at sharp edges, which can
+                // leave a color above its alpha. The blend would add the excess
+                // light to the background.
+                var clipped = destination
+                succeeded = vImageClipToAlpha_RGBA8888(
+                    &destination, &clipped, vImage_Flags(kvImageNoFlags)) == kvImageNoError
+            }
+        }
+        return succeeded ? scaled : nil
+    }
+
+    static func forEachPremultipliedKittyStrip(
+        bytes: [UInt8],
+        width: Int,
+        height: Int,
+        stripRows: Int = kittyUploadStripRows,
+        _ body: (_ row: Int, _ rowCount: Int, _ baseAddress: UnsafeRawPointer, _ bytesPerRow: Int) -> Void
+    ) {
+        guard width > 0, height > 0, stripRows > 0 else {
+            return
+        }
+        let rowBytes = width * 4
+        guard bytes.count >= rowBytes * height else {
+            return
+        }
+        let rowsPerStrip = min(height, stripRows)
+        var strip = [UInt8](repeating: 0, count: rowsPerStrip * rowBytes)
+        let flags = vImage_Flags(kvImageDoNotTile)
+        bytes.withUnsafeBytes { srcRaw in
+            guard let srcBase = srcRaw.baseAddress else {
+                return
+            }
+            strip.withUnsafeMutableBytes { dstRaw in
+                guard let dstBase = dstRaw.baseAddress else {
+                    return
+                }
+                var row = 0
+                while row < height {
+                    let count = min(rowsPerStrip, height - row)
+                    var srcBuf = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(mutating: srcBase + row * rowBytes),
+                        height: vImagePixelCount(count),
+                        width: vImagePixelCount(width),
+                        rowBytes: rowBytes)
+                    var dstBuf = vImage_Buffer(
+                        data: dstBase,
+                        height: vImagePixelCount(count),
+                        width: vImagePixelCount(width),
+                        rowBytes: rowBytes)
+                    let error = vImagePremultiplyData_RGBA8888(&srcBuf, &dstBuf, flags)
+                    precondition(error == kvImageNoError, "vImagePremultiplyData_RGBA8888 failed: \(error)")
+                    body(row, count, UnsafeRawPointer(dstBase), rowBytes)
+                    row += count
+                }
+            }
+        }
     }
 
     static func premultiplyStraightAlphaIfNeeded(_ cgImage: CGImage) -> CGImage {
@@ -4606,9 +4770,25 @@ final class MetalTerminalRenderer {
         default:
             return cgImage
         }
-        let width = cgImage.width
-        let height = cgImage.height
-        guard width > 0, height > 0 else { return cgImage }
+        return redrawPremultiplied(cgImage, width: cgImage.width, height: cgImage.height) ?? cgImage
+    }
+
+    /// Returns `cgImage` with each axis limited to `maximumDimension` pixels, or
+    /// nil when an oversized image cannot be redrawn.
+    static func scaleToFit(_ cgImage: CGImage, maximumDimension: Int) -> CGImage? {
+        guard max(cgImage.width, cgImage.height) > maximumDimension else {
+            return cgImage
+        }
+        return redrawPremultiplied(
+            cgImage,
+            width: min(cgImage.width, maximumDimension),
+            height: min(cgImage.height, maximumDimension))
+    }
+
+    private static func redrawPremultiplied(_ cgImage: CGImage, width: Int, height: Int) -> CGImage? {
+        guard width > 0, height > 0 else {
+            return nil
+        }
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         let context: CGContext? = cgImage.colorSpace.flatMap { space in
             CGContext(
@@ -4628,12 +4808,12 @@ final class MetalTerminalRenderer {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: bitmapInfo)
         guard let context else {
-            return cgImage
+            return nil
         }
         let rect = CGRect(x: 0, y: 0, width: width, height: height)
         context.clear(rect)
         context.draw(cgImage, in: rect)
-        return context.makeImage() ?? cgImage
+        return context.makeImage()
     }
 
     private func textureOptions() -> [MTKTextureLoader.Option: Any] {
@@ -4648,6 +4828,7 @@ final class MetalTerminalRenderer {
     private func imageDraw(texture: MTLTexture,
                            rect: CGRect,
                            uvRect: CGRect,
+                           textureOriginTopLeft: Bool = false,
                            renderMode: BufferLine.RenderLineMode,
                            clipRect: ClipRect?,
                            pivotY: CGFloat,
@@ -4658,9 +4839,9 @@ final class MetalTerminalRenderer {
         let y1 = rect.maxY * scale
         let (tx0, ty0, tx1, ty1) = transformImageRect(x0: x0, y0: y0, x1: x1, y1: y1, renderMode: renderMode, pivotY: pivotY)
         let u0 = Float(uvRect.minX)
-        let v0 = Float(uvRect.minY)
         let u1 = Float(uvRect.maxX)
-        let v1 = Float(uvRect.maxY)
+        let v0 = Float(textureOriginTopLeft ? uvRect.maxY : uvRect.minY)
+        let v1 = Float(textureOriginTopLeft ? uvRect.minY : uvRect.maxY)
         guard let clipped = self.clipRect(tx0, ty0, tx1, ty1, u0, v0, u1, v1, clipRect) else {
             return nil
         }
@@ -4748,16 +4929,18 @@ final class MetalTerminalRenderer {
         return (Float(minX), Float(minY), Float(maxX), Float(maxY))
     }
 
+    /// `imageWidth` and `imageHeight` are the dimensions `source` is measured
+    /// in, which exceed the texture's when the image was scaled down to fit.
     static func kittyVirtualImageGeometry(
         source: KittyGraphicsPixelRect,
-        textureWidth: Int,
-        textureHeight: Int,
+        imageWidth: Int,
+        imageHeight: Int,
         placementRect: CGRect,
         cellRect: CGRect,
         scale: CGFloat
     ) -> (imageRect: CGRect, visibleRect: CGRect, uvRect: CGRect)? {
         guard source.width > 0, source.height > 0,
-              textureWidth > 0, textureHeight > 0, scale > 0 else { return nil }
+              imageWidth > 0, imageHeight > 0, scale > 0 else { return nil }
         let imageSize = CGSize(
             width: CGFloat(source.width) / scale,
             height: CGFloat(source.height) / scale)
@@ -4771,20 +4954,20 @@ final class MetalTerminalRenderer {
         let localV1 = (visible.maxY - imageRect.minY) / imageRect.height
         let sourceWidth = CGFloat(source.width)
         let sourceHeight = CGFloat(source.height)
-        let textureWidth = CGFloat(textureWidth)
-        let textureHeight = CGFloat(textureHeight)
-        let u0 = (CGFloat(source.x) + localU0 * sourceWidth) / textureWidth
-        // The upload reverses Kitty's top-first rows to the Metal texture's
-        // bottom-left origin. The bottom of the source crop is therefore the
-        // first V coordinate for the bottom of the placement rectangle.
-        let sourceBottom = textureHeight - CGFloat(source.y + source.height)
-        let v0 = (sourceBottom + localV0 * sourceHeight) / textureHeight
-        let u1 = (CGFloat(source.x) + localU1 * sourceWidth) / textureWidth
-        let v1 = (sourceBottom + localV1 * sourceHeight) / textureHeight
+        let imageWidth = CGFloat(imageWidth)
+        let imageHeight = CGFloat(imageHeight)
+        let u0 = (CGFloat(source.x) + localU0 * sourceWidth) / imageWidth
+        let u1 = (CGFloat(source.x) + localU1 * sourceWidth) / imageWidth
+        // Kitty textures store row 0 at the top (v = 0). `localV0` / `localV1`
+        // measure bottom-to-top in Y-up placement space, so `localV1` (cell top)
+        // maps to the smaller V coordinate and `localV0` (cell bottom) to the
+        // larger V coordinate.
+        let vTop = (CGFloat(source.y) + (1 - localV1) * sourceHeight) / imageHeight
+        let vBottom = (CGFloat(source.y) + (1 - localV0) * sourceHeight) / imageHeight
         return (
             imageRect,
             visible,
-            CGRect(x: u0, y: v0, width: u1 - u0, height: v1 - v0))
+            CGRect(x: u0, y: vTop, width: u1 - u0, height: vBottom - vTop))
     }
 
     private static func kittyAspectFitRect(imageSize: CGSize, in rect: CGRect) -> CGRect {

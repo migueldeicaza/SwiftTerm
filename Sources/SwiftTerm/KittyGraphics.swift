@@ -1461,7 +1461,100 @@ extension Terminal {
             maxPixelBytes: maxPixelBytes)
     }
 
-    private func decodePngToRgba(_ data: Data) -> (bytes: [UInt8], width: Int, height: Int)? {
+    #if canImport(ImageIO) && canImport(CoreGraphics)
+    private static let kittyIndexedPaletteIndices = Data(0...255)
+
+    private static func decodeIndexedCGImageToRgba(
+        _ image: CGImage,
+        width: Int,
+        height: Int
+    ) -> [UInt8]? {
+        #if canImport(Accelerate)
+        guard let colorSpace = image.colorSpace,
+              colorSpace.model == .indexed,
+              image.bitsPerComponent == 8,
+              image.bitsPerPixel == 8,
+              image.alphaInfo == .none,
+              !image.bitmapInfo.contains(.floatComponents),
+              image.decode == nil,
+              !image.isMask else {
+            return nil
+        }
+        let srcBytesPerRow = image.bytesPerRow
+        guard srcBytesPerRow >= width,
+              let rawData = image.dataProvider?.data else {
+            return nil
+        }
+        let requiredBytes = (height - 1) * srcBytesPerRow + width
+        guard CFDataGetLength(rawData) >= requiredBytes,
+              let srcBase = CFDataGetBytePtr(rawData) else {
+            return nil
+        }
+        // Convert the 256-entry palette once through Core Graphics so sRGB,
+        // gAMA, cHRM, ICC profiles, and out-of-range index clamping match
+        // CGContext.draw bit-for-bit without per-pixel ColorSync overhead.
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue |
+            CGImageAlphaInfo.premultipliedLast.rawValue
+        var lut = [Pixel_F](repeating: 0, count: 256)
+        guard let paletteProvider = CGDataProvider(data: kittyIndexedPaletteIndices as CFData),
+              let paletteImage = CGImage(
+                  width: 256,
+                  height: 1,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 8,
+                  bytesPerRow: 256,
+                  space: colorSpace,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                  provider: paletteProvider,
+                  decode: nil,
+                  shouldInterpolate: false,
+                  intent: image.renderingIntent),
+              let paletteContext = CGContext(
+                  data: &lut,
+                  width: 256,
+                  height: 1,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 256 * 4,
+                  space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: bitmapInfo) else {
+            return nil
+        }
+        paletteContext.interpolationQuality = .none
+        paletteContext.draw(paletteImage, in: CGRect(x: 0, y: 0, width: 256, height: 1))
+
+        let dstBytesPerRow = width * 4
+        var output = [UInt8](repeating: 0, count: height * dstBytesPerRow)
+        let error: vImage_Error = output.withUnsafeMutableBytes { dstRaw in
+            guard let dstBase = dstRaw.baseAddress else {
+                return kvImageNullPointerArgument
+            }
+            var srcBuf = vImage_Buffer(
+                data: UnsafeMutableRawPointer(mutating: srcBase),
+                height: vImagePixelCount(height),
+                width: vImagePixelCount(width),
+                rowBytes: srcBytesPerRow)
+            var dstBuf = vImage_Buffer(
+                data: dstBase,
+                height: vImagePixelCount(height),
+                width: vImagePixelCount(width),
+                rowBytes: dstBytesPerRow)
+            return vImageLookupTable_Planar8toPlanarF(
+                &srcBuf,
+                &dstBuf,
+                &lut,
+                vImage_Flags(kvImageDoNotTile))
+        }
+        guard error == kvImageNoError else {
+            return nil
+        }
+        return output
+        #else
+        return nil
+        #endif
+    }
+    #endif
+
+    func decodePngToRgba(_ data: Data) -> (bytes: [UInt8], width: Int, height: Int)? {
         #if canImport(ImageIO) && canImport(CoreGraphics)
         if data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]), !validateKittyPNGHeader(data) {
             return nil
@@ -1476,6 +1569,9 @@ extension Terminal {
         let height = image.height
         guard width == dimensions.width, height == dimensions.height else {
             return nil
+        }
+        if let indexedOutput = Self.decodeIndexedCGImageToRgba(image, width: width, height: height) {
+            return (indexedOutput, width, height)
         }
         let bytesPerPixel = 4
         let bytesPerRow = width * bytesPerPixel
@@ -1494,17 +1590,44 @@ extension Terminal {
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         // Core Graphics renders into premultiplied RGBA. The terminal core and
         // both renderers use canonical straight-alpha RGBA.
-        for index in stride(from: 0, to: output.count, by: 4) {
-            let alpha = Int(output[index + 3])
-            if alpha == 0 {
-                output[index] = 0
-                output[index + 1] = 0
-                output[index + 2] = 0
-            } else if alpha < 255 {
-                for component in index..<(index + 3) {
-                    output[component] = UInt8(min(255, (Int(output[component]) * 255 + alpha / 2) / alpha))
+        let needsUnpremultiply: Bool
+        switch image.alphaInfo {
+        case .none, .noneSkipLast, .noneSkipFirst:
+            needsUnpremultiply = false
+        default:
+            needsUnpremultiply = true
+        }
+        if needsUnpremultiply {
+            #if canImport(Accelerate)
+            output.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else {
+                    return
+                }
+                var buf = vImage_Buffer(
+                    data: base,
+                    height: vImagePixelCount(height),
+                    width: vImagePixelCount(width),
+                    rowBytes: bytesPerRow)
+                let error = vImageUnpremultiplyData_RGBA8888(
+                    &buf,
+                    &buf,
+                    vImage_Flags(kvImageDoNotTile))
+                precondition(error == kvImageNoError, "vImageUnpremultiplyData_RGBA8888 failed: \(error)")
+            }
+            #else
+            for index in stride(from: 0, to: output.count, by: 4) {
+                let alpha = Int(output[index + 3])
+                if alpha == 0 {
+                    output[index] = 0
+                    output[index + 1] = 0
+                    output[index + 2] = 0
+                } else if alpha < 255 {
+                    for component in index..<(index + 3) {
+                        output[component] = UInt8(min(255, (Int(output[component]) * 255 + alpha / 2) / alpha))
+                    }
                 }
             }
+            #endif
         }
         return (output, width, height)
         #elseif canImport(PNG)
