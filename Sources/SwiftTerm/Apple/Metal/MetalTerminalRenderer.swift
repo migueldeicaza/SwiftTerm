@@ -4503,18 +4503,31 @@ final class MetalTerminalRenderer {
         imageId: UInt32,
         renderSnapshot: KittyGraphicsRenderSnapshot
     ) -> MTLTexture? {
-        guard let image = renderSnapshot.imagesById[imageId] else { return nil }
+        guard let image = renderSnapshot.imagesById[imageId] else {
+            return nil
+        }
         let signature = KittyImageSignature(
             kind: 2,
             width: image.width,
             height: image.height,
             byteCount: image.rgba.count,
             headHash: UInt32(truncatingIfNeeded: image.contentGeneration))
-        if let cached = kittyTextureCache[imageId], cached.signature == signature {
-            return cached.texture
+        let existingTexture: MTLTexture?
+        if let cached = kittyTextureCache[imageId] {
+            if cached.signature == signature {
+                return cached.texture
+            }
+            existingTexture = cached.texture
+        } else {
+            existingTexture = nil
         }
         guard let texture = textureFromRGBA(
-            bytes: image.rgba, width: image.width, height: image.height) else {
+            bytes: image.rgba,
+            width: image.width,
+            height: image.height,
+            reusing: existingTexture
+        ) else {
+            kittyTextureCache.removeValue(forKey: imageId)
 #if DEBUG
             if kittyTextureFailures.insert(imageId).inserted {
                 print("Metal: failed to create Kitty texture id=\(imageId) size=\(image.width)x\(image.height) bytes=\(image.rgba.count)")
@@ -4544,7 +4557,18 @@ final class MetalTerminalRenderer {
 
     static let kittyUploadStripRows = 64
 
-    private func textureFromRGBA(bytes: [UInt8], width: Int, height: Int) -> MTLTexture? {
+    /// Uploads premultiplied Kitty RGBA pixels into `reusing` when its
+    /// dimensions and pixel format match, or into a newly allocated texture.
+    ///
+    /// Writing into a texture an earlier frame drew from is safe only because
+    /// `render` holds the single frame permit (`frameSemaphore`, value 1) while
+    /// it builds: every frame before this one has completed on the GPU.
+    private func textureFromRGBA(
+        bytes: [UInt8],
+        width: Int,
+        height: Int,
+        reusing existing: MTLTexture? = nil
+    ) -> MTLTexture? {
         guard width > 0, height > 0 else {
             return nil
         }
@@ -4552,14 +4576,23 @@ final class MetalTerminalRenderer {
         guard bytes.count >= rowBytes * height else {
             return nil
         }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm,
-                                                                  width: width,
-                                                                  height: height,
-                                                                  mipmapped: false)
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
-        guard let texture = device.makeTexture(descriptor: descriptor) else {
-            return nil
+        let texture: MTLTexture
+        if let existing,
+           existing.width == width,
+           existing.height == height,
+           existing.pixelFormat == .rgba8Unorm {
+            texture = existing
+        } else {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm,
+                                                                      width: width,
+                                                                      height: height,
+                                                                      mipmapped: false)
+            descriptor.usage = [.shaderRead]
+            descriptor.storageMode = .shared
+            guard let created = device.makeTexture(descriptor: descriptor) else {
+                return nil
+            }
+            texture = created
         }
         // Kitty RGBA rows start at the top of the image. Upload them top-first
         // in L2-friendly strips and flip V in the quad texture coordinates

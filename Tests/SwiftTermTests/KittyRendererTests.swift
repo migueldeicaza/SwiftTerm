@@ -799,5 +799,137 @@ struct KittyRendererTests {
         #expect(blue.first >= cellH)
         #expect(blue.last < cellH * 2)
     }
+
+    @MainActor
+    private final class SingleRendererHarness {
+        let view: TerminalView
+        let target: TerminalMetalLayerView
+        let renderer: MetalTerminalRenderer
+
+        init?() throws {
+            guard MetalTerminalRenderer.shaderLibraryIsAvailable,
+                  let device = MTLCreateSystemDefaultDevice() else {
+                return nil
+            }
+            let view = TerminalView(frame: NSRect(x: 0, y: 0, width: 240, height: 120))
+            view.setFrameSize(NSSize(
+                width: view.cellDimension.width * 10,
+                height: view.cellDimension.height * 4))
+            view.frameDriver.invalidate()
+            view.nativeBackgroundColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+            view.feed(text: "\u{1b}[?25l")
+            let scale = view.metalRenderingScaleFactor()
+            let width = Int((view.bounds.width * scale).rounded())
+            let height = Int((view.bounds.height * scale).rounded())
+            let target = TerminalMetalLayerView(frame: view.bounds)
+            target.renderDevice = device
+            target.metalLayer.framebufferOnly = false
+            target.renderContentsScale = scale
+            target.renderDrawableSize = CGSize(width: width, height: height)
+            let renderer = try MetalTerminalRenderer(target: target)
+            renderer.waitForCompletionAfterCommit = true
+            renderer.capturesRenderedTexture = true
+            renderer.capturesDrawData = true
+            self.view = view
+            self.target = target
+            self.renderer = renderer
+        }
+
+        func renderFrame() throws -> (bytes: [UInt8], width: Int, height: Int, texture: MTLTexture) {
+            view.frameTick()
+            #expect(view.renderSnapshotForMetal(renderer: renderer, target: target))
+            let rendered = try #require(renderer.lastRenderedTexture)
+            let drawData = try #require(renderer.lastDrawData)
+            let kittyTexture = try #require(Self.firstKittyTexture(in: drawData))
+            let bytesPerRow = rendered.width * 4
+            var bytes = [UInt8](repeating: 0, count: bytesPerRow * rendered.height)
+            bytes.withUnsafeMutableBytes { raw in
+                rendered.getBytes(
+                    raw.baseAddress!,
+                    bytesPerRow: bytesPerRow,
+                    from: MTLRegionMake2D(0, 0, rendered.width, rendered.height),
+                    mipmapLevel: 0)
+            }
+            return (bytes, rendered.width, rendered.height, kittyTexture)
+        }
+
+        private static func firstKittyTexture(in drawData: DrawData) -> MTLTexture? {
+            if let frame = drawData.frame {
+                return frame.overImageDraws.first?.texture
+                    ?? frame.underImageDraws.first?.texture
+                    ?? frame.belowBackgroundImageDraws.first?.texture
+                    ?? frame.placeholderImageDraws.first?.texture
+            }
+            for row in drawData.rows {
+                if let texture = row.overImageBuffers.first?.texture
+                    ?? row.underImageBuffers.first?.texture
+                    ?? row.belowBackgroundImageBuffers.first?.texture
+                    ?? row.placeholderImageBuffers.first?.texture {
+                    return texture
+                }
+            }
+            return nil
+        }
+    }
+
+    @Test func metalKittyTextureReusedForSameImageIdWhenDimensionsUnchanged() throws {
+        guard let harness = try SingleRendererHarness() else {
+            return
+        }
+        let red2x2: [UInt8] = Array(repeating: [UInt8(255), UInt8(0), UInt8(0), UInt8(255)], count: 4).flatMap { $0 }
+        let green2x2: [UInt8] = Array(repeating: [UInt8(0), UInt8(255), UInt8(0), UInt8(255)], count: 4).flatMap { $0 }
+        let blue2x2: [UInt8] = Array(repeating: [UInt8(0), UInt8(0), UInt8(255), UInt8(255)], count: 4).flatMap { $0 }
+
+        send(harness.view, control: "a=T,f=32,s=2,v=2,i=1,c=2,r=2,C=1", payload: red2x2)
+        let first = try harness.renderFrame()
+        #expect(colorRowBounds(in: first.bytes, width: first.width, height: first.height, maxX: first.width) { r, g, b in
+            r > 200 && g < 50 && b < 50
+        } != nil)
+
+        // Animation frame switch updates contentGeneration at the same dimensions.
+        send(harness.view, control: "a=f,f=32,s=2,v=2,i=1,X=1", payload: green2x2)
+        send(harness.view, control: "a=a,i=1,c=2")
+        let second = try harness.renderFrame()
+        #expect(first.texture === second.texture)
+        #expect(colorRowBounds(in: second.bytes, width: second.width, height: second.height, maxX: second.width) { r, g, b in
+            r < 50 && g > 200 && b < 50
+        } != nil)
+        #expect(colorRowBounds(in: second.bytes, width: second.width, height: second.height, maxX: second.width) { r, g, b in
+            r > 200 && g < 50 && b < 50
+        } == nil)
+
+        // Retransmitting the same imageId with the same dimensions also reuses the texture.
+        send(harness.view, control: "a=T,f=32,s=2,v=2,i=1,c=2,r=2,C=1", payload: blue2x2)
+        let third = try harness.renderFrame()
+        #expect(first.texture === third.texture)
+        #expect(colorRowBounds(in: third.bytes, width: third.width, height: third.height, maxX: third.width) { r, g, b in
+            r < 50 && g < 50 && b > 200
+        } != nil)
+    }
+
+    @Test func metalKittyTextureReplacedWhenImageDimensionsChange() throws {
+        guard let harness = try SingleRendererHarness() else {
+            return
+        }
+        let red2x2: [UInt8] = Array(repeating: [UInt8(255), UInt8(0), UInt8(0), UInt8(255)], count: 4).flatMap { $0 }
+        let green4x3: [UInt8] = Array(repeating: [UInt8(0), UInt8(255), UInt8(0), UInt8(255)], count: 12).flatMap { $0 }
+
+        send(harness.view, control: "a=T,f=32,s=2,v=2,i=1,c=2,r=2,C=1", payload: red2x2)
+        let first = try harness.renderFrame()
+        // Keep a strong reference to the original texture so a new allocation
+        // cannot reuse its address.
+        let originalTexture = first.texture
+        #expect(originalTexture.width == 2)
+        #expect(originalTexture.height == 2)
+
+        send(harness.view, control: "a=T,f=32,s=4,v=3,i=1,c=2,r=2,C=1", payload: green4x3)
+        let second = try harness.renderFrame()
+        #expect(originalTexture !== second.texture)
+        #expect(second.texture.width == 4)
+        #expect(second.texture.height == 3)
+        #expect(colorRowBounds(in: second.bytes, width: second.width, height: second.height, maxX: second.width) { r, g, b in
+            r < 50 && g > 200 && b < 50
+        } != nil)
+    }
 }
 #endif
