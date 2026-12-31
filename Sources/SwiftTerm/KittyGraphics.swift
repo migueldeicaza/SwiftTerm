@@ -1967,10 +1967,13 @@ extension Terminal {
               let root = resolveKittyRealPath(configured.path) else { return nil }
         let prefix = root == "/" ? root : root + "/"
         guard path.utf8.starts(with: prefix.utf8) else { return nil }
-        let components = path.utf8.dropFirst(prefix.utf8.count).split(separator: UInt8(ascii: "/"))
+        // Clients such as tg put the marker in a subdirectory. A marker in
+        // the trusted root must not authorize removal of all files below it.
+        let relativePath = String(decoding: path.utf8.dropFirst(prefix.utf8.count), as: UTF8.self)
+        guard relativePath.contains("tty-graphics-protocol") else { return nil }
+        let components = relativePath.utf8.split(separator: UInt8(ascii: "/"))
         guard let last = components.last else { return nil }
         let name = String(decoding: last, as: UTF8.self)
-        guard name.contains("tty-graphics-protocol") else { return nil }
 
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         var parent = open(root, flags)
