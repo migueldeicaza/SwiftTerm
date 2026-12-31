@@ -578,6 +578,9 @@ final class LocalProcessPrimaryDescriptorTests {
             dispatchQueue: DispatchQueue(label: "SwiftTerm.primary.stale-pipeline"))
         defer { forceEndChild(process) }
         delegate.onTermination = {
+            // Check here, before the relaunch. The waiting test thread can
+            // wake after the replacement has published its descriptor.
+            #expect(process.childfd == -1)
             secondFifo.startChild(process, ignoreTerm: false)
         }
 
@@ -585,7 +588,6 @@ final class LocalProcessPrimaryDescriptorTests {
         #expect(firstFifo.waitForToken(Array("ready".utf8), timeout: 3))
         #expect(firstFifo.releaseChild())
         #expect(delegate.waitForTermination(count: 1, timeout: 5))
-        #expect(process.childfd == -1)
         #expect(secondFifo.waitForToken(Array("ready".utf8), timeout: 3))
         let replacementPrimary = process.childfd
         #expect(replacementPrimary >= 0)

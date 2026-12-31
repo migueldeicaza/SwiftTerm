@@ -355,12 +355,13 @@ struct KittyKeyboardEncoder {
 
         switch key {
         case .escape:
-            if disambiguate {
+            if disambiguate || (includeEventType && wantsModifiersField) {
                 return encodeCsiU(event: event, overrideKeyCode: 27, includeText: false, includeAlternates: includeAlternates, includeEventType: includeEventType, includeLocks: includeLocks)
             }
             return legacySpecialKeySequence(for: key, modifiers: event.modifiers, eventType: event.eventType)
         case .enter, .tab, .backspace:
-            if disambiguate && wantsModifiersField {
+            let hasRealModifiers = modifiersValue(for: event.modifiers, includeLocks: false) != 0
+            if (disambiguate || includeEventType) && hasRealModifiers {
                 return encodeCsiU(event: event,
                                   overrideKeyCode: functionalUnicodeCodepoint(for: key),
                                   includeText: false,

@@ -215,13 +215,14 @@ public final class Buffer {
 
     /// Saved state for the origin mode
     var savedOriginMode: Bool = false
-    /// Saved state for the origin mode
-    var savedMarginMode: Bool = false
     /// The DECSCA or SPA protection saved by DECSC.
     var savedCharacterProtection: Bool = false
     /// The pending-wrap flag saved by DECSC (xterm `wrap_flag`). This field
     /// uses padding after the previous one, so no other field moves.
     var savedPendingWrap: Bool = false
+
+    /// The active set (GL) that DECSC saved: an index into `savedGCharsets`.
+    var savedGLevel: UInt8 = 0
 
     /**
      * The left margin, 0-indexed, used when marginMode is turned on
@@ -254,10 +255,16 @@ public final class Buffer {
      */
     public var savedAttr = CharData.defaultAttr
     
+    /// The G0 to G3 designations that DECSC saved.
+    var savedGCharsets: [[UInt8:String]?] = [CharSets.defaultCharset, nil, nil, nil]
+
     /**
-     * This tracks the current charset
+     * The saved charset that DECRC makes active: the saved designation of the saved active set.
      */
-    public var savedCharset: [UInt8:String]? = nil
+    public var savedCharset: [UInt8:String]? {
+        get { savedGCharsets[Int(savedGLevel)] }
+        set { savedGCharsets[Int(savedGLevel)] = newValue }
+    }
     
     var hasScrollback : Bool
     var cols: Int {
@@ -1023,11 +1030,11 @@ public final class Buffer {
         savedAttr = CharData.defaultAttr
         savedY = 0
         savedX = 0
-        savedCharset = CharSets.defaultCharset
+        savedGCharsets = [CharSets.defaultCharset, nil, nil, nil]
+        savedGLevel = 0
         marginRight = cols-1
         marginLeft = 0
         savedOriginMode = false
-        savedMarginMode = false
         savedCharacterProtection = false
         savedPendingWrap = false
     }
@@ -1092,21 +1099,25 @@ public final class Buffer {
         marginLeft = 0
         marginRight = newCols - 1
         let newMaxLength = getCorrectBufferLength(newRows)
-        if newMaxLength > lines.maxLength {
+        // An empty buffer (the alternate buffer while it is not shown) takes the new
+        // length now: the shrink below only runs for a buffer that has lines.
+        if newMaxLength > lines.maxLength || lines.count == 0 {
             lines.maxLength = newMaxLength
         }
         if lines.count > 0 {
             // Deal with columns increasing (reducing needs to happen after reflow)
             
             if cols < newCols {
-                // Iterate only the lines that exist: touching every capacity slot
-                // materializes a BufferLine per empty slot (the CircularList subscript
-                // calls makeEmpty), making resize O(scrollback capacity). Empty slots
-                // are created on demand at the buffer's current cols, so they never
-                // need resizing here.
-                for i in 0..<lines.count {
-                    lines[i].resize(cols: newCols,
-                                    fill: defaultBlank)
+                // Widen every line the ring holds, not only the counted ones:
+                // a row below `lines.count` that a program wrote to was created
+                // at the width of that time and is not counted, and a later
+                // print into it at the new width ran past its cells (a trap in
+                // insertAsciiRun). Empty slots stay empty (touching them through
+                // the subscript would create a BufferLine per slot, making
+                // resize O(scrollback capacity)); they are created on demand at
+                // the buffer's current cols.
+                lines.forEachHeldLine { line in
+                    line.resize(cols: newCols, fill: defaultBlank)
                 }
 
             }
@@ -1207,6 +1218,17 @@ public final class Buffer {
             }
         }
         
+        // A row created while this method ran (reflow reads rows through the
+        // subscript, which fills an empty slot) took the old `cols`, which
+        // changes only below. Bring those to the new width as well.
+        if cols < newCols {
+            lines.forEachHeldLine { line in
+                if line.count < newCols {
+                    line.resize(cols: newCols, fill: defaultBlank)
+                }
+            }
+        }
+
         // DEBUG: Post-condition
         if lines.count > 0 {
             // lines.count, not lines.maxLength: checking every capacity slot would
@@ -2056,7 +2078,7 @@ public final class Buffer {
                     if self.y < newRows - 1 {
                         self.y += 1
                         lines.pop ()
-                    } else {
+                    } else if yBase < lines.maxLength - newRows {
                         yBase += 1
                         yDisp += 1
                     }
@@ -2412,7 +2434,9 @@ public final class Buffer {
         return consumed
     }
 
-    func insertCharacter(_ inputCell: PackedCell) {
+    /// Returns false when it dropped the character and wrote no cell.
+    @discardableResult
+    func insertCharacter(_ inputCell: PackedCell) -> Bool {
         // D.1: stamp the OSC 133 role once, here at the insertion funnel, from
         // the buffer's own classification. No caller can forget to stamp, and
         // during ordinary output `semanticContent` is `.none` (a no-op).
@@ -2443,7 +2467,7 @@ public final class Buffer {
                 wrapCursorToNextLine(screenEdge: screenEdge)
                 // row changed, get it again
             } else if _x + chWidth - 1 > right {
-                return
+                return false
             }
         }
         // A wide glyph in a region of one column on the last column has no
@@ -2451,7 +2475,7 @@ public final class Buffer {
         // reset: a head without a tail makes the line seem one cell longer
         // than it is, and reflow then reads past the line.
         if _x + chWidth > _cols {
-            return
+            return false
         }
         let bufferRow = _lines[_y+_yBase]
 
@@ -2498,6 +2522,7 @@ public final class Buffer {
         } else {
             _x = last + 1
         }
+        return true
     }
     
 #if !SWIFTTERM_EMBEDDED

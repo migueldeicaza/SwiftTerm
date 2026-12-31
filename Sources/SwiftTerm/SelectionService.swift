@@ -39,6 +39,24 @@ public class SelectionService: CustomDebugStringConvertible {
     /// Use exclusive column endpoints for portable selection clients.
     var exclusiveEnd: Bool
 
+    /// Whether the active selection's end column is exclusive (`0...cols`) even
+    /// when `exclusiveEnd` is false. Set by callers that always write exclusive
+    /// endpoints (such as search matches and `updatePointerSelection`), and
+    /// cleared by other selection entry points.
+    private var selectionHasExclusiveEnd: Bool = false {
+        didSet {
+            if selectionHasExclusiveEnd != oldValue { revision &+= 1 }
+        }
+    }
+
+    /// Whether the selection's end column is already an exclusive boundary
+    /// (`0...cols`). True when `exclusiveEnd` is set, for word selections
+    /// (which compute exclusive end columns directly), or when the current
+    /// selection was recorded with an exclusive end.
+    var usesExclusiveEnd: Bool {
+        exclusiveEnd || selectionMode == .word || selectionHasExclusiveEnd
+    }
+
     public init (terminal: Terminal, exclusiveEnd: Bool = false)
     {
         self.terminal = terminal
@@ -104,7 +122,7 @@ public class SelectionService: CustomDebugStringConvertible {
         }
 
         let newPivot: Position?
-        if let pivot, exclusiveEnd || pivot == start || pivot == end {
+        if let pivot, usesExclusiveEnd || pivot == start || pivot == end {
             guard let translatedPivot = translate (pivot) else {
                 selectNone ()
                 return
@@ -261,7 +279,7 @@ public class SelectionService: CustomDebugStringConvertible {
     func selectedColumnsRange (row: Int, cols: Int) -> Range<Int>?
     {
         SelectionService.selectedColumns (row: row, cols: cols, start: start, end: end,
-                                          block: isBlock, exclusiveEnd: exclusiveEnd)
+                                          block: isBlock, exclusiveEnd: usesExclusiveEnd)
     }
 
     /// The columns a selection covers on one row, or nil when it covers none.
@@ -295,7 +313,7 @@ public class SelectionService: CustomDebugStringConvertible {
                 upperColumn = end.col + (!exclusiveEnd && end.col == cols - 1 ? 1 : 0)
             } else if start.col > end.col {
                 lowerColumn = end.col
-                upperColumn = start.col
+                upperColumn = start.col + (!exclusiveEnd && start.col == cols - 1 ? 1 : 0)
             } else {
                 return nil
             }
@@ -363,6 +381,7 @@ public class SelectionService: CustomDebugStringConvertible {
             }
             if active == false {
                 pivot = nil
+                selectionHasExclusiveEnd = false
             }
         }
     }
@@ -447,6 +466,7 @@ public class SelectionService: CustomDebugStringConvertible {
         setSoftStart(row: row, col: col)
         selectingRows = false
         selectionMode = .character
+        selectionHasExclusiveEnd = false
         wordSelectionAnchor = nil
         rowSelectionAnchor = nil
         isBlock = false
@@ -464,30 +484,38 @@ public class SelectionService: CustomDebugStringConvertible {
         pivot = nil
         selectingRows = false
         selectionMode = .character
+        selectionHasExclusiveEnd = false
         wordSelectionAnchor = nil
         rowSelectionAnchor = nil
         isBlock = true
         setActiveAndNotify()
     }
         
-    func clamp (_ buffer: Buffer, _ p: Position) -> Position {
+    func clamp (_ buffer: Buffer, _ p: Position, exclusiveEnd: Bool? = nil) -> Position {
+        let isExclusive = exclusiveEnd ?? self.exclusiveEnd
         let maxRow = max(0, buffer.lines.count - 1)
-        return Position(col: max(0, min(p.col, exclusiveEnd ? buffer.cols : buffer.cols - 1)),
+        return Position(col: max(0, min(p.col, isExclusive ? buffer.cols : buffer.cols - 1)),
                         row: max(0, min(p.row, maxRow)))
     }
     /**
      * Sets the selection, this is validated against the
      */
     public func setSelection (start: Position, end: Position) {
+        setSelection (start: start, end: end, exclusiveEnd: false)
+    }
+
+    func setSelection (start: Position, end: Position, exclusiveEnd selectionExclusiveEnd: Bool) {
         let buffer = terminal.displayBuffer
-        let sclamped = clamp (buffer, start)
-        let eclamped = clamp (buffer, end)
+        let useExclusive = self.exclusiveEnd || selectionExclusiveEnd
+        let sclamped = clamp (buffer, start, exclusiveEnd: useExclusive)
+        let eclamped = clamp (buffer, end, exclusiveEnd: useExclusive)
         
         self.start = sclamped
         self.end = eclamped
         pivot = nil
         selectingRows = false
         selectionMode = .character
+        selectionHasExclusiveEnd = selectionExclusiveEnd
         wordSelectionAnchor = nil
         rowSelectionAnchor = nil
         isBlock = false
@@ -501,8 +529,10 @@ public class SelectionService: CustomDebugStringConvertible {
     public func startSelection ()
     {
         end = start
+        pivot = nil
         selectingRows = false
         selectionMode = .character
+        selectionHasExclusiveEnd = false
         wordSelectionAnchor = nil
         rowSelectionAnchor = nil
         isBlock = false
@@ -532,6 +562,8 @@ public class SelectionService: CustomDebugStringConvertible {
     public func setSoftStart (bufferPosition: Position) {
         start = bufferPosition
         end = bufferPosition
+        pivot = nil
+        selectionHasExclusiveEnd = false
         setActiveAndNotify()
     }
     
@@ -603,6 +635,9 @@ public class SelectionService: CustomDebugStringConvertible {
             start = end
         }
         end = adjustedNewEnd
+        if Position.compare (start, end) != .after {
+            selectionHasExclusiveEnd = false
+        }
         
         setActiveAndNotify()
     }
@@ -693,7 +728,7 @@ public class SelectionService: CustomDebugStringConvertible {
             if Position.compare(bufferPosition, anchor.start) == .before {
                 start = extendToWordBoundary(position: bufferPosition, in: buffer, direction: -1)
                 end = anchor.end
-            } else if Position.compare(bufferPosition, anchor.end) == .after {
+            } else if Position.compare(bufferPosition, anchor.end) != .before {
                 start = anchor.start
                 end = extendToWordBoundary(position: bufferPosition, in: buffer, direction: 1)
             } else {
@@ -714,6 +749,9 @@ public class SelectionService: CustomDebugStringConvertible {
         }
 
         end = adjustedEnd
+        if Position.compare (start, end) != .after {
+            selectionHasExclusiveEnd = false
+        }
         setActiveAndNotify()
     }
     
@@ -723,6 +761,7 @@ public class SelectionService: CustomDebugStringConvertible {
     public func selectAll ()
     {
         selectionMode = .character
+        selectionHasExclusiveEnd = false
         selectingRows = false
         wordSelectionAnchor = nil
         rowSelectionAnchor = nil
@@ -752,6 +791,8 @@ public class SelectionService: CustomDebugStringConvertible {
     {
         selectingRows = true
         selectionMode = .row
+        selectionHasExclusiveEnd = false
+        pivot = nil
         wordSelectionAnchor = nil
         rowSelectionAnchor = row
         isBlock = false
@@ -769,6 +810,8 @@ public class SelectionService: CustomDebugStringConvertible {
         let last = max(0, min(rows.upperBound, lastRow))
         selectingRows = true
         selectionMode = .row
+        selectionHasExclusiveEnd = false
+        pivot = nil
         wordSelectionAnchor = nil
         rowSelectionAnchor = first
         isBlock = false
@@ -942,6 +985,10 @@ public class SelectionService: CustomDebugStringConvertible {
         case let ch where ch.isLetter || ch.isNumber:
             includeFunc = { ch in ch.isLetter || ch.isNumber || ch == "." || ch == "_" || ch == "-" }
         default:
+            if direction > 0 {
+                let width = max(1, Int(buffer.getChar(atBufferRelative: position).width))
+                return Position(col: min(terminal.cols, position.col + width), row: position.row)
+            }
             return position
         }
         
@@ -1000,6 +1047,8 @@ public class SelectionService: CustomDebugStringConvertible {
             selectPlainWordOrExpression (at: position, in: buffer)
         }
         selectionMode = .word
+        selectionHasExclusiveEnd = false
+        pivot = nil
         wordSelectionAnchor = (start, end)
         rowSelectionAnchor = nil
         selectingRows = false
@@ -1080,6 +1129,7 @@ public class SelectionService: CustomDebugStringConvertible {
         if active {
             active = false
             selectionMode = .character
+            selectionHasExclusiveEnd = false
             wordSelectionAnchor = nil
             rowSelectionAnchor = nil
             selectingRows = false
@@ -1099,9 +1149,9 @@ public class SelectionService: CustomDebugStringConvertible {
         } else {
             (end, start)
         }
-        // A row selection ends in the last column and covers it, so a full
-        // last row is copied whole.
-        if selectionMode == .row {
+        // Match `selectedColumns`: row selections and inclusive-end selections
+        // reaching the last column cover that column, so copy it whole.
+        if selectionMode == .row || (!usesExclusiveEnd && max.col == terminal.cols - 1 && min != max) {
             max.col = terminal.cols
         }
         let r = terminal.getDisplayText(start: min, end: max)
@@ -1177,6 +1227,7 @@ extension SelectionService {
                 startSelection(row: position.row - terminal.displayBuffer.yDisp, col: cell.start.col)
                 end = cell.end
                 pivot = cell.start
+                selectionHasExclusiveEnd = true
             }
             setActiveAndNotify()
             return
@@ -1210,6 +1261,7 @@ extension SelectionService {
             end = cell.end
         }
         pivot = anchor.start
+        selectionHasExclusiveEnd = true
         setActiveAndNotify()
     }
 

@@ -10,6 +10,7 @@
 #if !SWIFTTERM_EMBEDDED
 #if os(macOS) || os(iOS) || os(visionOS)
 import Foundation
+import CoreGraphics
 
 /// A selection in the line numbering of a `TerminalExternalFrame`.
 public struct TerminalExternalSelection: Equatable, Sendable {
@@ -47,7 +48,7 @@ public struct TerminalExternalLinkRange: Equatable, Sendable {
 
 /// One slice of an inline image (Sixel or iTerm2 `File=`) on one line, as
 /// `TerminalView` attaches them: the slice is drawn at `column`, from the top
-/// of the row, `width` × `height` points.
+/// of the row, at `size`.
 ///
 /// Keep the same object while the slice does not change: the renderers cache
 /// their textures by image identity.
@@ -56,17 +57,37 @@ public final class TerminalExternalImage: @unchecked Sendable {
     public let image: TTImage
     /// The column where the slice starts.
     public let column: Int
-    /// The width of the slice, in points.
+    /// The size of the slice, in points. The renderers draw the slice at this
+    /// size. It can have a fraction: 41 device pixels are 20.5 points on a
+    /// display with two pixels per point.
+    public let size: CGSize
+    /// The width of the slice, rounded to whole points. Use ``size`` for the
+    /// exact width.
     public let width: Int
-    /// The height of the slice, in points.
+    /// The height of the slice, rounded to whole points. Use ``size`` for the
+    /// exact height.
     public let height: Int
+    /// Cached upright CGImage extracted once at initialization so per-frame
+    /// snapshots do not reconvert `TTImage` on every frame.
+    let cgImage: CGImage?
 
-    /// Creates the slice of an image on one line.
-    public init (image: TTImage, column: Int, width: Int, height: Int) {
+    /// Creates the slice of an image on one line, with its exact size in
+    /// points. To draw each image pixel on one device pixel, divide the size
+    /// of the slice in device pixels by the scale of the display.
+    public init (image: TTImage, column: Int, size: CGSize) {
         self.image = image
         self.column = column
-        self.width = width
-        self.height = height
+        self.size = size
+        // Zero when the value is not finite or does not fit in an `Int`.
+        self.width = Int(exactly: size.width.rounded()) ?? 0
+        self.height = Int(exactly: size.height.rounded()) ?? 0
+        self.cgImage = TerminalView.cgImage(from: image)
+    }
+
+    /// Creates the slice of an image on one line, with a size in whole points.
+    /// Use ``init(image:column:size:)`` when the size has a fraction.
+    public convenience init (image: TTImage, column: Int, width: Int, height: Int) {
+        self.init(image: image, column: column, size: CGSize(width: width, height: height))
     }
 }
 

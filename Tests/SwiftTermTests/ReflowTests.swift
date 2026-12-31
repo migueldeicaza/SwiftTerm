@@ -74,6 +74,40 @@ final class ReflowTests {
         #expect(screenLetters (t) == letters)
     }
 
+    /// Rows that no longer fit leave the top of the screen, also when there
+    /// is no scrollback to move them to. The cursor stays on its line.
+    @Test(arguments: [0, 1, 500])
+    func testNarrowingAPartlyFilledScreenKeepsTheCursorOnItsLine(scrollback: Int) {
+        let t = TerminalTestHarness.makeTerminal(cols: 10, rows: 6, scrollback: scrollback).terminal
+        for letter in ["a", "b", "c", "d"] {
+            t.feed (text: String (repeating: letter, count: 10) + "\r\n")
+        }
+
+        t.resize(cols: 5, rows: 6)
+        t.feed (text: "$")
+
+        #expect(t.buffer.yBase == min (scrollback, 3))
+        #expect(t.buffer.yDisp == t.buffer.yBase)
+        #expect(TerminalTestHarness.visibleLinesText(buffer: t.buffer) == ["bbbbb", "ccccc", "ccccc", "ddddd", "ddddd", "$"])
+        TerminalTestHarness.assertCursor(t.buffer, col: 1, row: 5)
+    }
+
+    /// The screen kept one row too few after the narrowing, and a later
+    /// resize then removed a row that was not there.
+    @Test func testResizingAgainWithoutScrollbackDoesNotCrash() throws {
+        let t = TerminalTestHarness.makeTerminal(cols: 11, rows: 2, scrollback: 0).terminal
+        t.feed (text: String (repeating: "a", count: 22) + "\r\n")
+
+        t.resize(cols: 5, rows: 3)
+        try #require(t.buffer.yBase == 0)
+        t.resize(cols: 20, rows: 10)
+        t.feed (text: "\u{1b}[S")
+        t.resize(cols: 20, rows: 1)
+
+        #expect(t.buffer.yBase == 0)
+        #expect(t.buffer.lines.count == 1)
+    }
+
     /// The wrap causes of the screen rows 1 to `count - 1`.
     private func wrapCauses (_ t: Terminal, count: Int) -> [BufferLine.WrapCause] {
         (1..<count).map { t.getLine(row: $0)?.wrapCause ?? .none }

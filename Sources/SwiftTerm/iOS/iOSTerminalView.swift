@@ -330,6 +330,21 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
      * international input using the option key is not easy to enter.
      */
     public var optionAsMetaKey = true
+
+    /// When `optionAsMetaKey` is `false`, Option goes to the OS so the keyboard
+    /// layout can compose the character it puts behind the key. The layout
+    /// composes nothing for the keys that carry no text: the arrows, Home, End,
+    /// Page Up/Down, Insert, Delete, the function keys, the keypad, Escape,
+    /// Enter, Tab and Backspace. Set this to `true` and Option stays Meta on
+    /// those keys of a hardware keyboard while the layout keeps the rest.
+    ///
+    /// Without the kitty keyboard protocol, Option+Left and Option+Right still
+    /// send the Emacs word movement (`ESC b` and `ESC f`), and Option+Enter
+    /// sends `ESC CR` whatever the value of `returnByteSequence`.
+    ///
+    /// It has no effect while `optionAsMetaKey` is `true`, which already makes
+    /// Option Meta on every key. The macOS view has the same property.
+    public var optionAsMetaKeyForFunctionalKeys = false
     
     /**
      * If set to true, this will call the TerminalViewDelegate's rangeChanged method
@@ -488,8 +503,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
-    func sendCountedBackspaceKeys(_ count: Int) {
-        sendCountedBackspaces(count) { sendBackspaceKey() }
+    func sendCountedBackspaceKeys(_ count: Int, applyModifiers: Bool = false) {
+        sendCountedBackspaces(count) { sendBackspaceKey(applyModifiers: applyModifiers) }
     }
 
     /// A raw DEL, as `replace` has always sent, without the key encoding.
@@ -1657,46 +1672,110 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     var panStart: Position?
     var panTask: Task<(),Never>?
     
-    @objc func panSelectionHandler (_ gestureRecognizer: UIPanGestureRecognizer) {
-        func near (_ pos1: Position, _ pos2: Position) -> Bool {
-            return abs (pos1.col-pos2.col) < 3 && abs (pos1.row-pos2.row) < 2
-        }
-        
-        switch gestureRecognizer.state {
-        case .began:
-            isLocalPointerSelectionDrag = true
-            invalidatePointerForHiddenOverrideIfNeeded()
-            beginUserSelectionGesture()
-            let hit = calculateTapHit(gesture: gestureRecognizer).grid
-            let extended = withTerminal { _ -> Bool in
-                if selection.active {
-                    var extend = false
-                    if near (selection.start, hit) {
-                        selection.pivot = selection.end
-                        extend = true
-                    } else if near (selection.end, hit) {
-                        selection.pivot = selection.start
-                        extend = true
-                    }
-                    if extend {
-                        selection.pivotExtend(bufferPosition: hit)
-                        return true
+    // Whether the pan in progress picked up one of the selection handles.
+    var panDragsSelectionHandle = false
+    // How far the finger went down from the point the picked up handle
+    // stands for. The handle follows the finger less this offset.
+    var panSelectionHandleOffset = CGPoint.zero
+    // The selection end that the picked up handle stood for.
+    var panSelectionHandleOrigin = Position (col: 0, row: 0)
+
+    func selectionHandleDragHit (_ gestureRecognizer: UIPanGestureRecognizer) -> Position {
+        let location = gestureRecognizer.location (in: self)
+        let point = CGPoint (x: location.x - panSelectionHandleOffset.x,
+                             y: location.y - panSelectionHandleOffset.y)
+        return withTerminal { terminal in
+            // While the drag is in the handle's own cell, the end does not
+            // move. The tap hit can differ from the end there: it stops at the
+            // last column, but an end can be one past it, and it maps the
+            // column through the bidi layout, but the handle is drawn without it.
+            let origin = panSelectionHandleOrigin
+            let col = terminalCellIndex (offset: point.x, cellSize: cellDimension.width,
+                                         minIndex: 0, maxIndex: terminal.cols)
+            let row = terminalCellIndex (offset: point.y, cellSize: cellDimension.height,
+                                         minIndex: -1,
+                                         maxIndex: max (0, terminal.displayBuffer.lines.count - 1))
+            if col == origin.col && row == origin.row {
+                return origin
+            }
+            if row >= 0 && col == terminal.cols {
+                let candidate = Position (col: terminal.cols, row: row)
+                if let pivot = selection.pivot, Position.compare (candidate, pivot) == .after {
+                    let displayBuffer = terminal.displayBuffer
+                    let hasBidi = row < displayBuffer.lines.count &&
+                        TerminalBidi.layout(row: row, buffer: displayBuffer,
+                                            cols: terminal.cols, terminal: terminal,
+                                            font: fontSet.normal,
+                                            hostPolicy: bidiHostPolicy) != nil
+                    if !hasBidi {
+                        return candidate
                     }
                 }
-                return false
             }
-            if extended {
+            return calculateTapHitLocked (point: point).grid
+        }
+    }
+
+    @objc func panSelectionHandler (_ gestureRecognizer: UIPanGestureRecognizer) {
+        switch gestureRecognizer.state {
+        case .began:
+            // The pan is recognized after the finger has already moved, and
+            // UIKit removes its recognition hysteresis from `translation(in:)`.
+            // Use the touch-down location recorded in `touchesBegan` so the
+            // handle stays under the finger.
+            let touchDown = (gestureRecognizer as? TerminalSelectionPanGestureRecognizer)?.touchDownLocation
+                ?? gestureRecognizer.location (in: self)
+            let cellSize = CGSize (width: cellDimension.width, height: cellDimension.height)
+            let (selectionWasActive, pickedHandle) = withTerminal { _ -> (Bool, Bool) in
+                guard selection.active else {
+                    return (false, false)
+                }
+                guard let handle = SelectionService.selectionHandle (
+                    at: touchDown, start: selection.start, end: selection.end,
+                    cellSize: cellSize) else {
+                    return (true, false)
+                }
+                let anchor = SelectionService.selectionHandleAnchor (
+                    handle, start: selection.start, end: selection.end, cellSize: cellSize)
+                panSelectionHandleOffset = CGPoint (x: touchDown.x - anchor.x, y: touchDown.y - anchor.y)
+                let ordered = Position.compare (selection.start, selection.end) == .after
+                    ? (first: selection.end, last: selection.start)
+                    : (first: selection.start, last: selection.end)
+                panSelectionHandleOrigin = handle == .start ? ordered.first : ordered.last
+                // The handle that was not picked up stays where it is.
+                selection.pivot = handle == .start ? ordered.last : ordered.first
+                return (true, true)
+            }
+            panDragsSelectionHandle = pickedHandle
+            if pickedHandle {
+                isLocalPointerSelectionDrag = true
+                invalidatePointerForHiddenOverrideIfNeeded()
+                beginUserSelectionGesture()
+                panStart = nil
+                let hit = selectionHandleDragHit (gestureRecognizer)
+                withTerminal { _ in selection.pivotExtend(bufferPosition: hit) }
                 requestDisplay()
                 break
             }
-            panStart = hit
+            if selectionWasActive {
+                panStart = nil
+                break
+            }
+            isLocalPointerSelectionDrag = true
+            invalidatePointerForHiddenOverrideIfNeeded()
+            beginUserSelectionGesture()
+            panStart = calculateTapHit(gesture: gestureRecognizer).grid
         case .changed:
             let absoluteY = gestureRecognizer.location (in: self).y - contentOffset.y
-            let hit = calculateTapHit(gesture: gestureRecognizer).grid
             if withTerminal({ _ in selection.active }) {
+                // A drag that started away from both handles leaves the
+                // selection alone.
+                guard panDragsSelectionHandle else {
+                    break
+                }
+                let hit = selectionHandleDragHit (gestureRecognizer)
                 stopSelectionTimer()
                 withTerminal { _ in selection.pivotExtend(bufferPosition: hit) }
-                gestureRecognizer.setTranslation(CGPoint.zero, in: self)
                 if absoluteY < 0 || absoluteY > bounds.height {
                     startSelectionTimer {
                         let newPlace = CGRect (x: 0, y: max (0, self.contentOffset.y+absoluteY), width: self.bounds.width, height: self.bounds.height)
@@ -1706,6 +1785,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 requestDisplay()
             } else {
                 if let ps = panStart {
+                    let hit = calculateTapHit(gesture: gestureRecognizer).grid
                     let deltaRow = ps.row - hit.row
                     if allowMouseReporting {
                         // TODO: what scenario would have this?
@@ -1718,24 +1798,34 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 }
             }
         case .ended:
+            let draggedHandle = panDragsSelectionHandle
+            panDragsSelectionHandle = false
+            panStart = nil
             if isLocalPointerSelectionDrag {
                 isLocalPointerSelectionDrag = false
                 invalidatePointerForHiddenOverrideIfNeeded()
             }
             stopSelectionTimer()
-            if withTerminal({ _ in selection.active }) {
+            if draggedHandle, withTerminal({ _ in selection.active }) {
                 endUserSelectionGesture()
                 showContextMenu (forRegion: makeContextMenuRegionForSelection(), pos: calculateTapHit(gesture: gestureRecognizer).grid)
             }
             break
         case .cancelled:
+            let draggedHandle = panDragsSelectionHandle
+            panDragsSelectionHandle = false
+            panStart = nil
             if isLocalPointerSelectionDrag {
                 isLocalPointerSelectionDrag = false
                 invalidatePointerForHiddenOverrideIfNeeded()
             }
             stopSelectionTimer()
-            withTerminal { _ in selection.active = false }
+            if draggedHandle {
+                withTerminal { _ in selection.active = false }
+            }
         case .failed:
+            panDragsSelectionHandle = false
+            panStart = nil
             if isLocalPointerSelectionDrag {
                 isLocalPointerSelectionDrag = false
                 invalidatePointerForHiddenOverrideIfNeeded()
@@ -1770,17 +1860,45 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         panGestureRecognizer.minimumNumberOfTouches = 1
     }
     
-    var panSelectionGesture: UIPanGestureRecognizer?
+    func shouldTrackSelectionPanTouch (at point: CGPoint) -> Bool {
+        guard terminal != nil else { return false }
+        let cellSize = CGSize (width: cellDimension.width, height: cellDimension.height)
+        return withTerminal { _ in
+            guard selection.active else {
+                // Keep the non-selection pan path working when no selection is active.
+                return true
+            }
+            return SelectionService.selectionHandle (
+                at: point, start: selection.start, end: selection.end,
+                cellSize: cellSize) != nil
+        }
+    }
+
+    func selectionPanShouldBeRequiredToFailBy (_ otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        otherGestureRecognizer === panGestureRecognizer || otherGestureRecognizer === panMouseGesture
+    }
+
+    var panSelectionGesture: TerminalSelectionPanGestureRecognizer?
+    private var selectionPanDelegate: SelectionPanGestureDelegate?
     func enableSelectionPanGesture () {
         guard panSelectionGesture == nil else {
             return
         }
-        let gesture = UIPanGestureRecognizer (target: self, action: #selector(panSelectionHandler))
+        let gesture = TerminalSelectionPanGestureRecognizer (target: self, action: #selector(panSelectionHandler))
+        gesture.shouldTrackTouch = { [weak self] point in
+            self?.shouldTrackSelectionPanTouch (at: point) ?? false
+        }
+        let delegate = SelectionPanGestureDelegate (terminalView: self)
+        selectionPanDelegate = delegate
+        gesture.delegate = delegate
         addGestureRecognizer(gesture)
         self.panSelectionGesture = gesture
     }
     
     func disableSelectionPanGesture() {
+        panDragsSelectionHandle = false
+        panStart = nil
+        stopSelectionTimer()
         if isLocalPointerSelectionDrag {
             isLocalPointerSelectionDrag = false
             invalidatePointerForHiddenOverrideIfNeeded()
@@ -1790,6 +1908,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
         removeGestureRecognizer(gesture)
         panSelectionGesture = nil
+        selectionPanDelegate = nil
     }
     
     func setupGestures ()
@@ -2648,7 +2767,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
     
     func getImageScale () -> CGFloat {
-        self.window?.contentScaleFactor ?? 1
+        #if os(visionOS)
+        if let windowScale = self.window?.contentScaleFactor, windowScale > 0 {
+            return windowScale
+        }
+        let traitScale = traitCollection.displayScale
+        return traitScale > 0 ? traitScale : 2.0
+        #else
+        self.window?.contentScaleFactor ?? backingScaleFactor()
+        #endif
     }
     
     func getEffectiveWidth (size: CGSize) -> CGFloat
@@ -2658,73 +2785,6 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     
     func updateDebugDisplay ()
     {
-    }
-    
-    nonisolated func scale (image: UIImage, size: CGSize) -> UIImage {
-        guard image.size.width.isFinite, image.size.height.isFinite,
-              image.size.width > 0, image.size.height > 0,
-              size.width.isFinite, size.height.isFinite,
-              size.width > 0, size.height > 0,
-              size.width <= 32_768, size.height <= 32_768 else {
-            return image
-        }
-        UIGraphicsBeginImageContext(size)
-        defer { UIGraphicsEndImageContext() }
-        
-        let srcRatio = image.size.height/image.size.width
-        let scaledRatio = size.width/size.height
-        
-        let dstRect: CGRect
-        
-        if srcRatio < scaledRatio {
-            let nw = (size.height * image.size.width) / image.size.height
-            dstRect = CGRect (x: (size.width-nw)/2, y: 0, width: nw, height: size.height)
-        } else {
-            let nh = (size.width * image.size.height) / image.size.width
-            dstRect = CGRect (x: 0, y: (size.height-nh)/2, width: size.width, height: nh)
-        }
-        image.draw (in: dstRect)
-        
-        return UIGraphicsGetImageFromCurrentImageContext() ?? image
-    }
-    
-    nonisolated func drawImageInStripe (image: TTImage, srcY: CGFloat, width: CGFloat, srcHeight: CGFloat, dstHeight: CGFloat, size: CGSize) -> TTImage? {
-        guard image.size.width.isFinite, image.size.height.isFinite,
-              image.size.width > 0, image.size.height > 0,
-              srcY.isFinite, width.isFinite, srcHeight.isFinite, dstHeight.isFinite,
-              size.width.isFinite, size.height.isFinite,
-              width > 0, srcHeight > 0, dstHeight > 0,
-              size.width > 0, size.height > 0,
-              size.width <= 32_768, size.height <= 32_768 else {
-            return nil
-        }
-        guard let source = image.cgImage else {
-            return nil
-        }
-        let scaleX = CGFloat(source.width) / image.size.width
-        let scaleY = CGFloat(source.height) / image.size.height
-        let srcRect = CGRect(x: 0,
-                             y: srcY * scaleY,
-                             width: image.size.width * scaleX,
-                             height: srcHeight * scaleY).integral
-        guard let cropCG = source.cropping(to: srcRect) else {
-            return nil
-        }
-        let uicrop = UIImage (cgImage: cropCG)
-        
-        let destRect = CGRect(x: 0, y: 0, width: width, height: dstHeight)
-        
-        UIGraphicsBeginImageContextWithOptions(size, false, 0.0)
-        defer { UIGraphicsEndImageContext() }
-        guard let ctx = UIGraphicsGetCurrentContext() else {
-            return nil
-        }
-        ctx.translateBy(x: 0, y: dstHeight)
-        ctx.scaleBy(x: 1, y: -1)
-
-        uicrop.draw(in: destRect)
-        
-        return UIGraphicsGetImageFromCurrentImageContext()
     }
 
     func updateScroller ()
@@ -3252,6 +3312,38 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         return modifiers
     }
 
+    /// Whether Option acts as Meta for this key: on every key when
+    /// `optionAsMetaKey` is on, and on the keys the layout composes nothing for
+    /// when `optionAsMetaKeyForFunctionalKeys` is on. While the input method
+    /// holds marked text, every key belongs to it.
+    private func optionIsMeta(for keyCode: UIKeyboardHIDUsage) -> Bool {
+        if optionAsMetaKey {
+            return true
+        }
+        guard optionAsMetaKeyForFunctionalKeys, !kittyIsComposing else {
+            return false
+        }
+        return kittyFunctionalKey(for: keyCode) != nil || kittyReturnOrBackspaceKey(for: keyCode) != nil
+    }
+
+    /// Whether this is an arrow with Option as its only modifier that keeps its
+    /// legacy binding instead of the xterm encoding. Left and Right always move
+    /// by word (`ESC b` and `ESC f`), as on macOS. Up and Down send the plain
+    /// arrow only while `optionAsMetaKey` is off; with it on, they report Option.
+    private func usesLegacyOptionArrow(_ key: UIKey) -> Bool {
+        guard key.modifierFlags.intersection([.shift, .control, .alternate, .command]) == .alternate else {
+            return false
+        }
+        switch key.keyCode {
+        case .keyboardLeftArrow, .keyboardRightArrow:
+            return true
+        case .keyboardUpArrow, .keyboardDownArrow:
+            return !optionAsMetaKey
+        default:
+            return false
+        }
+    }
+
     private func kittyFunctionalKey(for keyCode: UIKeyboardHIDUsage) -> KittyFunctionalKey? {
         switch keyCode {
         case .keyboardCapsLock, .keyboardLockingCapsLock:
@@ -3491,9 +3583,20 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                              composing: kittyIsComposing)
     }
 
+    private func kittyReturnOrBackspaceKey(for keyCode: UIKeyboardHIDUsage) -> KittyFunctionalKey? {
+        switch keyCode {
+        case .keyboardReturnOrEnter:
+            return .enter
+        case .keyboardDeleteOrBackspace:
+            return .backspace
+        default:
+            return nil
+        }
+    }
+
     private func kittyKeyEvent(from key: UIKey, eventType: KittyKeyboardEventType, text: String? = nil) -> KittyKeyEvent? {
-        if let functionKey = kittyFunctionalKey(for: key.keyCode) {
-            let includeOption = optionAsMetaKey || functionKey == .leftAlt || functionKey == .rightAlt
+        if let functionKey = kittyFunctionalKey(for: key.keyCode) ?? kittyReturnOrBackspaceKey(for: key.keyCode) {
+            let includeOption = optionIsMeta(for: key.keyCode) || functionKey == .leftAlt || functionKey == .rightAlt
             let modifiers = kittyModifiers(from: key, includeOption: includeOption)
             return KittyKeyEvent(key: .functional(functionKey),
                                  modifiers: modifiers,
@@ -3552,10 +3655,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
         if text == "\n" {
             resetInputBuffer()
-            if flags.contains(.reportAllKeys) {
-                var modifiers: KittyKeyboardModifiers = []
-                if controlActive { modifiers.insert(.ctrl) }
-                if metaActive { modifiers.insert(.alt) }
+            var modifiers: KittyKeyboardModifiers = []
+            if let pendingEvent, pendingEvent.key.keyCode == .keyboardReturnOrEnter {
+                modifiers = kittyModifiers(from: pendingEvent.key, includeOption: optionIsMeta(for: pendingEvent.key.keyCode))
+            }
+            if controlActive { modifiers.insert(.ctrl) }
+            if metaActive { modifiers.insert(.alt) }
+            let hasRealModifiers = !modifiers.subtracting([.capsLock, .numLock]).isEmpty
+            if flags.contains(.reportAllKeys) ||
+                (hasRealModifiers && !flags.isDisjoint(with: [.disambiguate, .reportEvents])) {
                 let sent = sendKittyEvent(KittyKeyEvent(key: .functional(.enter),
                                                         modifiers: modifiers,
                                                         eventType: .press,
@@ -3613,16 +3721,36 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         reportedKittyPresses.record(keyCode)
     }
 
-    private func sendBackspaceKey() {
+    private func sendBackspaceKey(applyModifiers: Bool = false) {
         let flags = withTerminal { $0.keyboardEnhancementFlags }
+        let controlActive = applyModifiers && (terminalAccessory?.controlModifier ?? controlModifier)
+        let metaActive = applyModifiers && metaModifier
+        if controlActive {
+            terminalAccessory?.controlModifier = false
+            controlModifier = false
+        }
+        if metaActive {
+            metaModifier = false
+        }
         if flags.isEmpty {
-            send([backspaceKeySendsControlH ? 8 : 0x7f])
+            let base: UInt8 = controlActive ? ControlCodes.BS : (backspaceKeySendsControlH ? 8 : 0x7f)
+            if metaActive {
+                send([0x1b, base])
+            } else {
+                send([base])
+            }
             return
         }
         let pendingEvent = pendingKittyKeyEvent
         pendingKittyKeyEvent = nil
+        var modifiers: KittyKeyboardModifiers = []
+        if let pendingEvent, pendingEvent.key.keyCode == .keyboardDeleteOrBackspace {
+            modifiers = kittyModifiers(from: pendingEvent.key, includeOption: optionIsMeta(for: pendingEvent.key.keyCode))
+        }
+        if controlActive { modifiers.insert(.ctrl) }
+        if metaActive { modifiers.insert(.alt) }
         let sent = sendKittyEvent(KittyKeyEvent(key: .functional(.backspace),
-                                                modifiers: [],
+                                                modifiers: modifiers,
                                                 eventType: .press,
                                                 text: nil,
                                                 shiftedKey: nil,
@@ -3790,6 +3918,12 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         var rangeStartIndex = rangeStartPosition.offset
         if rangeToDelete.isEmpty {
             resetKoreanResyllabificationTransaction()
+            if (terminalAccessory?.controlModifier ?? controlModifier) || metaModifier {
+                resetInputBuffer()
+                sendCountedBackspaceKeys(1, applyModifiers: true)
+                seedTextInputPlaceholder()
+                return
+            }
             // If there is no selected text, delete the character before the cursor
 
             if rangeStartIndex == 0 {
@@ -3987,10 +4121,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             }
             if kittyFlags.isEmpty,
                !key.modifierFlags.contains(.command),
-               (!key.modifierFlags.contains(.alternate) || optionAsMetaKey),
+               (!key.modifierFlags.contains(.alternate) || optionIsMeta(for: key.keyCode)),
+               !usesLegacyOptionArrow(key),
                let functionKey = kittyFunctionalKey(for: key.keyCode),
                !isKittyModifierKey(functionKey) {
-                let modifiers = kittyModifiers(from: key, includeOption: optionAsMetaKey)
+                let modifiers = kittyModifiers(from: key, includeOption: optionIsMeta(for: key.keyCode))
                 let isUnmodifiedPageKey = IOSKittyInputPolicy.shouldScrollPageLocally(
                     key: functionKey,
                     modifiers: modifiers,
@@ -4024,6 +4159,41 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 }
                 continue
             }
+            // Meta+Enter and Meta+Backspace. The encoder selects the bytes:
+            // UIKit supplies U+0008 as the characters of Backspace, but the
+            // key sends DEL unless `backspaceSendsControlH` or DECBKM is set.
+            if kittyFlags.isEmpty,
+               !key.modifierFlags.contains(.command),
+               metaModifier || (key.modifierFlags.contains(.alternate) && optionIsMeta(for: key.keyCode)),
+               let specialKey = kittyReturnOrBackspaceKey(for: key.keyCode) {
+                var modifiers = kittyModifiers(from: key, includeOption: false)
+                modifiers.insert(.alt)
+                if terminalAccessory?.controlModifier ?? controlModifier {
+                    modifiers.insert(.ctrl)
+                    terminalAccessory?.controlModifier = false
+                    controlModifier = false
+                }
+                metaModifier = false
+                resetInputBuffer()
+                let pressEvent = KittyKeyEvent(key: .functional(specialKey),
+                                               modifiers: modifiers,
+                                               eventType: .press,
+                                               text: nil,
+                                               shiftedKey: nil,
+                                               baseLayoutKey: nil,
+                                               composing: kittyIsComposing)
+                if sendKittyEvent(pressEvent) {
+                    didHandleEvent = true
+                    startKeyRepeat(for: key.keyCode) { view in
+                        let repeatEvent = IOSKittyInputPolicy.repeatEvent(
+                            from: pressEvent,
+                            eventType: .repeatPress,
+                            composing: view.kittyIsComposing)
+                        _ = view.sendKittyEvent(repeatEvent)
+                    }
+                }
+                continue
+            }
             if !kittyFlags.isEmpty {
                 if key.modifierFlags.contains([.alternate, .command]) && key.charactersIgnoringModifiers == "o" {
                     optionAsMetaKey.toggle()
@@ -4036,7 +4206,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                     if isModifierKey && !kittyFlags.contains(.reportAllKeys) {
                         continue
                     }
-                    let includeOption = optionAsMetaKey || functionKey == .leftAlt || functionKey == .rightAlt
+                    let includeOption = optionIsMeta(for: key.keyCode) || functionKey == .leftAlt || functionKey == .rightAlt
                     let modifiers = kittyModifiers(from: key, includeOption: includeOption)
                     if IOSKittyInputPolicy.shouldScrollPageLocally(
                         key: functionKey,
@@ -4074,6 +4244,48 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                         }
                     }
                     continue
+                }
+                if let specialKey = kittyReturnOrBackspaceKey(for: key.keyCode) {
+                    var modifiers = kittyModifiers(from: key, includeOption: optionIsMeta(for: key.keyCode))
+                    let controlActive = terminalAccessory?.controlModifier ?? controlModifier
+                    let metaActive = metaModifier
+                    if controlActive { modifiers.insert(.ctrl) }
+                    if metaActive { modifiers.insert(.alt) }
+                    let hasRealModifiers = !modifiers.subtracting([.capsLock, .numLock]).isEmpty
+                    let handlesDirectly =
+                        (hasRealModifiers && !kittyFlags.isDisjoint(with: [.disambiguate, .reportEvents, .reportAllKeys]))
+                        || (kittyFlags.contains([.reportAllKeys, .reportEvents]) && !isKoreanTextInput)
+                    if handlesDirectly {
+                        if controlActive {
+                            terminalAccessory?.controlModifier = false
+                            controlModifier = false
+                        }
+                        if metaActive {
+                            metaModifier = false
+                        }
+                        resetInputBuffer()
+                        let pressEvent = KittyKeyEvent(key: .functional(specialKey),
+                                                       modifiers: modifiers,
+                                                       eventType: .press,
+                                                       text: nil,
+                                                       shiftedKey: nil,
+                                                       baseLayoutKey: nil,
+                                                       composing: kittyIsComposing)
+                        if sendKittyEvent(pressEvent) {
+                            didHandleEvent = true
+                            if kittyFlags.contains(.reportEvents) {
+                                reportedKittyPresses.record(key.keyCode)
+                            }
+                            startKeyRepeat(for: key.keyCode) { view in
+                                let repeatEvent = IOSKittyInputPolicy.repeatEvent(
+                                    from: pressEvent,
+                                    eventType: repeatEventType,
+                                    composing: view.kittyIsComposing)
+                                _ = view.sendKittyEvent(repeatEvent)
+                            }
+                        }
+                        continue
+                    }
                 }
                 if key.modifierFlags.contains(.control) || (optionAsMetaKey && key.modifierFlags.contains(.alternate)) {
                     if let kittyEvent = kittyTextEvent(from: key, eventType: .press),
@@ -4204,7 +4416,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 data = .bytes (EscapeSequences.cmdF [9])
             case .keyboardF11:
                 data = .bytes (EscapeSequences.cmdF [10])
-            case .keyboardF12, .keyboardF13, .keyboardF14, .keyboardF15, .keyboardF16,
+            case .keyboardF12:
+                data = .bytes (EscapeSequences.cmdF [11])
+            case .keyboardF13, .keyboardF14, .keyboardF15, .keyboardF16,
                  .keyboardF17, .keyboardF18, .keyboardF19, .keyboardF20, .keyboardF21,
                  .keyboardF22, .keyboardF23, .keyboardF24:
                 break
@@ -4776,6 +4990,20 @@ private final class SingleTapGestureDelegate: NSObject, UIGestureRecognizerDeleg
                            shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         guard otherGestureRecognizer === doubleTap else { return false }
         return !(terminalView?.singleTapSkipsDoubleTapWait(gestureRecognizer) ?? false)
+    }
+}
+
+@MainActor
+private final class SelectionPanGestureDelegate: NSObject, UIGestureRecognizerDelegate {
+    private weak var terminalView: TerminalView?
+
+    init(terminalView: TerminalView) {
+        self.terminalView = terminalView
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        terminalView?.selectionPanShouldBeRequiredToFailBy(otherGestureRecognizer) ?? false
     }
 }
 

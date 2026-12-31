@@ -187,7 +187,13 @@ payloads of other codes, for example images, stay cheap.
 Put the inline images (Sixel and iTerm2) of each line in
 ``TerminalExternalFrame/images``, by line number. Each
 ``TerminalExternalImage`` is one slice of an image on one line: the view draws
-it at its column, from the top of the row, at its size in points.
+it at its column, from the top of the row, at its ``TerminalExternalImage/size``
+in points.
+
+The size can have a fraction. A slice that is 41 device pixels wide is 20.5
+points wide on a display with two pixels per point. Give the exact size to
+``TerminalExternalImage/init(image:column:size:)``. If you round it to whole
+points, the renderer scales the slice and it is not sharp.
 
 Keep the same ``TerminalExternalImage`` object while the slice does not
 change. The renderers keep their textures by object identity, so a new object

@@ -185,12 +185,18 @@ class ViewController: NSViewController, @MainActor LocalProcessTerminalViewDeleg
         
     }
 
+    // Kitty clients put images in TMPDIR. All shells share the temporary
+    // directory of the user, because programs also use TMPDIR to find each
+    // other across terminals.
+    private let temporaryDirectory = FileManager.default.temporaryDirectory
+
     override func viewDidLoad() {
         super.viewDidLoad()
         let options = TerminalOptions(
             kittyGraphics: KittyGraphicsConfiguration(
                 storageLimitBytesPerScreen: 320_000_000,
-                localMediaPolicy: [.regularFiles]),
+                localMediaPolicy: .all,
+                trustedTemporaryDirectory: temporaryDirectory),
             // iTerm2 feature report for TERM_FEATURES and OSC 1337
             // Capabilities. The library default is nil, which suppresses
             // the reply, because parts of it depend on the host: T3 both
@@ -266,7 +272,9 @@ class ViewController: NSViewController, @MainActor LocalProcessTerminalViewDeleg
         let shellIdiom = "-" + NSString(string: shell).lastPathComponent
         
         FileManager.default.changeCurrentDirectoryPath (FileManager.default.homeDirectoryForCurrentUser.path)
-        terminal.startProcess (executable: shell, execName: shellIdiom)
+        // getEnvironmentVariables does not include TMPDIR.
+        let environment = Terminal.getEnvironmentVariables() + ["TMPDIR=\(temporaryDirectory.path)/"]
+        terminal.startProcess (executable: shell, environment: environment, execName: shellIdiom)
         view.addSubview(terminal)
         logging = NSUserDefaultsController.shared.defaults.bool(forKey: "LogHostOutput")
         updateLogging ()

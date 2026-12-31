@@ -11,29 +11,35 @@ import Foundation
 import CoreGraphics
 
 final class SnapshotImage: TerminalImage {
-    let image: TTImage
-    let pixelWidth: Int
-    let pixelHeight: Int
+    let cgImage: CGImage?
+    let externalImage: TTImage?
+    /// Display size on screen, in points.
+    let size: CGSize
     var col: Int
 
+    var pixelWidth: Int { cgImage?.width ?? max(1, Int(size.width.rounded(.up))) }
+    var pixelHeight: Int { cgImage?.height ?? max(1, Int(size.height.rounded(.up))) }
+
     init (_ source: TerminalView.AppleImage) {
-        image = source.image
-        pixelWidth = source.pixelWidth
-        pixelHeight = source.pixelHeight
+        cgImage = source.image
+        externalImage = nil
+        size = source.size
         col = source.col
     }
 
     init (external source: TerminalExternalImage) {
-        image = source.image
-        pixelWidth = source.width
-        pixelHeight = source.height
+        externalImage = source.image
+        cgImage = source.cgImage
+        size = source.size
         col = source.column
     }
 
     func hasSameValue (as other: SnapshotImage) -> Bool {
-        image === other.image &&
-            pixelWidth == other.pixelWidth && pixelHeight == other.pixelHeight &&
-            col == other.col
+        guard size == other.size, col == other.col else { return false }
+        if externalImage != nil || other.externalImage != nil {
+            return externalImage === other.externalImage
+        }
+        return cgImage === other.cgImage
     }
 }
 
@@ -42,6 +48,7 @@ struct SnapshotStyle {
     var selectionStart: Position
     var selectionEnd: Position
     var selectionIsBlock: Bool = false
+    var selectionExclusiveEnd: Bool = false
     var linkHighlightRange: [Terminal.LinkMatch.RowRange]?
     var linkHighlightMode: LinkHighlightMode
     var commandActive: Bool
@@ -60,6 +67,7 @@ struct SnapshotStyle {
         selectionActive == other.selectionActive &&
             selectionStart == other.selectionStart && selectionEnd == other.selectionEnd &&
             selectionIsBlock == other.selectionIsBlock &&
+            selectionExclusiveEnd == other.selectionExclusiveEnd &&
             linkHighlightRange == other.linkHighlightRange &&
             linkHighlightMode.tag == other.linkHighlightMode.tag &&
             commandActive == other.commandActive && textBlinkVisible == other.textBlinkVisible &&
@@ -78,12 +86,14 @@ struct SnapshotSelectionState: Equatable, Sendable {
     let start: Position
     let end: Position
     let isBlock: Bool
+    let exclusiveEnd: Bool
 
     static let empty = SnapshotSelectionState(
         active: false,
         start: Position(col: 0, row: 0),
         end: Position(col: 0, row: 0),
-        isBlock: false)
+        isBlock: false,
+        exclusiveEnd: false)
 
     init (selection: SelectionService?) {
         selection?.terminal.terminalLock.preconditionLocked()
@@ -91,13 +101,15 @@ struct SnapshotSelectionState: Equatable, Sendable {
         start = selection?.start ?? Position(col: 0, row: 0)
         end = selection?.end ?? Position(col: 0, row: 0)
         isBlock = selection?.isBlock == true
+        exclusiveEnd = selection?.usesExclusiveEnd == true
     }
 
-    private init (active: Bool, start: Position, end: Position, isBlock: Bool) {
+    private init (active: Bool, start: Position, end: Position, isBlock: Bool, exclusiveEnd: Bool) {
         self.active = active
         self.start = start
         self.end = end
         self.isBlock = isBlock
+        self.exclusiveEnd = exclusiveEnd
     }
 }
 
@@ -525,6 +537,7 @@ final class TerminalSnapshot {
             selectionStart: selection.start,
             selectionEnd: selection.end,
             selectionIsBlock: selection.isBlock,
+            selectionExclusiveEnd: selection.exclusiveEnd,
             linkHighlightRange: linkHighlightRange,
             linkHighlightMode: viewState.linkHighlightMode,
             commandActive: viewState.commandActive,

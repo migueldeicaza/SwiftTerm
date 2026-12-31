@@ -126,6 +126,114 @@ final class KittyTransmissionTests {
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
     }
 
+    @Test func testTemporaryFileMarkerInClientDirectory() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let client = dir.appendingPathComponent("tgk-123-tty-graphics-protocol", isDirectory: true)
+        try FileManager.default.createDirectory(at: client, withIntermediateDirectories: false)
+        let graphics = KittyGraphicsConfiguration(localMediaPolicy: .temporaryFiles, trustedTemporaryDirectory: dir)
+        let (t, delegate) = TerminalTestHarness.makeTerminal(cols: 10, rows: 5, kittyGraphics: graphics)
+
+        // tg doctor names its probe "probe". Frame files have short sequence numbers.
+        for (action, name) in [("q", "probe"), ("T", "1")] {
+            let file = client.appendingPathComponent(name)
+            try Data([1, 2, 3]).write(to: file)
+            delegate.clearSentData()
+            sendKitty(terminal: t, control: "a=\(action),i=1,f=24,t=t,s=1,v=1,S=3",
+                      payload: Data(file.path.utf8))
+            #expect(delegate.sentData.last == Array("\u{1b}_Gi=1;OK\u{1b}\\".utf8))
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+            let image = t.kittyGraphicsRenderSnapshot().imagesById[1]
+            if action == "q" {
+                #expect(image == nil)
+            } else {
+                #expect(image?.rgba == [1, 2, 3, 255])
+            }
+        }
+    }
+
+    @Test func testTemporaryFileMarkerMustSurviveResolutionBelowTrustedRoot() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let root = dir.appendingPathComponent("tty-graphics-protocol-root", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let file = root.appendingPathComponent("unmarked")
+        try Data([1, 2, 3]).write(to: file)
+        let link = root.appendingPathComponent("tty-graphics-protocol-link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        let t = makeTerminal(trustedTemporaryDirectory: root)
+        for url in [file, link] {
+            sendKitty(terminal: t, control: "i=1,f=24,t=t,s=1,v=1,S=3", payload: Data(url.path.utf8))
+            #expect(t.kittyGraphicsState.imagesById[1] == nil)
+            #expect(FileManager.default.fileExists(atPath: file.path))
+        }
+    }
+
+    @Test(arguments: ["q", "T"])
+    func testKittenTemporaryFile(action: String) throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let graphics = KittyGraphicsConfiguration(localMediaPolicy: .temporaryFiles, trustedTemporaryDirectory: dir)
+        let (t, delegate) = TerminalTestHarness.makeTerminal(cols: 10, rows: 5, kittyGraphics: graphics)
+        var file = dir.appendingPathComponent("kitty-tty-graphics-protocol-123")
+        if file.path.utf8.count.isMultiple(of: 3) { file.appendPathExtension("x") }
+        try Data([1, 2, 3]).write(to: file)
+
+        // kitten icat omits Base64 padding. Its probe sets S to the path length.
+        let encoded = Data(file.path.utf8).base64EncodedString().filter { $0 != "=" }
+        let size = action == "q" ? file.path.utf8.count : 3
+        t.feed(text: "\u{1b}_Ga=\(action),f=24,t=t,s=1,v=1,S=\(size),i=2;\(encoded)\u{1b}\\")
+
+        let response = try #require(delegate.sentData.last)
+        #expect(String(decoding: response, as: UTF8.self) == "\u{1b}_Gi=2;OK\u{1b}\\")
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        let image = t.kittyGraphicsRenderSnapshot().imagesById[2]
+        if action == "q" {
+            #expect(image == nil)
+        } else {
+            #expect(image?.rgba == [1, 2, 3, 255])
+        }
+    }
+
+    @Test func testTemporaryFileReadsOnlyRequestedBytes() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let graphics = KittyGraphicsConfiguration(
+            localMediaPolicy: .temporaryFiles, trustedTemporaryDirectory: dir, maximumImageBytes: 4)
+        let (t, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 5, kittyGraphics: graphics)
+        let file = dir.appendingPathComponent("kitty-tty-graphics-protocol-range")
+        try Data([9, 9, 1, 2, 3, 4, 5]).write(to: file)
+        sendKitty(terminal: t, control: "t=t,f=32,s=1,v=1,O=2,S=4,i=1", payload: Data(file.path.utf8))
+        #expect(t.kittyGraphicsRenderSnapshot().imagesById[1]?.rgba == [1, 2, 3, 4])
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+
+        // Only a query can use the name length in place of the pixel count.
+        try Data([1, 2, 3]).write(to: file)
+        sendKitty(terminal: t, control: "a=t,t=t,f=24,s=1,v=1,S=\(file.path.utf8.count),i=2",
+                  payload: Data(file.path.utf8))
+        #expect(t.kittyGraphicsState.imagesById[2] == nil)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test func testTemporaryFileMustResolveInsideTrustedDirectory() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let trusted = dir.appendingPathComponent("trusted", isDirectory: true)
+        let sibling = dir.appendingPathComponent("trusted-other", isDirectory: true)
+        try FileManager.default.createDirectory(at: trusted, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: false)
+        let file = sibling.appendingPathComponent("kitty-tty-graphics-protocol-test")
+        try Data([1, 2, 3]).write(to: file)
+        let link = trusted.appendingPathComponent(file.lastPathComponent)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        let t = makeTerminal(trustedTemporaryDirectory: trusted)
+        for url in [link, file] {
+            sendKitty(terminal: t, control: "t=t,f=24,s=1,v=1,i=1", payload: Data(url.path.utf8))
+            #expect(t.kittyGraphicsState.imagesById[1] == nil)
+            #expect(FileManager.default.fileExists(atPath: file.path))
+        }
+    }
+
     @Test func testKittyFileSymlinkBlockedByRealPath() throws {
         let t = makeTerminal()
         let dir = try makeTempDir()
@@ -175,6 +283,28 @@ final class KittyTransmissionTests {
             #expect(height == 1)
             #expect(bytes == [40, 50, 60, 255])
         }
+    }
+
+    @Test func testKittenRegularPNGAfterTemporaryFileProbe() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let graphics = KittyGraphicsConfiguration(
+            localMediaPolicy: [.regularFiles, .temporaryFiles, .sharedMemory],
+            trustedTemporaryDirectory: dir)
+        let (t, delegate) = TerminalTestHarness.makeTerminal(cols: 10, rows: 5, kittyGraphics: graphics)
+        let probe = dir.appendingPathComponent("kitty-tty-graphics-protocol-probe")
+        try Data([1, 2, 3]).write(to: probe)
+        sendKitty(terminal: t, control: "a=q,t=t,i=1,f=24,s=1,v=1", payload: Data(probe.path.utf8))
+        #expect(!FileManager.default.fileExists(atPath: probe.path))
+        #expect(delegate.sentData.last == Array("\u{1b}_Gi=1;OK\u{1b}\\".utf8))
+        delegate.clearSentData()
+
+        let file = dir.appendingPathComponent("small.png")
+        try writePngData(to: file)
+        sendKitty(terminal: t, control: "a=T,q=2,f=100,t=f,s=1,v=1", payload: Data(file.path.utf8))
+        #expect(delegate.sentData.isEmpty)
+        #expect(t.kittyGraphicsRenderSnapshot().placements.count == 1)
+        #expect(FileManager.default.fileExists(atPath: file.path))
     }
 
     @Test func testKittyPngFileLoad() throws {
@@ -273,8 +403,17 @@ final class KittyTransmissionTests {
         #expect(Terminal.isPlausibleSharedMemoryName("/kitty img 1"))
         #expect(!Terminal.isPlausibleSharedMemoryName(""))
         #expect(!Terminal.isPlausibleSharedMemoryName("/"))
-        #expect(!Terminal.isPlausibleSharedMemoryName("noslash"))
-        #expect(!Terminal.isPlausibleSharedMemoryName("/a/b"))
+        #expect(Terminal.isPlausibleSharedMemoryName("icat-ABC123"))
+        #if canImport(Darwin)
+        #expect(Terminal.isPlausibleSharedMemoryName("TEAMID.group/image"))
+        #expect(Terminal.isPlausibleSharedMemoryName("group.example/image"))
+        #endif
+        for name in ["apple.test", "com.apple.test", "/apple.test", "/com.apple.test",
+                     "apple.test/image", "com.apple.test/image", "unrelated", "icat-",
+                     "icat-one/two", "/one/two", "//test", "foo/bar", "group.test/", "group.a/b/c"] {
+            #expect(!Terminal.isPlausibleSharedMemoryName(name))
+        }
+        #expect(!Terminal.isPlausibleSharedMemoryName("icat-\0suffix"))
         #if canImport(Darwin)
         #expect(Terminal.isPlausibleSharedMemoryName("/" + String(repeating: "a", count: 30)))
         #expect(!Terminal.isPlausibleSharedMemoryName("/" + String(repeating: "a", count: 31)))
@@ -337,28 +476,48 @@ final class KittyTransmissionTests {
     }
 
     @Test(.enabled(if: KittyTransmissionTests.sharedMemoryAvailable()))
-    func testKittySharedMemoryNameWithoutLeadingSlashIsRefused() throws {
-        let configuration = KittyGraphicsConfiguration(localMediaPolicy: .all)
-        let (t, _) = TerminalTestHarness.makeTerminal(
-            cols: 10, rows: 5, kittyGraphics: configuration)
-
-        // The OS accepts this name, so the object exists; a valid open
-        // would read it and unlink it, so finding it still there shows the
-        // name was refused.
-        let name = "st\(UUID().uuidString.prefix(12))"
-        let createResult = Self.createSharedMemory(name: name, bytes: [1, 2, 3])
-        guard createResult.ok else {
-            Issue.record("shm_open unavailable (errno=\(createResult.errorCode))")
-            return
-        }
+    func testSharedMemoryRejectedNameLeavesObjectIntact() throws {
+        let name = "other-\(UUID().uuidString.prefix(12))"
+        try #require(Self.createSharedMemory(name: name, bytes: [1, 2, 3]).ok)
         defer { _ = name.withCString { shm_unlink($0) } }
-
-        sendKitty(terminal: t,
-                  control: "f=24,s=1,v=1,t=s,i=1",
-                  payload: Data(name.utf8))
-
+        let t = makeTerminal()
+        sendKitty(terminal: t, control: "f=24,s=1,v=1,t=s,i=1", payload: Data(name.utf8))
         #expect(t.kittyGraphicsState.imagesById[1] == nil)
         #expect(Self.sharedMemoryStillExists(name))
+    }
+
+    @Test(.enabled(if: KittyTransmissionTests.sharedMemoryAvailable()))
+    func testSharedMemoryReadAndDecodeFailuresLeaveObjectIntact() throws {
+        let name = "icat-\(UUID().uuidString.prefix(12))"
+        try #require(Self.createSharedMemory(name: name, bytes: [1, 2, 3]).ok)
+        defer { _ = name.withCString { shm_unlink($0) } }
+        let t = makeTerminal()
+        for control in ["a=q,f=24,s=1,v=1,O=1048576", "a=t,f=100,S=3"] {
+            sendKitty(terminal: t, control: "\(control),t=s,i=1", payload: Data(name.utf8))
+            #expect(t.kittyGraphicsState.imagesById[1] == nil)
+            #expect(Self.sharedMemoryStillExists(name))
+        }
+        sendKitty(terminal: t, control: "a=q,f=24,s=1,v=1,t=s,i=1", payload: Data(name.utf8))
+        #expect(Self.sharedMemoryIsGone(name))
+    }
+
+    @Test(.enabled(if: KittyTransmissionTests.sharedMemoryAvailable()))
+    func testKittySharedMemoryNameWithoutLeadingSlash() throws {
+        let t = makeTerminal()
+        let name = "icat-\(UUID().uuidString.prefix(12))"
+        let result = Self.createSharedMemory(name: name, bytes: [1, 2, 3])
+        try #require(result.ok)
+        defer { _ = name.withCString { shm_unlink($0) } }
+
+        // An embedded NUL must not allow the client to unlink the shorter name.
+        sendKitty(terminal: t, control: "f=24,s=1,v=1,t=s,i=1", payload: Data((name + "\0suffix").utf8))
+        #expect(t.kittyGraphicsState.imagesById[1] == nil)
+        #expect(Self.sharedMemoryStillExists(name))
+
+        let encoded = Data(name.utf8).base64EncodedString().filter { $0 != "=" }
+        t.feed(text: "\u{1b}_Ga=T,q=2,f=24,t=s,C=1,s=1,v=1,S=3,i=1;\(encoded)\u{1b}\\")
+        #expect(t.kittyGraphicsRenderSnapshot().imagesById[1]?.rgba == [1, 2, 3, 255])
+        #expect(Self.sharedMemoryIsGone(name))
     }
 
     @Test(.enabled(if: KittyTransmissionTests.sharedMemoryAvailable()))
@@ -387,6 +546,21 @@ final class KittyTransmissionTests {
         case .rgba(let bytes, _, _):
             #expect(bytes == [1, 2, 3, 255])
         }
+    }
+
+    @Test(.enabled(if: KittyTransmissionTests.sharedMemoryAvailable()))
+    func testKittySharedMemoryLimitAppliesToSelectedBytes() throws {
+        let graphics = KittyGraphicsConfiguration(localMediaPolicy: .sharedMemory, maximumImageBytes: 4)
+        let (t, _) = TerminalTestHarness.makeTerminal(cols: 10, rows: 5, kittyGraphics: graphics)
+        let name = "/st\(UUID().uuidString.prefix(12))"
+        let offset = Int(getpagesize()) + 1
+        let bytes = [UInt8](repeating: 0, count: offset) + [1, 2, 3, 4, 5]
+        try #require(Self.createSharedMemory(name: name, bytes: bytes).ok)
+        defer { _ = name.withCString { shm_unlink($0) } }
+
+        sendKitty(terminal: t, control: "t=s,f=32,s=1,v=1,O=\(offset),S=4,i=1", payload: Data(name.utf8))
+        #expect(t.kittyGraphicsRenderSnapshot().imagesById[1]?.rgba == [1, 2, 3, 4])
+        #expect(Self.sharedMemoryIsGone(name))
     }
 
     @Test(.enabled(if: KittyTransmissionTests.sharedMemoryAvailable()))

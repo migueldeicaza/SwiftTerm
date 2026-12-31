@@ -590,15 +590,16 @@ open class LocalProcessTerminalView: TerminalView, TerminalViewDelegate {
      * - Parameter environment: an array of environment variables to pass to the child process, if this is null, this picks a good set of defaults from `Terminal.getEnvironmentVariables`.
      * - Parameter execName: If provided, this is used as the Unix argv[0] parameter, otherwise, the executable is used as the args [0], this is used when the intent is to set a different process name than the file that backs it.
      * - Parameter currentDirectory: If provided, the process will be launched with this as the current working directory.
+     * - Parameter lookupInPath: If true, an executable name without a slash is looked up in `PATH`; see `PseudoTerminalHelpers.fork`. If false, the executable is used as a path.
      */
-    public func startProcess(executable: String = "/bin/bash", args: [String] = [], environment: [String]? = nil, execName: String? = nil, currentDirectory: String? = nil)
+    public func startProcess(executable: String = "/bin/bash", args: [String] = [], environment: [String]? = nil, execName: String? = nil, currentDirectory: String? = nil, lookupInPath: Bool = false)
     {
         // A nil environment keeps the LocalProcess default (TERM=xterm-256color);
         // hosts that want options.termName in the child's environment pass
         // Terminal.getEnvironmentVariables(termName:) explicitly
         processAdapter.updateWindowSize(getWindowSize())
         acceptsProgressReports = true
-        process.startProcess(executable: executable, args: args, environment: environment, execName: execName, currentDirectory: currentDirectory)
+        process.startProcess(executable: executable, args: args, environment: environment, execName: execName, currentDirectory: currentDirectory, lookupInPath: lookupInPath)
     }
 
     /**

@@ -591,6 +591,7 @@ public class LocalProcess {
      * - Parameter args: an array of strings that is passed as the arguments to the underlying process
      * - Parameter environment: an array of environment variables to pass to the child process, if this is null, this picks a good set of defaults from `Terminal.getEnvironmentVariables`.
      * - Parameter execName: If provided, this is used as the Unix argv[0] parameter, otherwise, the executable is used as the args [0], this is used when the intent is to set a different process name than the file that backs it.
+     * - Parameter lookupInPath: If true, an executable name without a slash is looked up in `PATH`; see `PseudoTerminalHelpers.fork`. If false, the executable is used as a path.
      *
      * A fork or input-channel failure is reported on the delivery queue through
      * `processFailedToStart` with a typed error.
@@ -599,17 +600,17 @@ public class LocalProcess {
      * To relaunch, call this from inside `processTerminated`, or wait until
      * both `running` and `windingDown` are false.
      */
-    public func startProcess(executable: String = "/bin/bash", args: [String] = [], environment: [String]? = nil, execName: String? = nil, currentDirectory: String? = nil)
+    public func startProcess(executable: String = "/bin/bash", args: [String] = [], environment: [String]? = nil, execName: String? = nil, currentDirectory: String? = nil, lookupInPath: Bool = false)
      {
-        _ = startProcessWithForkpty(executable: executable, args: args, environment: environment, execName: execName, currentDirectory: currentDirectory, notifyLaunchFailure: true)
+        _ = startProcessWithForkpty(executable: executable, args: args, environment: environment, execName: execName, currentDirectory: currentDirectory, lookupInPath: lookupInPath, notifyLaunchFailure: true)
     }
 
     /// Starts a PTY session and reports busy, fork, or input-channel failure.
     /// Success means the PTY and I/O channels exist. An exec failure is still
     /// reported through processTerminated with exit code 127.
     @discardableResult
-    public func startProcessChecked(executable: String = "/bin/bash", args: [String] = [], environment: [String]? = nil, execName: String? = nil, currentDirectory: String? = nil) -> Result<Void, LocalProcessError> {
-        startProcessWithForkpty(executable: executable, args: args, environment: environment, execName: execName, currentDirectory: currentDirectory)
+    public func startProcessChecked(executable: String = "/bin/bash", args: [String] = [], environment: [String]? = nil, execName: String? = nil, currentDirectory: String? = nil, lookupInPath: Bool = false) -> Result<Void, LocalProcessError> {
+        startProcessWithForkpty(executable: executable, args: args, environment: environment, execName: execName, currentDirectory: currentDirectory, lookupInPath: lookupInPath)
     }
 
     private func finishLaunchFailure(_ error: LocalProcessError, notify: Bool) {
@@ -634,7 +635,7 @@ public class LocalProcess {
         }
     }
 
-    private func startProcessWithForkpty(executable: String, args: [String], environment: [String]?, execName: String?, currentDirectory: String?, notifyLaunchFailure: Bool = false) -> Result<Void, LocalProcessError> {
+    private func startProcessWithForkpty(executable: String, args: [String], environment: [String]?, execName: String?, currentDirectory: String?, lookupInPath: Bool, notifyLaunchFailure: Bool = false) -> Result<Void, LocalProcessError> {
         let admitted = session.withLock { state -> Bool in
             guard state.phase == .idle else { return false }
             state.phase = .starting
@@ -664,6 +665,7 @@ public class LocalProcess {
             args: shellArgs,
             env: env,
             currentDirectory: currentDirectory,
+            lookupInPath: lookupInPath,
             desiredWindowSize: &size
         ) else {
             let failure = errno

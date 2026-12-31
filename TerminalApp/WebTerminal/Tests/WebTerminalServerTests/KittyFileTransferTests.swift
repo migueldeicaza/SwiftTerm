@@ -86,6 +86,44 @@ private func collectTransfer(_ transfer: KittyFileTransfer, mailbox: OutputMailb
     #expect(!FileManager.default.fileExists(atPath: root.path))
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [
+    "tgk-123-tty-graphics-protocol/probe",
+    "tgk-123-tty-graphics-protocol/frames/1",
+    "tgk-123-tty-graphics-protocol.rgb",
+])
+func kittyTemporaryMarkerCanBeAnywhereBelowTheSessionDirectory(name: String) async throws {
+    let mailbox = OutputMailbox()
+    let transfer = try KittyFileTransfer(output: mailbox)
+    defer { transfer.close() }
+    let path = transfer.temporaryDirectory.appendingPathComponent(name)
+    try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data([0, 1, 2]).write(to: path)
+    let result = await collectTransfer(transfer, mailbox: mailbox,
+        parts: [filePacket(path.path, controls: "a=q,t=t,f=24,s=1,v=1,i=1")])
+    #expect(String(decoding: result, as: UTF8.self) == "\u{1b}_Ga=q,f=24,s=1,v=1,i=1,t=d,m=0;AAEC\u{1b}\\")
+    #expect(!FileManager.default.fileExists(atPath: path.path))
+}
+
+@Test(.timeLimit(.minutes(1))) func kittyTemporaryFileNeedsAMarkerInARealPath() async throws {
+    let mailbox = OutputMailbox()
+    let transfer = try KittyFileTransfer(output: mailbox)
+    defer { transfer.close() }
+    let root = transfer.temporaryDirectory
+    let plain = root.appendingPathComponent("plain", isDirectory: true)
+    try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: false)
+    let probe = plain.appendingPathComponent("probe")
+    try Data([0, 1, 2]).write(to: probe)
+    let link = root.appendingPathComponent("tty-graphics-protocol-link")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: plain)
+    let controls = "a=q,t=t,f=24,s=1,v=1,i=1"
+    let input = filePacket(probe.path, controls: controls)
+        + filePacket(link.path + "/probe", controls: controls)
+        + filePacket(root.path + "/tty-graphics-protocol/../plain/probe", controls: controls)
+    let result = await collectTransfer(transfer, mailbox: mailbox, parts: [input])
+    #expect(result == input)
+    #expect(FileManager.default.fileExists(atPath: probe.path))
+}
+
 @Test(.timeLimit(.minutes(1))) func kittyCloseReleasesBlockedOutput() async throws {
     let mailbox = OutputMailbox(capacity: 1)
     let transfer = try KittyFileTransfer(output: mailbox)

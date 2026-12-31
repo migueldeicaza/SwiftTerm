@@ -60,12 +60,18 @@ final class WasmGraphicsState {
             let id = UInt64(image.imageId)
             sourceImages[id] = Image(info: ImageInfo(id: id, generation: image.contentGeneration,
                                                     width: image.width, height: image.height), rgba: image.rgba)
+            let destWidth = item.pixelWidth > 0
+                ? Float(item.pixelWidth)
+                : max(0, Float(item.geometry.columns) * cw - Float(item.pixelOffsetX))
+            let destHeight = item.pixelHeight > 0
+                ? Float(item.pixelHeight)
+                : max(0, Float(item.geometry.rows) * ch - Float(item.pixelOffsetY))
             nextPlacements.append(Placement(
                 image: id,
                 source: [Float(item.visibleSource.x), Float(item.visibleSource.y), Float(item.visibleSource.width), Float(item.visibleSource.height)],
                 destination: [Float(item.geometry.column) * cw + Float(item.pixelOffsetX),
                               Float(item.geometry.row) * ch + Float(item.pixelOffsetY),
-                              max(0, Float(item.geometry.columns) * cw - Float(item.pixelOffsetX)), max(0, Float(item.geometry.rows) * ch - Float(item.pixelOffsetY))],
+                              destWidth, destHeight],
                 z: item.zIndex, flags: item.isVirtual ? 1 : 0, token: item.token, order: item.insertionOrder
             ))
         }

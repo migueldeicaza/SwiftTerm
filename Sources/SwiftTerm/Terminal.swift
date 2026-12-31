@@ -457,7 +457,7 @@ open class Terminal {
         set { _options = newValue }
     }
     private var _options: TerminalOptions
-    private let defaultCursorStyle: CursorStyle
+    private var defaultCursorStyle: CursorStyle
 
     /// Accept OSC 8 hyperlinks. Changes take effect without a terminal reset.
     /// Implicit URL and path detection remain available when this is false.
@@ -606,6 +606,21 @@ open class Terminal {
         for entry in currentSelections {
             entry.value.invalidateForColumnRestrictedScroll (top: top, bottom: bottom,
                                                               left: left, right: right)
+        }
+    }
+
+    /// Clears all active attached selections, e.g. when a full reset replaces
+    /// the buffers.
+    private func clearActiveSelections ()
+    {
+        guard activeSelectionCount > 0 else {
+            return
+        }
+        let currentSelections = selections
+        for entry in currentSelections {
+            if entry.value.active {
+                entry.value.selectNone ()
+            }
         }
     }
 
@@ -1413,6 +1428,18 @@ open class Terminal {
         normalBuffer.fillViewportRows()
         normalBuffer.setupTabStops(tabStopWidth: tabStopWidth)
     }
+
+    private func resetAltBuffer() {
+        #if SWIFTTERM_EMBEDDED
+        altBuffer.releaseEmbeddedReferences()
+        #endif
+        // The alt buffer should never have scrollback and starts with no
+        // allocated rows until `activateAltBuffer` fills the viewport.
+        altBuffer = Buffer(cols: cols, rows: rows, tabStopWidth: tabStopWidth,
+                           scrollback: nil, bidiState: currentBidiState,
+                           arena: cellArena)
+        altBuffer.terminal = self
+    }
     
     private func activateNormalBuffer(clearAlt: Bool) {
         if buffer === normalBuffer {
@@ -1506,15 +1533,23 @@ open class Terminal {
         _rows = max (options.rows, MINIMUM_ROWS)
         
         if isReset {
+            readingBuffer.reset()
             clearRepeatGraphic()
             clearProgramStatus()
             resetMousePointerShapes()
-            resetNormalBuffer()
-            activateNormalBuffer(clearAlt: false)
-            // A full reset also clears the alternate screen, even when it is not
-            // active, so that a later switch to it shows a blank page.
+            clearActiveSelections()
+            // A full reset clears both screens — including the alternate screen
+            // when it is not active — and returns to the normal screen without
+            // copying cursor or pending-wrap state across buffers (unlike
+            // DECRST 47/1047/1049 in `activateNormalBuffer`).
             clearKittyImages(in: altBuffer, isAlternateBuffer: true)
-            altBuffer.clear ()
+            resetNormalBuffer()
+            resetAltBuffer()
+            _buffer = normalBuffer
+            TinyAtom.release(codes: payloads.releaseAll())
+            kittyGraphicsState.activeIsAlternate = false
+            kittyGraphicsDidActivateScreen()
+            cursorStartsNewGrapheme = true
             resetSemanticPromptState(clearingScreenMarks: true)
         } else {
             normalBuffer.resize(newCols: cols, newRows: rows)
@@ -1525,11 +1560,15 @@ open class Terminal {
         // modes
         applicationKeypad = false
         applicationCursor = false
+        sendFocus = false
         keyboardActionMode = false
         sendReceiveMode = true
         backarrowKeyMode = false
         setReverseColors(false)
         originMode = false
+        reverseWraparound = false
+        reverseWraparoundExtended = false
+        smoothScroll = false
         
         setMarginMode(false)
         setInsertMode(false)
@@ -1548,6 +1587,13 @@ open class Terminal {
         cold.moreFix = false
         if isReset {
             savedPrivateModes.removeAll()
+            cold.clearSavedMouseState()
+            cold.hasActiveProgressReport = false
+            terminalTitleStack.removeAll()
+            terminalIconStack.removeAll()
+            terminalTitle = ""
+            iconTitle = ""
+            hostCurrentDocument = nil
 #if !SWIFTTERM_EMBEDDED
             kittyClipboardProtocol?.clear()
 #endif
@@ -1565,6 +1611,7 @@ open class Terminal {
         
         mouseModeChangesDeferred = true
         mouseMode = .off
+        mouseProtocol = .x10
         mouseShiftCapture = false
         mouseModeChangesDeferred = false
         tdel?.mouseModeChanged (source: self)
@@ -2254,9 +2301,13 @@ open class Terminal {
         }
         guard previous != 0x200D, !UnicodeUtil.isGraphemePrepend(previous) else { return false }
         updateRange(borrowing: buffer, buffer.y)
-        buffer.insertCharacter(makePackedCell(styleID: curStyleID, scalar: scalar, width: Int8(width),
-                                              payloadCode: resolveActiveHyperlinkPayloadCode()))
+        let inserted = buffer.insertCharacter(
+            makePackedCell(styleID: curStyleID, scalar: scalar, width: Int8(width),
+                           payloadCode: resolveActiveHyperlinkPayloadCode()))
         updateRange(borrowing: buffer, buffer.y)
+        // The next scalar can join this one. If this one was dropped, the next
+        // must not join the unrelated cell before the cursor.
+        cursorStartsNewGrapheme = !inserted
         readingBuffer.repeatGraphic = .scalar(value, Int8(width))
         return true
     }
@@ -2823,10 +2874,13 @@ open class Terminal {
                 //if screenReaderMode {
                 //    emitChar (ch)
                 //}
-                buffer.insertCharacter(makePackedCell(styleID: curStyleID,
-                                                      scalar: firstScalar,
-                                                      width: Int8(chWidth),
-                                                      payloadCode: hyperlinkPayloadCode))
+                if !buffer.insertCharacter(makePackedCell(styleID: curStyleID,
+                                                          scalar: firstScalar,
+                                                          width: Int8(chWidth),
+                                                          payloadCode: hyperlinkPayloadCode)) {
+                    // Dropped: see insertPlainScalar.
+                    cursorStartsNewGrapheme = true
+                }
                 if !hasNext() { readingBuffer.repeatGraphic = .scalar(firstScalarValue, Int8(chWidth)) }
                 previousScalar = firstScalarValue
             }
@@ -4065,6 +4119,23 @@ open class Terminal {
         var foregroundOverride: (host: Color, osc: Color)? = nil
         /// As `foregroundOverride`, for OSC 11 and OSC 111.
         var backgroundOverride: (host: Color, osc: Color)? = nil
+        /// The mouse state that XTSAVE stored. As in xterm, the tracking modes
+        /// 1000 to 1003 share one value, the coordinate encodings share one,
+        /// and X10 tracking (9) has its own. Each holds the full state and not
+        /// one mode, so the order of the parameters has no effect.
+        var savedX10MouseMode: MouseMode? = nil
+        var savedMouseMode: MouseMode? = nil
+        var savedMouseProtocol: MouseProtocolEncoding? = nil
+
+        /// Whether an OSC 9;4 progress report is currently live (i.e. last
+        /// report was not `.remove`), so RIS can emit a single `.remove`.
+        var hasActiveProgressReport = false
+
+        func clearSavedMouseState() {
+            savedX10MouseMode = nil
+            savedMouseMode = nil
+            savedMouseProtocol = nil
+        }
     }
 
     // As `reportedOnly`, this is after the hot fields. Internal, so that
@@ -4296,6 +4367,7 @@ open class Terminal {
             return false
         }
 
+        cold.hasActiveProgressReport = report.state != .remove
         tdel?.progressReport(source: self, report: report)
         return true
     }
@@ -4735,6 +4807,7 @@ open class Terminal {
     /// the current row wrapped from.
     func reverseWrapBackward (count: Int)
     {
+        cursorStartsNewGrapheme = true
         let buffer = self.buffer
         let wasPendingWrap = buffer.pendingWrap
         restrictCursor()
@@ -5348,9 +5421,10 @@ open class Terminal {
         // After the moves above, which cancel it (xterm CursorRestore).
         buffer.pendingWrap = buffer.savedPendingWrap
         setCurrentAttribute(buffer.savedAttr)
-        charset = buffer.savedCharset
+        // As xterm and Ghostty: G0 to G3 and the active set, not only the active mapping.
+        gCharsets = buffer.savedGCharsets
+        setgLevel (buffer.savedGLevel)
         originMode = buffer.savedOriginMode
-        setMarginMode(buffer.savedMarginMode)
         setCharacterProtection(buffer.savedCharacterProtection)
     }
 
@@ -5879,10 +5953,17 @@ open class Terminal {
     private func windowReportCellSize(
         delegate: TerminalDelegate
     ) -> (width: Int, height: Int) {
+        if hasExplicitPixelGeometry, let pixelGeometry {
+            return (pixelGeometry.cellWidth, pixelGeometry.cellHeight)
+        }
+        if let cellSize = delegate.cellSizeInPixels(source: self),
+           let valid = validCellSize(width: cellSize.width, height: cellSize.height) {
+            return valid
+        }
         if let pixelGeometry {
             return (pixelGeometry.cellWidth, pixelGeometry.cellHeight)
         }
-        return delegate.cellSizeInPixels(source: self) ?? (width: 10, height: 16)
+        return (width: 10, height: 16)
     }
 
     func cmdSetMargins (_ pars: CsiParameters, _ collect: cstring)
@@ -5916,9 +5997,9 @@ open class Terminal {
         buffer.savedY = buffer.y
         buffer.savedPendingWrap = buffer.pendingWrap
         buffer.savedAttr = curAttr
-        buffer.savedCharset = charset
+        buffer.savedGCharsets = gCharsets
+        buffer.savedGLevel = gLevel
         buffer.savedOriginMode = originMode
-        buffer.savedMarginMode = marginMode
         buffer.savedCharacterProtection = characterProtection
     }
 
@@ -5959,6 +6040,17 @@ open class Terminal {
             options.cursorStyle = style
             tdel?.cursorStyleChanged(source: self, newStyle: style)
         }
+    }
+
+    /// Changes the default cursor style used by full resets (RIS, `ESC c` /
+    /// `resetToInitialState()`), soft resets (DECSTR, `CSI ! p` / `softReset()`),
+    /// and `CSI 0 SP q` (DECSCUSR with parameter 0).
+    ///
+    /// This updates only the default; the current cursor style is unchanged
+    /// until a reset or `CSI 0 SP q` occurs.
+    public func setDefaultCursorStyle (_ style: CursorStyle)
+    {
+        defaultCursorStyle = style
     }
     
     //
@@ -6173,27 +6265,92 @@ open class Terminal {
         }
     }
 
+    // XTSAVE - Save DEC private mode values: CSI ? Pm s
+    //
+    // The alternate screen (47, 1047, 1049), the saved cursor (1048) and
+    // DECCOLM (3) are not supported here or in XTRESTORE.
     func cmdSavePrivateModes(_ pars: CsiParameters) {
         for mode in pars {
-            if let value = readDECPrivateMode(mode) {
-                savedPrivateModes[mode] = value
+            switch mode {
+            case 9:
+                cold.savedX10MouseMode = mouseMode
+            case 1000, 1001, 1002, 1003:
+                // 1001 (highlight tracking) is not implemented, but programs
+                // such as mc use it to save and restore the tracking state.
+                cold.savedMouseMode = mouseMode
+            case 1005, 1006, 1015, 1016:
+                cold.savedMouseProtocol = mouseProtocol
+            default:
+                if let value = readDECPrivateMode(mode) {
+                    savedPrivateModes[mode] = value
+                }
             }
         }
     }
 
+    // XTRESTORE - Restore DEC private mode values: CSI ? Pm r
+    //
+    // A mode that was not saved goes to its initial value. As in Ghostty, a
+    // restore does all that DECSET or DECRST does, such as the cursor move of DECOM.
     func cmdRestorePrivateModes(_ pars: CsiParameters) {
         for mode in pars {
-            guard let initialValue = defaultDECPrivateModeValue(mode) else { continue }
-            _ = applyDECPrivateMode(
-                mode,
-                value: savedPrivateModes[mode] ?? initialValue)
+            switch mode {
+            case 9:
+                restoreMouseMode(cold.savedX10MouseMode ?? .off)
+            case 1000, 1001, 1002, 1003:
+                restoreMouseMode(cold.savedMouseMode ?? .off)
+            case 1005, 1006, 1015, 1016:
+                mouseProtocol = cold.savedMouseProtocol ?? .x10
+            default:
+                guard let initialValue = defaultDECPrivateModeValue(mode) else { continue }
+                if savedPrivateModes[mode] ?? initialValue {
+                    setMode(mode, [UInt8 (ascii: "?")])
+                } else {
+                    resetMode(mode, [UInt8 (ascii: "?")])
+                }
+            }
+        }
+    }
+
+    private func restoreMouseMode(_ mode: MouseMode) {
+        // The setter always tells the delegate.
+        if mouseMode != mode {
+            mouseMode = mode
         }
     }
 
     private func readDECPrivateMode(_ mode: Int) -> Bool? {
         switch mode {
+        case 1:
+            return applicationCursor
+        case 4:
+            return smoothScroll
+        case 5:
+            return reverseColors
+        case 6:
+            return originMode
         case 7:
             return wraparound
+        case 12:
+            return cursorBlink
+        case 25:
+            return !cursorHidden
+        case 40:
+            return allow80To132
+        case 45:
+            return reverseWraparound
+        case 66:
+            return applicationKeypad
+        case 69:
+            return marginMode
+        case 95:
+            return noClearOnColumnChange
+        case 1004:
+            return sendFocus
+        case 1007:
+            return alternateScrollMode
+        case 1045:
+            return reverseWraparoundExtended
         case 41:
             return cold.moreFix
         case 67:
@@ -6225,9 +6382,9 @@ open class Terminal {
 
     private func defaultDECPrivateModeValue(_ mode: Int) -> Bool? {
         switch mode {
-        case 7:
+        case 7, 25, 1007:
             return true
-        case 41, 67:
+        case 1, 4, 5, 6, 12, 40, 41, 45, 66, 67, 69, 95, 1004, 1045:
             return false
         case _ where Terminal.reportedOnlyDECModes.contains(mode):
             return false
@@ -6557,15 +6714,20 @@ open class Terminal {
     // http://vt100.net/docs/vt220-rm/table4-10.html
     //
     /* ! - CSI ! p   Soft terminal reset (DECSTR). */
-    func cmdSoftReset ()
+    func cmdSoftReset (resetCursorStyle: Bool = true)
     {
         setCurrentBidiState(options.initialBidiState)
         bidiArrowKeySwap = options.initialBidiArrowKeySwap
         for mode in [1243, 2500, 2501] {
             savedPrivateModes.removeValue(forKey: mode)
         }
+        let wasCursorHidden = cursorHidden
+        let paletteModified = ansiColors != defaultAnsiColors
         cursorHidden = false
-        insertMode = false
+        if resetCursorStyle {
+            cursorBlink = false
+        }
+        setInsertMode(false)
         keyboardActionMode = false
         sendReceiveMode = true
         backarrowKeyMode = false
@@ -6588,13 +6750,21 @@ open class Terminal {
         buffer.softReset ()
         resetSemanticPromptState(clearingScreenMarks: true)
 
-        charset = nil
+        // As xterm's resetCharsets: G0 to G3 lose their designation, and G0 is active.
+        gCharsets = [CharSets.defaultCharset, nil, nil, nil]
         setgLevel (0)
         conformance = .vt500
         activeHyperlink = nil
         lineFeedMode = options.convertEol
-        resetAllColors()
-        tdel?.showCursor(source: self)
+        if paletteModified {
+            resetAllColors()
+        }
+        if wasCursorHidden {
+            tdel?.showCursor(source: self)
+        }
+        if resetCursorStyle {
+            setCursorStyle(defaultCursorStyle)
+        }
         // MIGUEL TODO:
         // TODO: audit any new variables, those in setup might be useful
     }
@@ -6604,6 +6774,13 @@ open class Terminal {
     public func softReset ()
     {
         cmdSoftReset()
+    }
+
+    /// Soft-reset path used by `TerminalView.resize(cols:rows:)`, which must not
+    /// clobber a cursor shape or blink state set by the running application or host.
+    func softResetPreservingCursorStyle ()
+    {
+        cmdSoftReset(resetCursorStyle: false)
     }
     
     //
@@ -7162,11 +7339,12 @@ open class Terminal {
         resize(cols: columns, rows: rows)
         setMarginMode(false)
         // As in xterm, DECCOLM resets the margins of the two buffers, not only the active buffer.
+        // While the alternate screen is active, the normal buffer keeps its old grid. Use the size of each page.
         for page in [normalBuffer, altBuffer] {
             page.scrollTop = 0
-            page.scrollBottom = rows - 1
+            page.scrollBottom = page.rows - 1
             page.marginLeft = 0
-            page.marginRight = cols - 1
+            page.marginRight = page.cols - 1
         }
         buffer.x = 0
         buffer.y = 0
@@ -7221,8 +7399,9 @@ open class Terminal {
             case 5:
                 setReverseColors(false)
             case 6:
-                // DECOM Reset
+                // DECOM Reset: as xterm, the cursor goes to the new home position.
                 originMode = false
+                setCursor (col: 0, row: 0)
             case 12:
                 cursorBlink = false
             case 40:
@@ -7446,8 +7625,9 @@ open class Terminal {
             case 5:
                 setReverseColors(true)
             case 6:
-                // DECOM Set
+                // DECOM Set: as xterm, the cursor goes to the new home position.
                 originMode = true
+                setCursor (col: 0, row: 0)
             case 12:
                 cursorBlink = true
                 break;
@@ -8640,15 +8820,32 @@ open class Terminal {
     /// for a soft reset see `softReset`
     public func resetToInitialState ()
     {
+        // Only reset the parser when called outside an active parse; resetting
+        // during a delegate callback inside `parse` would drop any trailing
+        // incomplete escape sequence in the same chunk.
+        if parseDepth == 0 {
+            parser.reset (self)
+        }
         setCurrentBidiState(options.initialBidiState)
         bidiArrowKeySwap = options.initialBidiArrowKeySwap
         options.rows = rows
         options.cols = cols
-        let savedCursorHidden = cursorHidden
+        let wasCursorHidden = cursorHidden
         let hadDirectory = hostCurrentDirectory != nil
+        let hadDocument = hostCurrentDocument != nil
+        let hadTitle = !terminalTitle.isEmpty
+        let hadIconTitle = !iconTitle.isEmpty
+        let hadProgressReport = cold.hasActiveProgressReport
+        let paletteModified = ansiColors != defaultAnsiColors
         setup (isReset: true)
+        if paletteModified {
+            resetAllColors ()
+        }
         clearAllKittyImages()
-        cursorHidden = savedCursorHidden
+        if wasCursorHidden {
+            tdel?.showCursor(source: self)
+        }
+        setCursorStyle(defaultCursorStyle)
         refresh (startRow: 0, endRow: rows-1)
         syncScrollArea ()
         // A full reset replaces the buffer, so the view's scroll geometry — which
@@ -8661,6 +8858,18 @@ open class Terminal {
         tdel?.bufferActivated (source: self)
         if hadDirectory {
             tdel?.hostCurrentDirectoryUpdated(source: self)
+        }
+        if hadDocument {
+            tdel?.hostCurrentDocumentUpdated(source: self)
+        }
+        if hadTitle {
+            tdel?.setTerminalTitle(source: self, title: "")
+        }
+        if hadIconTitle {
+            tdel?.setTerminalIconTitle(source: self, title: "")
+        }
+        if hadProgressReport {
+            tdel?.progressReport(source: self, report: ProgressReport(state: .remove, progress: nil))
         }
     }
 
@@ -9074,12 +9283,10 @@ open class Terminal {
     //
     // ESC n
     // ESC o
-    // ESC |
-    // ESC }
-    // ESC ~
     //   DEC mnemonic: LS (https://vt100.net/docs/vt510-rm/LS.html)
     //   When you use a locking shift, the character set remains in GL or GR until
-    //   you use another locking shift. (partly supported)
+    //   you use another locking shift. Only GL is supported: the parser ignores
+    //   the shifts into GR (ESC |, ESC } and ESC ~).
     //
     func setgLevel (_ v: UInt8)
     {
@@ -9111,7 +9318,10 @@ open class Terminal {
     //
     func cmdReset ()
     {
-            parser.reset (self)
+            // Do not reset the parser here. The ESC of this sequence already
+            // cleared it, and a reset during a parse drops an incomplete
+            // sequence at the end of the same chunk. For a call outside a
+            // parse, `resetToInitialState` resets it.
             // As xterm, RIS leaves 132-column mode when DECCOLM can change it.
             if allow80To132 && cols == 132 {
                 resize (cols: 80, rows: rows)
@@ -9191,18 +9401,33 @@ open class Terminal {
             refresh (startRow: 0, endRow: self.rows - 1)
         }
 
+        let previousPixelGeometry = pixelGeometry
         if let committedCellSize {
+            hasExplicitPixelGeometry = true
             pixelGeometry = TerminalPixelGeometry(
                 rows: newRows,
                 columns: newCols,
                 cellWidth: committedCellSize.width,
                 cellHeight: committedCellSize.height)
+        } else if !hasExplicitPixelGeometry,
+                  let cellSize = tdel?.cellSizeInPixels(source: self),
+                  let valid = validCellSize(width: cellSize.width, height: cellSize.height) {
+            pixelGeometry = TerminalPixelGeometry(
+                rows: newRows,
+                columns: newCols,
+                cellWidth: valid.width,
+                cellHeight: valid.height)
         } else if let geometry = pixelGeometry {
             pixelGeometry = TerminalPixelGeometry(
                 rows: newRows,
                 columns: newCols,
                 cellWidth: geometry.cellWidth,
                 cellHeight: geometry.cellHeight)
+        }
+        if let pixelGeometry,
+           previousPixelGeometry?.cellWidth != pixelGeometry.cellWidth ||
+           previousPixelGeometry?.cellHeight != pixelGeometry.cellHeight {
+            kittyPixelGeometryDidChange()
         }
         if inBandSizeReportsEnabled {
             reportInBandSizeIfAvailable()
@@ -9214,6 +9439,7 @@ open class Terminal {
         guard let cellSize = validCellSize(width: cellWidth, height: cellHeight) else {
             return
         }
+        hasExplicitPixelGeometry = true
         let geometry = TerminalPixelGeometry(
             rows: rows,
             columns: cols,
@@ -9222,6 +9448,7 @@ open class Terminal {
         guard geometry != pixelGeometry else { return }
         endSynchronizedOutput()
         pixelGeometry = geometry
+        kittyPixelGeometryDidChange()
         if inBandSizeReportsEnabled {
             reportInBandSizeIfAvailable()
         }
@@ -10719,6 +10946,9 @@ open class Terminal {
 
     /// The last complete pixel layout committed by the host. RIS preserves this value.
     public private(set) var pixelGeometry: TerminalPixelGeometry?
+    /// `true` once the host explicitly supplied pixel geometry via `updatePixelGeometry`
+    /// or `resize(cols:rows:cellWidth:cellHeight:)`.
+    var hasExplicitPixelGeometry: Bool = false
 
     /// The screen rows at the last `clearUpdateRange()`. The update ranges
     /// add the rows that changed after that call. This field is the last

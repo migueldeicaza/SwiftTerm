@@ -22,6 +22,9 @@ import WinSDK
 #else
 import Darwin
 #endif
+#if canImport(Accelerate)
+import Accelerate
+#endif
 #if canImport(Compression)
 import Compression
 #endif
@@ -93,6 +96,22 @@ struct KittyPlacementRecord {
     var sourceWidth: Int
     var sourceHeight: Int
     let insertionOrder: UInt64
+    /// Client-requested columns (`0` when omitted).
+    var requestedCols: Int = 0
+    /// Client-requested rows (`0` when omitted).
+    var requestedRows: Int = 0
+    /// Original unclipped row count for a clipped `r=`-only placement (`0` when unclipped).
+    var unclippedRows: Int = 0
+    /// Cumulative cell rows clipped off the top for a clipped `c=`-only placement (`0` when unclipped).
+    var clippedTopRows: Int = 0
+    /// Original unclipped vertical pixel offset before first clip.
+    var unclippedOffsetY: Int = 0
+    /// Original unclipped source Y before first clip.
+    var unclippedSourceY: Int = 0
+    /// Original unclipped source width before first clip (`0` when unclipped).
+    var unclippedSourceWidth: Int = 0
+    /// Original unclipped source height before first clip (`0` when unclipped).
+    var unclippedSourceHeight: Int = 0
 
     var key: KittyPlacementKey {
         KittyPlacementKey(
@@ -662,8 +681,82 @@ extension Terminal {
         sendKittyOk(control: control, imageId: control.imageId, imageNumber: control.imageNumber, placementId: control.placementId)
     }
 
+    private static func takeRootPixels(from image: inout KittyGraphicsImage) -> [UInt8] {
+        switch image.payload {
+        case .rgba(let bytes, let width, let height):
+            image.payload = .rgba(bytes: [], width: width, height: height)
+            return bytes
+        }
+    }
+
+    private static func takeAnimation(from image: inout KittyGraphicsImage) -> KittyGraphicsAnimation? {
+        let animation = image.animation
+        image.animation = nil
+        return animation
+    }
+
+    private static func takeFirstFramePixels(from animation: inout KittyGraphicsAnimation) -> [UInt8] {
+        let bytes = animation.frames[0].rgba
+        animation.frames[0].rgba = []
+        return bytes
+    }
+
+    private static func makeKittyBackgroundCanvas(
+        width: Int,
+        height: Int,
+        red: UInt8,
+        green: UInt8,
+        blue: UInt8,
+        alpha: UInt8
+    ) -> [UInt8] {
+        let rowBytes = width * 4
+        let totalBytes = rowBytes * height
+        if red == green && green == blue && blue == alpha {
+            return [UInt8](repeating: red, count: totalBytes)
+        }
+        var row: [UInt8] = []
+        row.reserveCapacity(rowBytes)
+        for _ in 0..<width {
+            row.append(red)
+            row.append(green)
+            row.append(blue)
+            row.append(alpha)
+        }
+        var canvas: [UInt8] = []
+        canvas.reserveCapacity(totalBytes)
+        for _ in 0..<height {
+            canvas.append(contentsOf: row)
+        }
+        return canvas
+    }
+
+    private func kittyImageMetadata(
+        in store: KittyGraphicsScreenState,
+        imageId: UInt32
+    ) -> (width: Int, height: Int, frameCount: Int)? {
+        guard let image = store.imagesById[imageId],
+              case .rgba(_, let width, let height) = image.payload else {
+            return nil
+        }
+        return (width, height, image.animation?.frames.count ?? 1)
+    }
+
+    private func resolveExistingKittyImageId(control: KittyGraphicsControl) -> UInt32? {
+        let store = kittyGraphicsStore
+        if let imageId = control.imageId, store.imagesById[imageId] != nil {
+            return imageId
+        }
+        if let number = control.imageNumber,
+           let imageId = store.imageNumbers[number],
+           store.imagesById[imageId] != nil {
+            return imageId
+        }
+        return nil
+    }
+
     private func handleKittyAnimationFrame(control: KittyGraphicsControl, base64Payload: [UInt8]) {
-        guard let resolved = resolveExistingKittyImage(control: control) else {
+        // Phase 1: validate and reserve storage before detaching or mutating store state.
+        guard let imageId = resolveExistingKittyImageId(control: control) else {
             sendKittyError(control: control, message: control.imageId == nil && control.imageNumber == nil
                 ? "EINVAL: image ID or number required"
                 : "ENOENT: image not found")
@@ -674,8 +767,13 @@ extension Terminal {
             sendKittyError(control: control, message: loaded.errorMessage ?? "EINVAL: invalid data")
             return
         }
-        guard case .rgba(let frameBytes, let frameWidth, let frameHeight) = payload,
-              case .rgba(let rootBytes, let imageWidth, let imageHeight) = resolved.image.payload else {
+        guard case .rgba(let frameBytes, let frameWidth, let frameHeight) = payload else {
+            sendKittyError(control: control, message: "EINVAL: invalid data")
+            return
+        }
+        let store = kittyGraphicsStore
+        guard let (imageWidth, imageHeight, existingFrameCount) = kittyImageMetadata(
+            in: store, imageId: imageId) else {
             sendKittyError(control: control, message: "EINVAL: invalid data")
             return
         }
@@ -684,54 +782,80 @@ extension Terminal {
             return
         }
 
-        var image = resolved.image
-        var animation = image.animation ?? KittyGraphicsAnimation(frames: [
-            KittyGraphicsAnimationFrame(rgba: rootBytes, gapMilliseconds: 0)
-        ])
-        let count = animation.frames.count
         let requested = control.rows
-        let frameNumber = requested == 0 || requested > count + 1 ? count + 1 : requested
-        let overwrite = control.pixelOffsetX == 1
-
-        if frameNumber == count + 1 {
-            let baseFrame = control.columns
-            if baseFrame > 0 && baseFrame > count {
+        let frameNumber = requested == 0 || requested > existingFrameCount + 1
+            ? existingFrameCount + 1
+            : requested
+        let isAppending = frameNumber == existingFrameCount + 1
+        let baseFrame = control.columns
+        if isAppending {
+            if baseFrame > 0 && baseFrame > existingFrameCount {
                 sendKittyError(control: control, message: "EINVAL: base frame not found")
                 return
             }
-            let background = UInt32(truncatingIfNeeded: control.pixelOffsetY)
-            let red = UInt8(truncatingIfNeeded: background >> 24)
-            let green = UInt8(truncatingIfNeeded: background >> 16)
-            let blue = UInt8(truncatingIfNeeded: background >> 8)
-            let alpha = UInt8(truncatingIfNeeded: background)
-            var canvas: [UInt8]
-            if baseFrame > 0 {
-                canvas = animation.frames[baseFrame - 1].rgba
-            } else {
-                canvas = []
-                canvas.reserveCapacity(imageWidth * imageHeight * 4)
-                for _ in 0..<(imageWidth * imageHeight) {
-                    canvas.append(red)
-                    canvas.append(green)
-                    canvas.append(blue)
-                    canvas.append(alpha)
-                }
-            }
-            composeKittyPixels(
-                destination: &canvas,
-                destinationWidth: imageWidth,
-                destinationHeight: imageHeight,
-                source: frameBytes,
-                sourceWidth: frameWidth,
-                sourceHeight: frameHeight,
-                destinationX: control.cropX,
-                destinationY: control.cropY,
-                overwrite: overwrite)
             guard reserveKittyStorageBytes(
-                canvas.count,
-                excludingImageId: resolved.imageId) else {
+                imageWidth * imageHeight * 4,
+                excludingImageId: imageId) else {
                 sendKittyError(control: control, message: "ENOSPC: animation frame storage full")
                 return
+            }
+        }
+
+        let overwrite = control.pixelOffsetX == 1
+        let isFullFrameOverwrite = overwrite
+            && control.cropX == 0
+            && control.cropY == 0
+            && frameWidth == imageWidth
+            && frameHeight == imageHeight
+            && frameBytes.count == imageWidth * imageHeight * 4
+
+        // Phase 2: tight detach -> mutate/compose -> re-insert scope.
+        guard var image = store.imagesById.removeValue(forKey: imageId) else {
+            sendKittyError(control: control, message: "ENOENT: image not found")
+            return
+        }
+        var animation: KittyGraphicsAnimation
+        if let existing = Self.takeAnimation(from: &image) {
+            animation = existing
+        } else {
+            let rootBytes = Self.takeRootPixels(from: &image)
+            animation = KittyGraphicsAnimation(frames: [
+                KittyGraphicsAnimationFrame(rgba: rootBytes, gapMilliseconds: 0)
+            ])
+        }
+
+        var needsRedraw = false
+        if isAppending {
+            var canvas: [UInt8]
+            if isFullFrameOverwrite {
+                canvas = frameBytes
+            } else {
+                if baseFrame > 0 {
+                    canvas = animation.frames[baseFrame - 1].rgba
+                } else {
+                    let background = UInt32(truncatingIfNeeded: control.pixelOffsetY)
+                    let red = UInt8(truncatingIfNeeded: background >> 24)
+                    let green = UInt8(truncatingIfNeeded: background >> 16)
+                    let blue = UInt8(truncatingIfNeeded: background >> 8)
+                    let alpha = UInt8(truncatingIfNeeded: background)
+                    canvas = Self.makeKittyBackgroundCanvas(
+                        width: imageWidth,
+                        height: imageHeight,
+                        red: red,
+                        green: green,
+                        blue: blue,
+                        alpha: alpha)
+                }
+                composeKittyPixels(
+                    destination: &canvas,
+                    destinationWidth: imageWidth,
+                    destinationHeight: imageHeight,
+                    source: frameBytes,
+                    sourceWidth: frameWidth,
+                    sourceHeight: frameHeight,
+                    destinationX: control.cropX,
+                    destinationY: control.cropY,
+                    overwrite: overwrite)
             }
             let gap: UInt32 = control.zIndex > 0
                 ? UInt32(control.zIndex)
@@ -739,44 +863,56 @@ extension Terminal {
             animation.frames.append(KittyGraphicsAnimationFrame(
                 rgba: canvas, gapMilliseconds: gap))
             image.byteSize += canvas.count
-            kittyGraphicsState.totalImageBytes += canvas.count
+            store.totalImageBytes += canvas.count
         } else {
             let index = frameNumber - 1
             if control.zIndex != 0 {
                 animation.frames[index].gapMilliseconds = control.zIndex > 0
                     ? UInt32(control.zIndex) : 0
             }
-            composeKittyPixels(
-                destination: &animation.frames[index].rgba,
-                destinationWidth: imageWidth,
-                destinationHeight: imageHeight,
-                source: frameBytes,
-                sourceWidth: frameWidth,
-                sourceHeight: frameHeight,
-                destinationX: control.cropX,
-                destinationY: control.cropY,
-                overwrite: overwrite)
-            if index == 0 {
-                image.payload = .rgba(
-                    bytes: animation.frames[0].rgba,
-                    width: imageWidth,
-                    height: imageHeight)
+            if isFullFrameOverwrite {
+                animation.frames[index].rgba = frameBytes
+            } else {
+                if index == 0 {
+                    _ = Self.takeRootPixels(from: &image)
+                }
+                composeKittyPixels(
+                    destination: &animation.frames[index].rgba,
+                    destinationWidth: imageWidth,
+                    destinationHeight: imageHeight,
+                    source: frameBytes,
+                    sourceWidth: frameWidth,
+                    sourceHeight: frameHeight,
+                    destinationX: control.cropX,
+                    destinationY: control.cropY,
+                    overwrite: overwrite)
             }
             if index == animation.currentIndex {
                 image.contentGeneration = nextKittyGeneration()
                 animation.frameShownAtNanoseconds = nil
-                updateFullScreen()
+                needsRedraw = true
             }
         }
+
+        let shouldScheduleTimer = animation.playbackState != .stopped
+        image.payload = .rgba(
+            bytes: animation.frames[0].rgba,
+            width: imageWidth,
+            height: imageHeight)
         image.animation = animation
-        kittyGraphicsState.imagesById[resolved.imageId] = image
+        store.imagesById[imageId] = image
+
+        // Phase 3: post-commit side effects with `image` back in `store.imagesById`.
+        if needsRedraw {
+            updateFullScreen()
+        }
         _ = nextKittyGeneration()
-        if animation.playbackState != .stopped {
+        if shouldScheduleTimer {
             scheduleKittyAnimationTimer()
         }
         sendKittyOk(
             control: control,
-            imageId: resolved.imageId,
+            imageId: imageId,
             imageNumber: control.imageNumber,
             placementId: control.placementId,
             frame: UInt32(frameNumber))
@@ -835,26 +971,26 @@ extension Terminal {
     }
 
     private func handleKittyAnimationComposition(control: KittyGraphicsControl) {
-        guard let resolved = resolveExistingKittyImage(control: control) else {
+        // Phase 1: validate before detaching or mutating store state.
+        guard let imageId = resolveExistingKittyImageId(control: control) else {
             sendKittyError(control: control, message: control.imageId == nil && control.imageNumber == nil
                 ? "EINVAL: image ID or number required"
                 : "ENOENT: image not found")
             return
         }
-        guard case .rgba(let rootBytes, let imageWidth, let imageHeight) = resolved.image.payload else {
+        let store = kittyGraphicsStore
+        guard let (imageWidth, imageHeight, frameCount) = kittyImageMetadata(
+            in: store, imageId: imageId) else {
             sendKittyError(control: control, message: "EINVAL: image data incomplete")
             return
         }
-        var animation = resolved.image.animation ?? KittyGraphicsAnimation(frames: [
-            KittyGraphicsAnimationFrame(rgba: rootBytes, gapMilliseconds: 0)
-        ])
         let destinationFrame = control.columns
         let sourceFrame = control.rows
-        guard sourceFrame > 0, sourceFrame <= animation.frames.count else {
+        guard sourceFrame > 0, sourceFrame <= frameCount else {
             sendKittyError(control: control, message: "ENOENT: source frame not found")
             return
         }
-        guard destinationFrame > 0, destinationFrame <= animation.frames.count else {
+        guard destinationFrame > 0, destinationFrame <= frameCount else {
             sendKittyError(control: control, message: "ENOENT: destination frame not found")
             return
         }
@@ -881,37 +1017,104 @@ extension Terminal {
             sendKittyError(control: control, message: "EINVAL: source and destination rectangles overlap")
             return
         }
-        let source = animation.frames[sourceFrame - 1].rgba
-        composeKittyCanvasPixels(
-            destination: &animation.frames[destinationFrame - 1].rgba,
-            source: source,
-            canvasWidth: imageWidth,
-            width: width,
-            height: height,
-            sourceX: sourceX,
-            sourceY: sourceY,
-            destinationX: control.cropX,
-            destinationY: control.cropY,
-            overwrite: control.cursorPolicy != 0)
-        var image = resolved.image
-        if animation.frames.count == 1 {
+
+        // Phase 2: tight detach -> compose -> re-insert scope.
+        guard var image = store.imagesById.removeValue(forKey: imageId) else {
+            sendKittyError(control: control, message: "ENOENT: image not found")
+            return
+        }
+        let overwrite = control.cursorPolicy != 0
+        let srcIndex = sourceFrame - 1
+        let dstIndex = destinationFrame - 1
+        var needsRedraw = false
+
+        if frameCount == 1 {
+            // Handles both root-only images (`image.animation == nil`) and
+            // 1-frame animations created by `a=f,r=1`, collapsing `animation`
+            // back to `nil`.
+            var rootBytes: [UInt8]
+            if var animation = Self.takeAnimation(from: &image) {
+                _ = Self.takeRootPixels(from: &image)
+                rootBytes = Self.takeFirstFramePixels(from: &animation)
+            } else {
+                rootBytes = Self.takeRootPixels(from: &image)
+            }
+            composeKittyCanvasPixelsInPlace(
+                canvas: &rootBytes,
+                canvasWidth: imageWidth,
+                width: width,
+                height: height,
+                sourceX: sourceX,
+                sourceY: sourceY,
+                destinationX: control.cropX,
+                destinationY: control.cropY,
+                overwrite: overwrite)
             image.payload = .rgba(
-                bytes: animation.frames[0].rgba,
+                bytes: rootBytes,
                 width: imageWidth,
                 height: imageHeight)
             image.animation = nil
-        } else {
+            image.contentGeneration = nextKittyGeneration()
+            needsRedraw = true
+        } else if var animation = Self.takeAnimation(from: &image) {
+            if dstIndex == 0 {
+                _ = Self.takeRootPixels(from: &image)
+            }
+            if srcIndex == dstIndex {
+                composeKittyCanvasPixelsInPlace(
+                    canvas: &animation.frames[dstIndex].rgba,
+                    canvasWidth: imageWidth,
+                    width: width,
+                    height: height,
+                    sourceX: sourceX,
+                    sourceY: sourceY,
+                    destinationX: control.cropX,
+                    destinationY: control.cropY,
+                    overwrite: overwrite)
+            } else if overwrite
+                && width == imageWidth
+                && height == imageHeight
+                && sourceX == 0
+                && sourceY == 0
+                && control.cropX == 0
+                && control.cropY == 0 {
+                animation.frames[dstIndex].rgba = animation.frames[srcIndex].rgba
+            } else {
+                let source = animation.frames[srcIndex].rgba
+                composeKittyCanvasPixels(
+                    destination: &animation.frames[dstIndex].rgba,
+                    source: source,
+                    canvasWidth: imageWidth,
+                    width: width,
+                    height: height,
+                    sourceX: sourceX,
+                    sourceY: sourceY,
+                    destinationX: control.cropX,
+                    destinationY: control.cropY,
+                    overwrite: overwrite)
+            }
+            if dstIndex == 0 {
+                image.payload = .rgba(
+                    bytes: animation.frames[0].rgba,
+                    width: imageWidth,
+                    height: imageHeight)
+            }
+            if dstIndex == animation.currentIndex {
+                image.contentGeneration = nextKittyGeneration()
+                needsRedraw = true
+            }
             image.animation = animation
         }
-        if destinationFrame - 1 == animation.currentIndex {
-            image.contentGeneration = nextKittyGeneration()
+        store.imagesById[imageId] = image
+
+        // Phase 3: post-commit side effects with `image` back in `store.imagesById`.
+        if needsRedraw {
             updateFullScreen()
         }
-        kittyGraphicsState.imagesById[resolved.imageId] = image
         _ = nextKittyGeneration()
         sendKittyOk(
             control: control,
-            imageId: resolved.imageId,
+            imageId: imageId,
             imageNumber: control.imageNumber,
             placementId: control.placementId)
     }
@@ -995,8 +1198,12 @@ extension Terminal {
         var selectedImageIds = Set<UInt32>()
         switch String(mode).lowercased() {
         case "a":
-            selectedImageIds = imageIdsForPlacements { !$0.isVirtual && recordIntersectsScreen($0) }
-            deletePlacementsVisibleOnScreen()
+            let cellSize = currentKittyCellSize()
+            let store = kittyGraphicsStore
+            selectedImageIds = imageIdsForPlacements {
+                !$0.isVirtual && recordIntersectsScreen($0, in: store, cellSize: cellSize)
+            }
+            deletePlacementsVisibleOnScreen(cellSize: cellSize)
         case "i":
             guard let imageId = control.imageId else { return }
             selectedImageIds.insert(imageId)
@@ -1008,27 +1215,38 @@ extension Terminal {
             }
             deletePlacementsByImageNumber(imageNumber: imageNumber, placementId: control.placementId)
         case "c":
-            selectedImageIds = imageIdsAtCell(col: buffer.x + 1, row: buffer.y + 1, zIndex: nil)
-            deletePlacementsAtCell(col: buffer.x + 1, row: buffer.y + 1, zIndex: nil)
+            let cellSize = currentKittyCellSize()
+            selectedImageIds = imageIdsAtCell(col: buffer.x + 1, row: buffer.y + 1, zIndex: nil, cellSize: cellSize)
+            deletePlacementsAtCell(col: buffer.x + 1, row: buffer.y + 1, zIndex: nil, cellSize: cellSize)
         case "p":
             guard control.cropX > 0, control.cropY > 0 else { return }
-            selectedImageIds = imageIdsAtCell(col: control.cropX, row: control.cropY, zIndex: nil)
-            deletePlacementsAtCell(col: control.cropX, row: control.cropY, zIndex: nil)
+            let cellSize = currentKittyCellSize()
+            selectedImageIds = imageIdsAtCell(col: control.cropX, row: control.cropY, zIndex: nil, cellSize: cellSize)
+            deletePlacementsAtCell(col: control.cropX, row: control.cropY, zIndex: nil, cellSize: cellSize)
         case "q":
             guard control.cropX > 0, control.cropY > 0 else { return }
-            selectedImageIds = imageIdsAtCell(col: control.cropX, row: control.cropY, zIndex: control.zIndex)
-            deletePlacementsAtCell(col: control.cropX, row: control.cropY, zIndex: control.zIndex)
+            let cellSize = currentKittyCellSize()
+            selectedImageIds = imageIdsAtCell(col: control.cropX, row: control.cropY, zIndex: control.zIndex, cellSize: cellSize)
+            deletePlacementsAtCell(col: control.cropX, row: control.cropY, zIndex: control.zIndex, cellSize: cellSize)
         case "x":
             guard control.cropX > 0 else { return }
-            selectedImageIds = imageIdsForPlacements { !$0.isVirtual && recordIntersectsColumn($0, col: control.cropX - 1) }
-            deletePlacementsInColumn(control.cropX)
+            let cellSize = currentKittyCellSize()
+            let store = kittyGraphicsStore
+            selectedImageIds = imageIdsForPlacements {
+                !$0.isVirtual && recordIntersectsColumn($0, col: control.cropX - 1, in: store, cellSize: cellSize)
+            }
+            deletePlacementsInColumn(control.cropX, cellSize: cellSize)
         case "y":
             guard control.cropY > 0 else { return }
             let rowAdd = (control.cropY - 1).addingReportingOverflow(buffer.yBase)
             guard !rowAdd.overflow else { return }
             let row = rowAdd.partialValue
-            selectedImageIds = imageIdsForPlacements { !$0.isVirtual && recordIntersectsRow($0, row: row) }
-            deletePlacementsInRow(control.cropY)
+            let cellSize = currentKittyCellSize()
+            let store = kittyGraphicsStore
+            selectedImageIds = imageIdsForPlacements {
+                !$0.isVirtual && recordIntersectsRow($0, row: row, in: store, cellSize: cellSize)
+            }
+            deletePlacementsInRow(control.cropY, cellSize: cellSize)
         case "z":
             selectedImageIds = imageIdsForPlacements { !$0.isVirtual && $0.zIndex == control.zIndex }
             deletePlacementsWithZIndex(control.zIndex)
@@ -1243,7 +1461,100 @@ extension Terminal {
             maxPixelBytes: maxPixelBytes)
     }
 
-    private func decodePngToRgba(_ data: Data) -> (bytes: [UInt8], width: Int, height: Int)? {
+    #if canImport(ImageIO) && canImport(CoreGraphics)
+    private static let kittyIndexedPaletteIndices = Data(0...255)
+
+    private static func decodeIndexedCGImageToRgba(
+        _ image: CGImage,
+        width: Int,
+        height: Int
+    ) -> [UInt8]? {
+        #if canImport(Accelerate)
+        guard let colorSpace = image.colorSpace,
+              colorSpace.model == .indexed,
+              image.bitsPerComponent == 8,
+              image.bitsPerPixel == 8,
+              image.alphaInfo == .none,
+              !image.bitmapInfo.contains(.floatComponents),
+              image.decode == nil,
+              !image.isMask else {
+            return nil
+        }
+        let srcBytesPerRow = image.bytesPerRow
+        guard srcBytesPerRow >= width,
+              let rawData = image.dataProvider?.data else {
+            return nil
+        }
+        let requiredBytes = (height - 1) * srcBytesPerRow + width
+        guard CFDataGetLength(rawData) >= requiredBytes,
+              let srcBase = CFDataGetBytePtr(rawData) else {
+            return nil
+        }
+        // Convert the 256-entry palette once through Core Graphics so sRGB,
+        // gAMA, cHRM, ICC profiles, and out-of-range index clamping match
+        // CGContext.draw bit-for-bit without per-pixel ColorSync overhead.
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue |
+            CGImageAlphaInfo.premultipliedLast.rawValue
+        var lut = [Pixel_F](repeating: 0, count: 256)
+        guard let paletteProvider = CGDataProvider(data: kittyIndexedPaletteIndices as CFData),
+              let paletteImage = CGImage(
+                  width: 256,
+                  height: 1,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 8,
+                  bytesPerRow: 256,
+                  space: colorSpace,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                  provider: paletteProvider,
+                  decode: nil,
+                  shouldInterpolate: false,
+                  intent: image.renderingIntent),
+              let paletteContext = CGContext(
+                  data: &lut,
+                  width: 256,
+                  height: 1,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 256 * 4,
+                  space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: bitmapInfo) else {
+            return nil
+        }
+        paletteContext.interpolationQuality = .none
+        paletteContext.draw(paletteImage, in: CGRect(x: 0, y: 0, width: 256, height: 1))
+
+        let dstBytesPerRow = width * 4
+        var output = [UInt8](repeating: 0, count: height * dstBytesPerRow)
+        let error: vImage_Error = output.withUnsafeMutableBytes { dstRaw in
+            guard let dstBase = dstRaw.baseAddress else {
+                return kvImageNullPointerArgument
+            }
+            var srcBuf = vImage_Buffer(
+                data: UnsafeMutableRawPointer(mutating: srcBase),
+                height: vImagePixelCount(height),
+                width: vImagePixelCount(width),
+                rowBytes: srcBytesPerRow)
+            var dstBuf = vImage_Buffer(
+                data: dstBase,
+                height: vImagePixelCount(height),
+                width: vImagePixelCount(width),
+                rowBytes: dstBytesPerRow)
+            return vImageLookupTable_Planar8toPlanarF(
+                &srcBuf,
+                &dstBuf,
+                &lut,
+                vImage_Flags(kvImageDoNotTile))
+        }
+        guard error == kvImageNoError else {
+            return nil
+        }
+        return output
+        #else
+        return nil
+        #endif
+    }
+    #endif
+
+    func decodePngToRgba(_ data: Data) -> (bytes: [UInt8], width: Int, height: Int)? {
         #if canImport(ImageIO) && canImport(CoreGraphics)
         if data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]), !validateKittyPNGHeader(data) {
             return nil
@@ -1258,6 +1569,9 @@ extension Terminal {
         let height = image.height
         guard width == dimensions.width, height == dimensions.height else {
             return nil
+        }
+        if let indexedOutput = Self.decodeIndexedCGImageToRgba(image, width: width, height: height) {
+            return (indexedOutput, width, height)
         }
         let bytesPerPixel = 4
         let bytesPerRow = width * bytesPerPixel
@@ -1276,17 +1590,44 @@ extension Terminal {
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         // Core Graphics renders into premultiplied RGBA. The terminal core and
         // both renderers use canonical straight-alpha RGBA.
-        for index in stride(from: 0, to: output.count, by: 4) {
-            let alpha = Int(output[index + 3])
-            if alpha == 0 {
-                output[index] = 0
-                output[index + 1] = 0
-                output[index + 2] = 0
-            } else if alpha < 255 {
-                for component in index..<(index + 3) {
-                    output[component] = UInt8(min(255, (Int(output[component]) * 255 + alpha / 2) / alpha))
+        let needsUnpremultiply: Bool
+        switch image.alphaInfo {
+        case .none, .noneSkipLast, .noneSkipFirst:
+            needsUnpremultiply = false
+        default:
+            needsUnpremultiply = true
+        }
+        if needsUnpremultiply {
+            #if canImport(Accelerate)
+            output.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else {
+                    return
+                }
+                var buf = vImage_Buffer(
+                    data: base,
+                    height: vImagePixelCount(height),
+                    width: vImagePixelCount(width),
+                    rowBytes: bytesPerRow)
+                let error = vImageUnpremultiplyData_RGBA8888(
+                    &buf,
+                    &buf,
+                    vImage_Flags(kvImageDoNotTile))
+                precondition(error == kvImageNoError, "vImageUnpremultiplyData_RGBA8888 failed: \(error)")
+            }
+            #else
+            for index in stride(from: 0, to: output.count, by: 4) {
+                let alpha = Int(output[index + 3])
+                if alpha == 0 {
+                    output[index] = 0
+                    output[index + 1] = 0
+                    output[index + 2] = 0
+                } else if alpha < 255 {
+                    for component in index..<(index + 3) {
+                        output[component] = UInt8(min(255, (Int(output[component]) * 255 + alpha / 2) / alpha))
+                    }
                 }
             }
+            #endif
         }
         return (output, width, height)
         #elseif canImport(PNG)
@@ -1502,45 +1843,34 @@ extension Terminal {
     }
     #endif
 
+    #if !os(Windows) && !os(WASI)
+    // kitten icat omits the trailing Base64 padding on local names.
+    private func decodeKittyLocalName(_ payload: [UInt8]) -> String? {
+        guard payload.count <= Self.kittyBase64ByteLimit(forRawBytes: Int(PATH_MAX) - 1) else { return nil }
+        var encoded = payload
+        let remainder = encoded.count % 4
+        if remainder != 0 {
+            guard remainder != 1, !encoded.contains(UInt8(ascii: "=")) else { return nil }
+            encoded += repeatElement(UInt8(ascii: "="), count: 4 - remainder)
+        }
+        guard let bytes = decodeKittyBase64Payload(encoded), !bytes.isEmpty,
+              !bytes.contains(0) else { return nil }
+        return String(data: bytes, encoding: .utf8)
+    }
+    #endif
+
     private func loadKittyFilePayload(control: KittyGraphicsControl, base64Payload: [UInt8], temporary: Bool) -> (payload: KittyGraphicsPayload?, errorMessage: String?) {
         #if os(Windows) || os(WASI)
         return (nil, "ENOTSUP: unsupported transmission")
         #else
-        guard let pathData = decodeKittyBase64Payload(base64Payload), !pathData.isEmpty else {
-            return (nil, "EINVAL: bad payload")
-        }
-        guard !pathData.contains(0) else {
-            return (nil, "EINVAL: bad path")
-        }
-        guard let path = String(data: pathData, encoding: .utf8),
-              let resolved = resolveKittyRealPath(path) else {
-            return (nil, "EINVAL: bad path")
-        }
-        guard isKittySafePath(resolved) else {
-            return (nil, "EINVAL: bad path")
-        }
-        if temporary {
-            guard isKittyTrustedTemporaryPath(resolved),
-                  URL(fileURLWithPath: resolved).lastPathComponent.hasPrefix("tty-graphics-protocol") else {
-                return (nil, "EINVAL: temporary file not in temp dir")
-            }
-        }
-
-        guard let data = readKittyFileData(path: resolved,
+        guard let path = decodeKittyLocalName(base64Payload),
+              let resolved = resolveKittyRealPath(path), isKittySafePath(resolved),
+              let data = readKittyFileData(path: resolved, temporary: temporary,
                                            offset: control.dataOffset,
-                                           size: control.dataSize,
-                                           deleteAfterRead: temporary) else {
+                                           size: kittyLocalReadSize(control, name: path)) else {
             return (nil, "EINVAL: bad payload")
         }
-
-        guard let rawData = decompressKittyData(data, control: control),
-              rawData.count <= kittyMaxImageBytesLimit else {
-            return (nil, "EINVAL: bad payload")
-        }
-        guard let payload = decodeKittyPayloadData(control: control, rawData: rawData) else {
-            return (nil, "EINVAL: bad payload")
-        }
-        return (payload, nil)
+        return decodeKittyLocalData(data, control: control)
         #endif
     }
 
@@ -1548,38 +1878,49 @@ extension Terminal {
         #if os(Windows) || os(WASI) || os(Android)
         return (nil, "ENOTSUP: unsupported transmission")
         #else
-        guard let pathData = decodeKittyBase64Payload(base64Payload), !pathData.isEmpty else {
-            return (nil, "EINVAL: bad payload")
-        }
-        guard !pathData.contains(0) else {
-            return (nil, "EINVAL: bad payload")
-        }
-        guard let name = String(data: pathData, encoding: .utf8),
+        guard let name = decodeKittyLocalName(base64Payload),
               Terminal.isPlausibleSharedMemoryName(name) else {
             return (nil, "EINVAL: bad payload")
         }
-
         let decodedSize = kittyExpectedDataSize(control: control)
         if control.format != 100, decodedSize == nil {
             return (nil, "EINVAL: bad payload")
         }
-        let storedSize = control.compression == nil ? decodedSize : nil
-
-        guard let data = readKittySharedMemory(name: name,
-                                               expectedSize: storedSize,
+        let fd = name.withCString { swiftShmOpen($0, O_RDONLY, 0) }
+        guard fd >= 0 else { return (nil, "EINVAL: bad payload") }
+        defer { close(fd) }
+        guard let data = readKittySharedMemory(fd: fd,
+                                               expectedSize: control.compression == nil ? decodedSize : nil,
                                                offset: control.dataOffset,
-                                               size: control.dataSize) else {
+                                               size: kittyLocalReadSize(control, name: name)) else {
             return (nil, "EINVAL: bad payload")
         }
+        let result = decodeKittyLocalData(data, control: control)
+        if result.payload != nil {
+            _ = name.withCString { shm_unlink($0) }
+        }
+        return result
+        #endif
+    }
+
+    private func kittyLocalReadSize(_ control: KittyGraphicsControl, name: String) -> Int {
+        // The kitten icat 0.45 support probe puts the byte count of the
+        // name in S, although the source contains only one RGB pixel.
+        if control.action == "q", control.transmission == "t" || control.transmission == "s",
+           control.format == 24, control.width == 1, control.height == 1,
+           control.compression == nil, control.dataOffset == 0,
+           control.dataSize == name.utf8.count, control.dataSize > 3 {
+            return 3
+        }
+        return control.dataSize
+    }
+
+    private func decodeKittyLocalData(_ data: Data, control: KittyGraphicsControl) -> (payload: KittyGraphicsPayload?, errorMessage: String?) {
         guard let rawData = decompressKittyData(data, control: control),
-              rawData.count <= kittyMaxImageBytesLimit else {
-            return (nil, "EINVAL: bad payload")
-        }
-        guard let payload = decodeKittyPayloadData(control: control, rawData: rawData) else {
+              let payload = decodeKittyPayloadData(control: control, rawData: rawData) else {
             return (nil, "EINVAL: bad payload")
         }
         return (payload, nil)
-        #endif
     }
 
     private func kittyExpectedDataSize(control: KittyGraphicsControl) -> Int? {
@@ -1601,24 +1942,12 @@ extension Terminal {
         }
     }
 
-    #if os(Windows) || os(WASI)
+    #if !os(Windows) && !os(WASI)
     private func resolveKittyRealPath(_ path: String) -> String? {
-        nil
+        guard let resolved = path.withCString({ realpath($0, nil) }) else { return nil }
+        defer { free(resolved) }
+        return String(validatingCString: resolved)
     }
-    #else
-    private func resolveKittyRealPath(_ path: String) -> String? {
-        return path.withCString { cstr -> String? in
-            var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
-            guard realpath(cstr, &buffer) != nil else {
-                return nil
-            }
-            let end = buffer.firstIndex(of: 0) ?? buffer.endIndex
-            return String(
-                decoding: buffer[..<end].map { UInt8(bitPattern: $0) },
-                as: UTF8.self)
-        }
-    }
-    #endif
 
     private func isKittySafePath(_ path: String) -> Bool {
         if path.hasPrefix("/proc/") || path.hasPrefix("/sys/") {
@@ -1630,169 +1959,149 @@ extension Terminal {
         return true
     }
 
-    private func isKittyTrustedTemporaryPath(_ path: String) -> Bool {
-        #if os(Windows) || os(WASI)
-        return false
-        #else
+    // Start at the trusted directory. Do not follow a symlink if a path
+    // component changes after realpath. Keep the parent open for unlinkat.
+    private func openKittyTemporaryParent(_ path: String) -> (fd: Int32, name: String)? {
         guard let configured = options.kittyGraphics.trustedTemporaryDirectory,
-              configured.isFileURL else {
-            return false
+              configured.isFileURL, !configured.path.isEmpty,
+              let root = resolveKittyRealPath(configured.path) else { return nil }
+        let prefix = root == "/" ? root : root + "/"
+        guard path.utf8.starts(with: prefix.utf8) else { return nil }
+        // Clients such as tg put the marker in a subdirectory. A marker in
+        // the trusted root must not authorize removal of all files below it.
+        let relativePath = String(decoding: path.utf8.dropFirst(prefix.utf8.count), as: UTF8.self)
+        guard relativePath.contains("tty-graphics-protocol") else { return nil }
+        let components = relativePath.utf8.split(separator: UInt8(ascii: "/"))
+        guard let last = components.last else { return nil }
+        let name = String(decoding: last, as: UTF8.self)
+
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        var parent = open(root, flags)
+        guard parent >= 0 else { return nil }
+        for component in components.dropLast() {
+            let next = openat(parent, String(decoding: component, as: UTF8.self), flags)
+            close(parent)
+            guard next >= 0 else { return nil }
+            parent = next
         }
-        let directory = configured.standardizedFileURL.path
-        guard !directory.isEmpty,
-              let resolvedDirectory = resolveKittyRealPath(directory),
-              !resolvedDirectory.isEmpty else {
-            return false
-        }
-        var st = stat()
-        guard resolvedDirectory.withCString({ stat($0, &st) }) == 0,
-              (st.st_mode & S_IFMT) == S_IFDIR else {
-            return false
-        }
-        let prefix = resolvedDirectory.hasSuffix("/") ? resolvedDirectory : resolvedDirectory + "/"
-        return path.hasPrefix(prefix)
-        #endif
+        return (parent, name)
     }
 
-    #if !os(Windows) && !os(WASI)
-    private func readKittyFileData(path: String, offset: Int, size: Int, deleteAfterRead: Bool) -> Data? {
-        guard offset >= 0, size >= 0 else {
-            return nil
+    private func readKittyFileData(path: String, temporary: Bool, offset: Int, size: Int) -> Data? {
+        let parent: Int32
+        let name: String
+        if temporary {
+            guard let entry = openKittyTemporaryParent(path) else { return nil }
+            (parent, name) = entry
+        } else {
+            (parent, name) = (AT_FDCWD, path)
         }
-        let fd = path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
-        guard fd >= 0 else {
-            return nil
-        }
-        var shouldUnlink = false
-        defer {
-            close(fd)
-            if shouldUnlink {
-                _ = path.withCString { unlink($0) }
-            }
-        }
+        defer { if temporary { close(parent) } }
+
+        var entry = stat()
+        guard fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == 0,
+              entry.st_mode & S_IFMT == S_IFREG else { return nil }
+        let fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
 
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
-        shouldUnlink = deleteAfterRead
-        let fileSize = Int64(st.st_size)
-        let maxImageBytes = kittyMaxImageBytesLimit
-        guard fileSize >= 0,
-              fileSize <= Int64(maxImageBytes),
-              Int64(offset) <= fileSize else { return nil }
-        if size > 0, Int64(size) > fileSize - Int64(offset) { return nil }
-
-        if offset > 0 {
-            let seekResult = lseek(fd, off_t(offset), SEEK_SET)
-            guard seekResult >= 0 else {
-                return nil
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG,
+              st.st_dev == entry.st_dev, st.st_ino == entry.st_ino else { return nil }
+        defer {
+            // Leave a replacement file alone if the name changed during the read.
+            if temporary, fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == 0,
+               entry.st_dev == st.st_dev, entry.st_ino == st.st_ino {
+                _ = unlinkat(parent, name, 0)
             }
         }
 
-        let maxRead = size > 0 ? min(size, maxImageBytes) : maxImageBytes
-        let remaining = min(Int64(maxRead), fileSize - Int64(offset))
-        if remaining <= 0 {
-            return Data()
-        }
+        guard let length = Int(exactly: st.st_size), offset < length else { return nil }
+        let available = length - offset
+        let count = size > 0 ? size : available
+        guard count <= available, count <= kittyMaxImageBytesLimit else { return nil }
+        return readKittyBytes(fd: fd, offset: offset, count: count)
+    }
 
-        var data = Data()
-        data.reserveCapacity(Int(remaining))
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        var bytesLeft = remaining
-
-        while bytesLeft > 0 {
-            let chunkSize = min(buffer.count, Int(bytesLeft))
-            let readCount = buffer.withUnsafeMutableBytes { ptr -> Int in
-                guard let base = ptr.baseAddress else {
-                    return -1
-                }
-                return read(fd, base, chunkSize)
+    private func readKittyBytes(fd: Int32, offset: Int, count: Int) -> Data? {
+        var data = Data(count: count)
+        let complete = data.withUnsafeMutableBytes { buffer -> Bool in
+            guard let base = buffer.baseAddress else { return false }
+            var done = 0
+            while done < count {
+                let n = pread(fd, base.advanced(by: done), count - done, off_t(offset + done))
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { return false }
+                done += n
             }
-            if readCount < 0 {
-                return nil
-            }
-            if readCount == 0 {
-                break
-            }
-            data.append(buffer, count: readCount)
-            bytesLeft -= Int64(readCount)
+            return true
         }
-        return data
+        return complete ? data : nil
     }
     #endif
 
     #if !os(Windows) && !os(WASI) && !os(Android)
-    /// A POSIX shared memory name: one leading slash, no other slash, and
-    /// within the platform's length limit (the checks Ghostty makes). The
-    /// name comes from terminal output and the object is unlinked once
-    /// opened, so anything else is refused before it is opened.
+    /// Terminal output can request removal of an object. Check its name
+    /// before opening it, including the forms that Darwin accepts without a slash.
     static func isPlausibleSharedMemoryName(_ name: String) -> Bool {
         #if canImport(Darwin)
-        let maxLength = 31   // PSHMNAMLEN, counting the slash
+        let maxLength = 31   // PSHMNAMLEN
         #else
-        let maxLength = 256  // the slash, then NAME_MAX
+        let maxLength = name.hasPrefix("/") ? 256 : 255
         #endif
-        let bytes = Array(name.utf8)
-        guard bytes.count >= 2, bytes.count <= maxLength, bytes[0] == UInt8(ascii: "/") else {
-            return false
+        guard !name.isEmpty, name.utf8.count <= maxLength, !name.utf8.contains(0) else { return false }
+        let hasSlash = name.hasPrefix("/")
+        let body = name.dropFirst(hasSlash ? 1 : 0)
+        let lower = body.lowercased()
+        guard !body.isEmpty, !lower.hasPrefix("apple."), !lower.hasPrefix("com.apple.") else { return false }
+
+        if hasSlash {
+            return !body.utf8.contains(UInt8(ascii: "/"))
         }
-        return !bytes.dropFirst().contains(UInt8(ascii: "/"))
+        if body.hasPrefix("icat-") {
+            let suffix = body.dropFirst(5)
+            return !suffix.isEmpty && suffix.allSatisfy {
+                $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_")
+            }
+        }
+        #if canImport(Darwin)
+        // App groups use group.identifier or TEAMID.identifier and one object name.
+        let parts = body.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[1].isEmpty,
+              let dot = parts[0].firstIndex(of: ".") else { return false }
+        let prefix = parts[0][..<dot]
+        let identifier = parts[0][parts[0].index(after: dot)...]
+        guard !prefix.isEmpty, !identifier.isEmpty, identifier.allSatisfy({
+            $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-")
+        }) else { return false }
+        return prefix == "group" || prefix.allSatisfy { $0.isASCII && ($0.isUppercase || $0.isNumber) }
+        #else
+        return false
+        #endif
     }
 
-    private func readKittySharedMemory(name: String, expectedSize: Int?, offset: Int, size: Int) -> Data? {
-        guard offset >= 0, size >= 0 else {
-            return nil
-        }
-        var fd: Int32 = -1
-        let openResult = name.withCString { swiftShmOpen($0, O_RDONLY, 0) }
-        fd = openResult
-        guard fd >= 0 else {
-            return nil
-        }
-        defer {
-            close(fd)
-            _ = name.withCString { shm_unlink($0) }
-        }
-
+    private func readKittySharedMemory(fd: Int32, expectedSize: Int?, offset: Int, size: Int) -> Data? {
         var st = stat()
-        guard fstat(fd, &st) == 0 else {
-            return nil
-        }
-        let statSize = Int(st.st_size)
-        guard statSize > 0 else {
-            return nil
-        }
-        if statSize > kittyMaxImageBytesLimit {
-            return nil
-        }
-        if let expectedSize, statSize < expectedSize {
-            return nil
-        }
-        // S= counts from O= and is clamped to the object, as kitty does;
-        // without it, the image's own size counts from O=, or the rest of
-        // the object when the size is not known up front.
-        let start = offset
-        let end: Int
-        if size > 0 {
-            end = min(offset + size, statSize)
-        } else if let expectedSize {
-            end = offset + expectedSize
-        } else {
-            end = statSize
-        }
-        guard start < end, end <= statSize else {
-            return nil
-        }
+        guard fstat(fd, &st) == 0, st.st_uid == geteuid(),
+              let length = Int(exactly: st.st_size), offset < length else { return nil }
+        // The OS can round the object up to a page. Limit the bytes we copy,
+        // and count from O even when the raw pixel dimensions supply the size.
+        let available = length - offset
+        let count = size > 0 ? min(size, available) : (expectedSize ?? available)
+        guard count <= available, count <= kittyMaxImageBytesLimit else { return nil }
 
-        guard let map = mmap(nil, statSize, PROT_READ, MAP_SHARED, fd, 0),
-              map != MAP_FAILED else {
-            return nil
-        }
-        defer {
-            munmap(map, statSize)
-        }
-
-        let startPtr = map.advanced(by: start)
-        return Data(bytes: startPtr, count: end - start)
+        #if os(Linux)
+        // A concurrent truncate can cause SIGBUS with a file-backed mapping.
+        return readKittyBytes(fd: fd, offset: offset, count: count)
+        #else
+        // Darwin shared memory requires mmap. Map only the requested pages.
+        let pageOffset = offset % Int(getpagesize())
+        let mapSize = pageOffset + count
+        guard let map = mmap(nil, mapSize, PROT_READ, MAP_SHARED, fd, off_t(offset - pageOffset)),
+              map != MAP_FAILED else { return nil }
+        defer { munmap(map, mapSize) }
+        return Data(bytes: map.advanced(by: pageOffset), count: count)
+        #endif
     }
     #endif
 
@@ -1841,44 +2150,29 @@ extension Terminal {
             return false
         }
 
-        let cellSize = tdel?.cellSizeInPixels(source: self)
-        let pixelOffsetX = cellSize.map { min(max(0, control.pixelOffsetX), max(0, $0.width - 1)) } ?? 0
-        let pixelOffsetY = cellSize.map { min(max(0, control.pixelOffsetY), max(0, $0.height - 1)) } ?? 0
-        let grid: (cols: Int, rows: Int)
-        if control.columns > 0 && control.rows > 0 {
-            grid = (control.columns, control.rows)
-        } else if let cellSize, cellSize.width > 0, cellSize.height > 0 {
-            if control.columns > 0 {
-                let widthPixels = max(1.0, Double(control.columns) * Double(cellSize.width) - Double(pixelOffsetX))
-                let heightPixels = max(1.0, (widthPixels * Double(sourceHeight) / Double(sourceWidth)).rounded(.up))
-                let derivedRows = ceil((heightPixels + Double(pixelOffsetY)) / Double(cellSize.height))
-                guard derivedRows.isFinite, derivedRows <= Double(maxCells) else {
-                    sendKittyError(control: control, message: "EINVAL: placement dimensions too large")
-                    return false
-                }
-                grid = (control.columns, max(1, Int(derivedRows)))
-            } else if control.rows > 0 {
-                let heightPixels = max(1.0, Double(control.rows) * Double(cellSize.height) - Double(pixelOffsetY))
-                let widthPixels = max(1.0, (heightPixels * Double(sourceWidth) / Double(sourceHeight)).rounded(.up))
-                let derivedCols = ceil((widthPixels + Double(pixelOffsetX)) / Double(cellSize.width))
-                guard derivedCols.isFinite, derivedCols <= Double(maxCells) else {
-                    sendKittyError(control: control, message: "EINVAL: placement dimensions too large")
-                    return false
-                }
-                grid = (max(1, Int(derivedCols)), control.rows)
-            } else {
-                let derivedCols = ceil((Double(sourceWidth) + Double(pixelOffsetX)) / Double(cellSize.width))
-                let derivedRows = ceil((Double(sourceHeight) + Double(pixelOffsetY)) / Double(cellSize.height))
-                guard derivedCols.isFinite, derivedRows.isFinite,
-                      derivedCols <= Double(maxCells), derivedRows <= Double(maxCells) else {
-                    sendKittyError(control: control, message: "EINVAL: placement dimensions too large")
-                    return false
-                }
-                grid = (max(1, Int(derivedCols)), max(1, Int(derivedRows)))
-            }
-        } else {
-            grid = (max(1, control.columns), max(1, control.rows))
+        let cellSize = currentKittyCellSize()
+        let rawOffsetX = max(0, control.pixelOffsetX)
+        let rawOffsetY = max(0, control.pixelOffsetY)
+        let metrics = kittyPlacementMetrics(
+            requestedCols: control.columns,
+            requestedRows: control.rows,
+            unclippedRows: 0,
+            clippedTopRows: 0,
+            unclippedOffsetY: 0,
+            unclippedSourceWidth: 0,
+            unclippedSourceHeight: 0,
+            rawOffsetX: rawOffsetX,
+            rawOffsetY: rawOffsetY,
+            fallbackCols: max(1, control.columns),
+            fallbackRows: max(1, control.rows),
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight,
+            cellSize: cellSize)
+        guard metrics.cols <= maxCells, metrics.rows <= maxCells else {
+            sendKittyError(control: control, message: "EINVAL: placement dimensions too large")
+            return false
         }
+        let grid = (cols: metrics.cols, rows: metrics.rows)
 
         if let placementId = control.placementId {
             removeKittyPlacement(imageId: imageId, placementId: placementId)
@@ -1894,8 +2188,8 @@ extension Terminal {
             parentPlacementIsAnonymous: origin.parentPlacementIsAnonymous,
             parentOffsetH: control.offsetH,
             parentOffsetV: control.offsetV,
-            pixelOffsetX: pixelOffsetX,
-            pixelOffsetY: pixelOffsetY,
+            pixelOffsetX: rawOffsetX,
+            pixelOffsetY: rawOffsetY,
             col: placementCol,
             row: placementRow,
             cols: grid.cols,
@@ -1906,7 +2200,9 @@ extension Terminal {
             sourceX: sourceX,
             sourceY: sourceY,
             sourceWidth: sourceWidth,
-            sourceHeight: sourceHeight)
+            sourceHeight: sourceHeight,
+            requestedCols: control.columns,
+            requestedRows: control.rows)
 
         if let animation = kittyGraphicsState.imagesById[imageId]?.animation,
            animation.playbackState != .stopped {
@@ -2079,6 +2375,238 @@ extension Terminal {
         return base
     }
 
+    private struct KittyPlacementMetrics {
+        let cols: Int
+        let rows: Int
+        let offsetX: Int
+        let offsetY: Int
+        let displayedWidth: Int
+        let displayedHeight: Int
+        let snapshotPixelWidth: Int
+        let snapshotPixelHeight: Int
+    }
+
+    private func currentKittyCellSize() -> (width: Int, height: Int)? {
+        if hasExplicitPixelGeometry, let pixelGeometry,
+           pixelGeometry.cellWidth > 0, pixelGeometry.cellHeight > 0 {
+            return (pixelGeometry.cellWidth, pixelGeometry.cellHeight)
+        }
+        if let cellSize = tdel?.cellSizeInPixels(source: self),
+           cellSize.width > 0, cellSize.height > 0 {
+            return (cellSize.width, cellSize.height)
+        }
+        if let pixelGeometry, pixelGeometry.cellWidth > 0, pixelGeometry.cellHeight > 0 {
+            return (pixelGeometry.cellWidth, pixelGeometry.cellHeight)
+        }
+        return nil
+    }
+
+    private func saturatingMultiply(_ a: Int, _ b: Int) -> Int {
+        let (product, overflow) = a.multipliedReportingOverflow(by: b)
+        if overflow {
+            return (a < 0) == (b < 0) ? Int.max : Int.min
+        }
+        return product
+    }
+
+    private func kittyImageDimensions(
+        imageId: UInt32,
+        in store: KittyGraphicsScreenState
+    ) -> (width: Int, height: Int)? {
+        guard let image = store.imagesById[imageId] else { return nil }
+        switch image.payload {
+        case .rgba(_, let width, let height):
+            return (width, height)
+        }
+    }
+
+    private func resolvedSourceRect(
+        for record: KittyPlacementRecord,
+        imageSize: (width: Int, height: Int)?
+    ) -> (x: Int, y: Int, width: Int, height: Int)? {
+        if let imageSize {
+            let sourceX = max(0, min(record.sourceX, imageSize.width))
+            let sourceY = max(0, min(record.sourceY, imageSize.height))
+            let availableWidth = imageSize.width - sourceX
+            let availableHeight = imageSize.height - sourceY
+            let sourceWidth = max(0, min(record.sourceWidth > 0 ? record.sourceWidth : availableWidth, availableWidth))
+            let sourceHeight = max(0, min(record.sourceHeight > 0 ? record.sourceHeight : availableHeight, availableHeight))
+            guard sourceWidth > 0, sourceHeight > 0 else { return nil }
+            return (sourceX, sourceY, sourceWidth, sourceHeight)
+        }
+        guard record.sourceWidth > 0, record.sourceHeight > 0 else { return nil }
+        return (max(0, record.sourceX), max(0, record.sourceY), record.sourceWidth, record.sourceHeight)
+    }
+
+    private func kittyPlacementMetrics(
+        requestedCols: Int,
+        requestedRows: Int,
+        unclippedRows: Int,
+        clippedTopRows: Int,
+        unclippedOffsetY: Int,
+        unclippedSourceWidth: Int,
+        unclippedSourceHeight: Int,
+        rawOffsetX: Int,
+        rawOffsetY: Int,
+        fallbackCols: Int,
+        fallbackRows: Int,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        cellSize: (width: Int, height: Int)?
+    ) -> KittyPlacementMetrics {
+        guard let cellSize, cellSize.width > 0, cellSize.height > 0 else {
+            return KittyPlacementMetrics(
+                cols: max(1, requestedCols > 0 ? requestedCols : fallbackCols),
+                rows: max(1, requestedRows > 0 ? requestedRows : fallbackRows),
+                offsetX: 0,
+                offsetY: 0,
+                displayedWidth: 0,
+                displayedHeight: 0,
+                snapshotPixelWidth: 0,
+                snapshotPixelHeight: 0)
+        }
+        let cellW = cellSize.width
+        let cellH = cellSize.height
+        let srcW = max(1, sourceWidth)
+        let srcH = max(1, sourceHeight)
+        let offsetX = min(max(0, rawOffsetX), max(0, cellW - 1))
+        let offsetY = min(max(0, rawOffsetY), max(0, cellH - 1))
+
+        if requestedCols > 0 && requestedRows > 0 {
+            let w = max(1, saturatingMultiply(requestedCols, cellW) - offsetX)
+            let h = max(1, saturatingMultiply(requestedRows, cellH) - offsetY)
+            return KittyPlacementMetrics(
+                cols: requestedCols,
+                rows: requestedRows,
+                offsetX: offsetX,
+                offsetY: offsetY,
+                displayedWidth: w,
+                displayedHeight: h,
+                snapshotPixelWidth: 0,
+                snapshotPixelHeight: 0)
+        }
+        if requestedCols > 0 {
+            let w = max(1, saturatingMultiply(requestedCols, cellW) - offsetX)
+            let h: Int
+            let effectiveOffsetY: Int
+            if clippedTopRows > 0 && unclippedSourceWidth > 0 && unclippedSourceHeight > 0 {
+                let fullHDouble = (Double(w) * Double(unclippedSourceHeight) / Double(unclippedSourceWidth)).rounded(.up)
+                let fullH = (fullHDouble.isFinite && fullHDouble >= 1) ? Int(clamping: Int64(fullHDouble)) : 1
+                let origOffsetY = min(max(0, unclippedOffsetY), max(0, cellH - 1))
+                let clippedPx = max(0, saturatingMultiply(clippedTopRows, cellH) - origOffsetY)
+                h = max(1, fullH - clippedPx)
+                effectiveOffsetY = 0
+            } else {
+                let hDouble = (Double(w) * Double(srcH) / Double(srcW)).rounded(.up)
+                h = (hDouble.isFinite && hDouble >= 1) ? Int(clamping: Int64(hDouble)) : 1
+                effectiveOffsetY = offsetY
+            }
+            let derivedRows = ceil((Double(h) + Double(effectiveOffsetY)) / Double(cellH))
+            let rows = (derivedRows.isFinite && derivedRows >= 1)
+                ? Int(clamping: Int64(derivedRows))
+                : max(1, fallbackRows)
+            return KittyPlacementMetrics(
+                cols: requestedCols,
+                rows: rows,
+                offsetX: offsetX,
+                offsetY: offsetY,
+                displayedWidth: w,
+                displayedHeight: h,
+                snapshotPixelWidth: 0,
+                snapshotPixelHeight: h)
+        }
+        if requestedRows > 0 {
+            let h = max(1, saturatingMultiply(requestedRows, cellH) - offsetY)
+            let w: Int
+            if unclippedRows > 0 && unclippedSourceWidth > 0 && unclippedSourceHeight > 0 {
+                let origOffsetY = min(max(0, unclippedOffsetY), max(0, cellH - 1))
+                let unclippedH = max(1, saturatingMultiply(unclippedRows, cellH) - origOffsetY)
+                let wDouble = (Double(unclippedH) * Double(unclippedSourceWidth) / Double(unclippedSourceHeight)).rounded(.up)
+                w = (wDouble.isFinite && wDouble >= 1) ? Int(clamping: Int64(wDouble)) : 1
+            } else {
+                let wDouble = (Double(h) * Double(srcW) / Double(srcH)).rounded(.up)
+                w = (wDouble.isFinite && wDouble >= 1) ? Int(clamping: Int64(wDouble)) : 1
+            }
+            let derivedCols = ceil((Double(w) + Double(offsetX)) / Double(cellW))
+            let cols = (derivedCols.isFinite && derivedCols >= 1)
+                ? Int(clamping: Int64(derivedCols))
+                : max(1, fallbackCols)
+            return KittyPlacementMetrics(
+                cols: cols,
+                rows: requestedRows,
+                offsetX: offsetX,
+                offsetY: offsetY,
+                displayedWidth: w,
+                displayedHeight: h,
+                snapshotPixelWidth: w,
+                snapshotPixelHeight: 0)
+        }
+        let w = srcW
+        let h = srcH
+        let derivedCols = ceil((Double(w) + Double(offsetX)) / Double(cellW))
+        let derivedRows = ceil((Double(h) + Double(offsetY)) / Double(cellH))
+        let cols = (derivedCols.isFinite && derivedCols >= 1)
+            ? Int(clamping: Int64(derivedCols))
+            : max(1, fallbackCols)
+        let rows = (derivedRows.isFinite && derivedRows >= 1)
+            ? Int(clamping: Int64(derivedRows))
+            : max(1, fallbackRows)
+        return KittyPlacementMetrics(
+            cols: cols,
+            rows: rows,
+            offsetX: offsetX,
+            offsetY: offsetY,
+            displayedWidth: w,
+            displayedHeight: h,
+            snapshotPixelWidth: w,
+            snapshotPixelHeight: h)
+    }
+
+    private func kittyPlacementMetrics(
+        for record: KittyPlacementRecord,
+        in store: KittyGraphicsScreenState,
+        cellSize: (width: Int, height: Int)?
+    ) -> KittyPlacementMetrics {
+        let imageSize = kittyImageDimensions(imageId: record.imageId, in: store)
+        let source = resolvedSourceRect(for: record, imageSize: imageSize)
+        return kittyPlacementMetrics(
+            requestedCols: record.requestedCols,
+            requestedRows: record.requestedRows,
+            unclippedRows: record.unclippedRows,
+            clippedTopRows: record.clippedTopRows,
+            unclippedOffsetY: record.unclippedOffsetY,
+            unclippedSourceWidth: record.unclippedSourceWidth,
+            unclippedSourceHeight: record.unclippedSourceHeight,
+            rawOffsetX: record.pixelOffsetX,
+            rawOffsetY: record.pixelOffsetY,
+            fallbackCols: max(1, record.cols),
+            fallbackRows: max(1, record.rows),
+            sourceWidth: source?.width ?? max(1, record.sourceWidth),
+            sourceHeight: source?.height ?? max(1, record.sourceHeight),
+            cellSize: cellSize)
+    }
+
+    func kittyPixelGeometryDidChange() {
+        guard hasKittyPlacements else { return }
+        if !kittyGraphicsState.primary.placementsByKey.isEmpty {
+            let gen = kittyGraphicsState.nextGeneration
+            kittyGraphicsState.nextGeneration &+= 1
+            if kittyGraphicsState.nextGeneration == 0 {
+                kittyGraphicsState.nextGeneration = 1
+            }
+            kittyGraphicsState.primary.generation = gen
+        }
+        if !kittyGraphicsState.alternate.placementsByKey.isEmpty {
+            let gen = kittyGraphicsState.nextGeneration
+            kittyGraphicsState.nextGeneration &+= 1
+            if kittyGraphicsState.nextGeneration == 0 {
+                kittyGraphicsState.nextGeneration = 1
+            }
+            kittyGraphicsState.alternate.generation = gen
+        }
+        updateFullScreen()
+    }
+
     /// Move root placements for an in-place scroll region. Virtual
     /// placements follow placeholder cells, and relative placements follow
     /// their parent, so this method does not move either kind directly.
@@ -2089,42 +2617,214 @@ extension Terminal {
         right: Int,
         delta: Int
     ) {
+        let store = kittyGraphicsStore
+        guard !store.placementsByKey.isEmpty else { return }
+        let cellSize = currentKittyCellSize()
         var removals = Set<KittyPlacementKey>()
         var contentChanged = false
-        for (key, original) in kittyGraphicsStore.placementsByKey {
+        for (key, original) in store.placementsByKey {
             guard !original.isVirtual, original.parentImageId == nil else { continue }
-            let placementRight = min(original.col + max(1, original.cols) - 1, cols - 1)
-            let placementBottom = original.row + max(1, original.rows) - 1
+            let imageSize = kittyImageDimensions(imageId: original.imageId, in: store)
+            guard let source = resolvedSourceRect(for: original, imageSize: imageSize) else {
+                continue
+            }
+            let metrics = kittyPlacementMetrics(
+                requestedCols: original.requestedCols,
+                requestedRows: original.requestedRows,
+                unclippedRows: original.unclippedRows,
+                clippedTopRows: original.clippedTopRows,
+                unclippedOffsetY: original.unclippedOffsetY,
+                unclippedSourceWidth: original.unclippedSourceWidth,
+                unclippedSourceHeight: original.unclippedSourceHeight,
+                rawOffsetX: original.pixelOffsetX,
+                rawOffsetY: original.pixelOffsetY,
+                fallbackCols: max(1, original.cols),
+                fallbackRows: max(1, original.rows),
+                sourceWidth: source.width,
+                sourceHeight: source.height,
+                cellSize: cellSize)
+            let spanCols = max(1, metrics.cols)
+            let spanRows = max(1, metrics.rows)
+            let placementRight = min(original.col + spanCols - 1, cols - 1)
+            let placementBottom = original.row + spanRows - 1
             guard original.row >= top, placementBottom <= bottom,
                   original.col >= left, placementRight <= right else { continue }
 
             var record = original
             let newRow = record.row + delta
             let topClip = max(0, top - newRow)
-            let bottomClip = max(0, newRow + record.rows - 1 - bottom)
-            if topClip >= record.rows || bottomClip >= record.rows {
+            let bottomClip = max(0, newRow + spanRows - 1 - bottom)
+            if topClip >= spanRows || bottomClip >= spanRows {
                 removals.insert(key)
                 contentChanged = true
                 continue
             }
+            let srcX = source.x
+            var srcY = source.y
+            let srcW = source.width
+            var srcH = source.height
+            var curSpan = spanRows
+            var curDisplayedH = metrics.displayedHeight
+            var curOffsetY = metrics.offsetY
+
             if topClip > 0 {
-                let clippedPixels = record.sourceHeight * topClip / max(1, record.rows)
-                record.sourceY += clippedPixels
-                record.sourceHeight -= clippedPixels
-                record.rows -= topClip
-                record.row = top
-                contentChanged = true
+                if record.requestedCols > 0 && record.requestedRows == 0 {
+                    // c=-only placement: track cumulative top-clipped rows so a scaled-up
+                    // image shrinks by exactly topClip rows per scroll (matching text).
+                    if let cellSize {
+                        if record.clippedTopRows == 0 {
+                            record.unclippedSourceY = srcY
+                            record.unclippedSourceWidth = srcW
+                            record.unclippedSourceHeight = srcH
+                            record.unclippedOffsetY = record.pixelOffsetY
+                        }
+                        record.clippedTopRows += topClip
+                        let w = max(1, saturatingMultiply(record.requestedCols, cellSize.width) - metrics.offsetX)
+                        let fullHDouble = (Double(w) * Double(record.unclippedSourceHeight) / Double(record.unclippedSourceWidth)).rounded(.up)
+                        let fullH = (fullHDouble.isFinite && fullHDouble >= 1) ? Int(clamping: Int64(fullHDouble)) : 1
+                        let origOffsetY = min(max(0, record.unclippedOffsetY), max(0, cellSize.height - 1))
+                        let totalClippedPx = max(0, saturatingMultiply(record.clippedTopRows, cellSize.height) - origOffsetY)
+                        if totalClippedPx >= fullH {
+                            removals.insert(key)
+                            contentChanged = true
+                            continue
+                        }
+                        let cropDouble = (Double(record.unclippedSourceHeight) * Double(totalClippedPx) / Double(fullH)).rounded(.down)
+                        let cropFromOrig = min(
+                            max(0, record.unclippedSourceHeight - 1),
+                            max(0, cropDouble.isFinite ? Int(clamping: Int64(cropDouble)) : 0))
+                        srcY = record.unclippedSourceY + cropFromOrig
+                        srcH = max(1, record.unclippedSourceHeight - cropFromOrig)
+                        curDisplayedH = max(1, fullH - totalClippedPx)
+                    } else {
+                        let crop = srcH * topClip / max(1, curSpan)
+                        if crop >= srcH {
+                            removals.insert(key)
+                            contentChanged = true
+                            continue
+                        }
+                        srcY += crop
+                        srcH = max(1, srcH - crop)
+                    }
+                    record.sourceX = srcX
+                    record.sourceY = srcY
+                    record.sourceWidth = srcW
+                    record.sourceHeight = srcH
+                    record.pixelOffsetY = 0
+                    curOffsetY = 0
+                    curSpan = max(1, curSpan - topClip)
+                    record.rows = curSpan
+                    record.row = top
+                    contentChanged = true
+                } else if record.requestedCols == 0 && record.requestedRows == 0 {
+                    // Native-size placement: 1:1 display pixels to source pixels.
+                    let crop: Int
+                    if let cellSize, curDisplayedH > 0 {
+                        let clipped = max(0, saturatingMultiply(topClip, cellSize.height) - curOffsetY)
+                        let cropDouble = (Double(clipped) * Double(srcH) / Double(curDisplayedH)).rounded(.up)
+                        crop = max(1, cropDouble.isFinite ? Int(clamping: Int64(cropDouble)) : srcH)
+                        curDisplayedH = max(0, curDisplayedH - clipped)
+                    } else {
+                        crop = srcH * topClip / max(1, curSpan)
+                    }
+                    if crop >= srcH {
+                        removals.insert(key)
+                        contentChanged = true
+                        continue
+                    }
+                    srcY += crop
+                    srcH -= crop
+                    record.sourceX = srcX
+                    record.sourceY = srcY
+                    record.sourceWidth = srcW
+                    record.sourceHeight = srcH
+                    record.pixelOffsetY = 0
+                    curOffsetY = 0
+                    curSpan = max(1, curSpan - topClip)
+                    record.rows = curSpan
+                    record.row = top
+                    contentChanged = true
+                } else {
+                    // Explicit r= (or c= and r=): keep scale-invariant unclipped aspect ratio
+                    // for r=-only placements so font zoom never distorts clipped width.
+                    if record.requestedCols == 0 && record.unclippedRows == 0 {
+                        record.unclippedRows = record.requestedRows
+                        record.unclippedOffsetY = record.pixelOffsetY
+                        record.unclippedSourceY = srcY
+                        record.unclippedSourceWidth = srcW
+                        record.unclippedSourceHeight = srcH
+                    }
+                    let rawCrop: Int
+                    if let cellSize, curDisplayedH > 0 {
+                        let clipped = max(0, saturatingMultiply(topClip, cellSize.height) - curOffsetY)
+                        let cropDouble = (Double(srcH) * Double(clipped) / Double(curDisplayedH)).rounded(.down)
+                        rawCrop = cropDouble.isFinite ? Int(clamping: Int64(cropDouble)) : srcH
+                        curDisplayedH = max(0, curDisplayedH - clipped)
+                    } else {
+                        rawCrop = srcH * topClip / max(1, curSpan)
+                    }
+                    let crop = min(max(0, rawCrop), max(0, srcH - 1))
+                    srcY += crop
+                    srcH = max(1, srcH - crop)
+                    record.sourceX = srcX
+                    record.sourceY = srcY
+                    record.sourceWidth = srcW
+                    record.sourceHeight = srcH
+                    record.pixelOffsetY = 0
+                    curOffsetY = 0
+                    record.requestedRows = max(1, record.requestedRows - topClip)
+                    curSpan = max(1, curSpan - topClip)
+                    record.rows = curSpan
+                    record.row = top
+                    contentChanged = true
+                }
             } else {
                 record.row = newRow
                 contentChanged = contentChanged || newRow != original.row
             }
             if bottomClip > 0 {
-                let clippedPixels = record.sourceHeight * bottomClip / max(1, record.rows)
-                record.sourceHeight -= clippedPixels
-                record.rows -= bottomClip
+                if bottomClip >= curSpan {
+                    removals.insert(key)
+                    contentChanged = true
+                    continue
+                }
+                if record.requestedCols == 0 && record.requestedRows > 0 && record.unclippedRows == 0 {
+                    record.unclippedRows = record.requestedRows
+                    record.unclippedOffsetY = record.pixelOffsetY
+                    record.unclippedSourceY = srcY
+                    record.unclippedSourceWidth = srcW
+                    record.unclippedSourceHeight = srcH
+                }
+                let remainingRows = curSpan - bottomClip
+                let newSourceHeight: Int
+                if let cellSize, curDisplayedH > 0 {
+                    let newDisplayedHeight = max(0, saturatingMultiply(remainingRows, cellSize.height) - curOffsetY)
+                    if newDisplayedHeight <= 0 {
+                        removals.insert(key)
+                        contentChanged = true
+                        continue
+                    }
+                    let hDouble = (Double(srcH) * Double(newDisplayedHeight) / Double(curDisplayedH)).rounded(.down)
+                    newSourceHeight = max(1, hDouble.isFinite ? Int(clamping: Int64(hDouble)) : 1)
+                } else {
+                    newSourceHeight = max(1, srcH * remainingRows / max(1, curSpan))
+                }
+                srcH = min(newSourceHeight, srcH)
+                record.sourceX = srcX
+                record.sourceY = srcY
+                record.sourceWidth = srcW
+                record.sourceHeight = srcH
+                if record.requestedRows > 0 {
+                    record.requestedRows = max(1, record.requestedRows - bottomClip)
+                } else if record.requestedCols > 0 {
+                    // Bottom-clipped c=-only placement now fills its remaining cell rows.
+                    record.requestedRows = max(1, remainingRows)
+                    record.clippedTopRows = 0
+                }
+                record.rows = max(1, remainingRows)
                 contentChanged = true
             }
-            kittyGraphicsStore.placementsByKey[key] = record
+            store.placementsByKey[key] = record
         }
         if !removals.isEmpty {
             _ = removePlacementRecords { record in
@@ -2139,16 +2839,20 @@ extension Terminal {
     /// Translate absolute row anchors when the bounded scrollback buffer
     /// recycles its oldest row.
     func trimKittyPlacementRows() {
+        let store = kittyGraphicsStore
+        guard !store.placementsByKey.isEmpty else { return }
+        let cellSize = currentKittyCellSize()
         var removals = Set<KittyPlacementKey>()
         var moved = false
-        for (key, original) in kittyGraphicsStore.placementsByKey {
+        for (key, original) in store.placementsByKey {
             guard !original.isVirtual, original.parentImageId == nil else { continue }
+            let rowSpan = kittyPlacementMetrics(for: original, in: store, cellSize: cellSize).rows
             var record = original
             record.row -= 1
-            if record.row + max(1, record.rows) <= 0 {
+            if record.row + max(1, rowSpan) <= 0 {
                 removals.insert(key)
             } else {
-                kittyGraphicsStore.placementsByKey[key] = record
+                store.placementsByKey[key] = record
                 moved = true
             }
         }
@@ -2181,7 +2885,9 @@ extension Terminal {
                                 sourceX: Int = 0,
                                 sourceY: Int = 0,
                                 sourceWidth: Int = 0,
-                                sourceHeight: Int = 0) {
+                                sourceHeight: Int = 0,
+                                requestedCols: Int = 0,
+                                requestedRows: Int = 0) {
         let resolvedClientPlacementId = clientPlacementId ?? placementId
         let key = KittyPlacementKey(
             imageId: imageId,
@@ -2214,7 +2920,9 @@ extension Terminal {
                                           sourceY: sourceY,
                                           sourceWidth: sourceWidth,
                                           sourceHeight: sourceHeight,
-                                          insertionOrder: insertionOrder)
+                                          insertionOrder: insertionOrder,
+                                          requestedCols: requestedCols,
+                                          requestedRows: requestedRows)
         // Through the screen state, not through the forwarding property on
         // KittyGraphicsState: the forwarder is a computed get/set pair, so a
         // subscript assignment through it copies the whole dictionary.
@@ -2283,7 +2991,11 @@ extension Terminal {
             parts.append("p=\(placement)")
         }
         let controlData = "G" + parts.joined(separator: ",")
-        sendResponse(cc.APC, "\(controlData);\(message)", cc.ST)
+        // A later failure (frame size, storage, placement) must not reveal
+        // whether a local source existed or how much data we could read.
+        let isLocal = control.transmission == "f" || control.transmission == "t" || control.transmission == "s"
+        let reply = isLocal ? "EINVAL: bad payload" : message
+        sendResponse(cc.APC, "\(controlData);\(reply)", cc.ST)
     }
 
     func clearAllKittyImages() {
@@ -2298,13 +3010,20 @@ extension Terminal {
     /// placement, as Ghostty does for a full-screen erase. Placements in scrollback, virtual
     /// placements, and the other screen stay.
     func clearKittyImagesOnScreen() {
+        let store = kittyGraphicsStore
+        guard !store.placementsByKey.isEmpty else {
+            cleanupUnusedKittyImages()
+            return
+        }
+        let cellSize = currentKittyCellSize()
         let screenTop = buffer.yBase
         let screenBottom = buffer.yBase + rows - 1
         // Only the rows decide: after DECCOLM, a placement can start past the right edge.
         // Relative placements go with their parents (removeOrphanedKittyPlacements).
         _ = removePlacementRecords { record in
             guard !record.isVirtual, record.parentImageId == nil else { return false }
-            let bottom = record.row + max(1, record.rows) - 1
+            let rowSpan = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize).rows
+            let bottom = record.row + max(1, rowSpan) - 1
             return record.row <= screenBottom && bottom >= screenTop
         }
         _ = removeOrphanedKittyPlacements()
@@ -2334,9 +3053,10 @@ extension Terminal {
         kittyGraphicsState.activeIsAlternate = isCurrentBufferAlternate
     }
 
-    private func deletePlacementsVisibleOnScreen() {
+    private func deletePlacementsVisibleOnScreen(cellSize: (width: Int, height: Int)?) {
+        let store = kittyGraphicsStore
         _ = removePlacementRecords { record in
-            !record.isVirtual && recordIntersectsScreen(record)
+            !record.isVirtual && recordIntersectsScreen(record, in: store, cellSize: cellSize)
         }
     }
 
@@ -2363,33 +3083,36 @@ extension Terminal {
         }
     }
 
-    private func deletePlacementsAtCell(col: Int, row: Int, zIndex: Int?) {
+    private func deletePlacementsAtCell(col: Int, row: Int, zIndex: Int?, cellSize: (width: Int, height: Int)?) {
         let colIndex = col - 1
         let rowAdd = (row - 1).addingReportingOverflow(buffer.yBase)
         guard !rowAdd.overflow else { return }
         let rowIndex = rowAdd.partialValue
+        let store = kittyGraphicsStore
         _ = removePlacementRecords { record in
             guard !record.isVirtual else { return false }
             if let zIndex = zIndex, record.zIndex != zIndex {
                 return false
             }
-            return recordIntersectsCell(record, col: colIndex, row: rowIndex)
+            return recordIntersectsCell(record, col: colIndex, row: rowIndex, in: store, cellSize: cellSize)
         }
     }
 
-    private func deletePlacementsInColumn(_ col: Int) {
+    private func deletePlacementsInColumn(_ col: Int, cellSize: (width: Int, height: Int)?) {
         let colIndex = col - 1
+        let store = kittyGraphicsStore
         _ = removePlacementRecords { record in
-            !record.isVirtual && recordIntersectsColumn(record, col: colIndex)
+            !record.isVirtual && recordIntersectsColumn(record, col: colIndex, in: store, cellSize: cellSize)
         }
     }
 
-    private func deletePlacementsInRow(_ row: Int) {
+    private func deletePlacementsInRow(_ row: Int, cellSize: (width: Int, height: Int)?) {
         let rowAdd = (row - 1).addingReportingOverflow(buffer.yBase)
         guard !rowAdd.overflow else { return }
         let rowIndex = rowAdd.partialValue
+        let store = kittyGraphicsStore
         _ = removePlacementRecords { record in
-            !record.isVirtual && recordIntersectsRow(record, row: rowIndex)
+            !record.isVirtual && recordIntersectsRow(record, row: rowIndex, in: store, cellSize: cellSize)
         }
     }
 
@@ -2433,35 +3156,59 @@ extension Terminal {
         return sum.overflow ? Int.max : sum.partialValue
     }
 
-    private func recordIntersectsCell(_ record: KittyPlacementRecord, col: Int, row: Int) -> Bool {
+    private func recordIntersectsCell(
+        _ record: KittyPlacementRecord,
+        col: Int,
+        row: Int,
+        in store: KittyGraphicsScreenState,
+        cellSize: (width: Int, height: Int)?
+    ) -> Bool {
+        let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
         let left = record.col
         let top = record.row
-        let right = saturatingSpanEnd(origin: left, length: record.cols)
-        let bottom = saturatingSpanEnd(origin: top, length: record.rows)
+        let right = saturatingSpanEnd(origin: left, length: metrics.cols)
+        let bottom = saturatingSpanEnd(origin: top, length: metrics.rows)
         return col >= left && col <= right && row >= top && row <= bottom
     }
 
-    private func recordIntersectsRow(_ record: KittyPlacementRecord, row: Int) -> Bool {
+    private func recordIntersectsRow(
+        _ record: KittyPlacementRecord,
+        row: Int,
+        in store: KittyGraphicsScreenState,
+        cellSize: (width: Int, height: Int)?
+    ) -> Bool {
+        let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
         let top = record.row
-        let bottom = saturatingSpanEnd(origin: top, length: record.rows)
+        let bottom = saturatingSpanEnd(origin: top, length: metrics.rows)
         return row >= top && row <= bottom
     }
 
-    private func recordIntersectsColumn(_ record: KittyPlacementRecord, col: Int) -> Bool {
+    private func recordIntersectsColumn(
+        _ record: KittyPlacementRecord,
+        col: Int,
+        in store: KittyGraphicsScreenState,
+        cellSize: (width: Int, height: Int)?
+    ) -> Bool {
+        let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
         let left = record.col
-        let right = saturatingSpanEnd(origin: left, length: record.cols)
+        let right = saturatingSpanEnd(origin: left, length: metrics.cols)
         return col >= left && col <= right
     }
 
-    private func recordIntersectsScreen(_ record: KittyPlacementRecord) -> Bool {
+    private func recordIntersectsScreen(
+        _ record: KittyPlacementRecord,
+        in store: KittyGraphicsScreenState,
+        cellSize: (width: Int, height: Int)?
+    ) -> Bool {
+        let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
         let screenTop = buffer.yBase
         let screenBottom = buffer.yBase + rows - 1
         let screenLeft = 0
         let screenRight = cols - 1
         let left = record.col
         let top = record.row
-        let right = saturatingSpanEnd(origin: left, length: record.cols)
-        let bottom = saturatingSpanEnd(origin: top, length: record.rows)
+        let right = saturatingSpanEnd(origin: left, length: metrics.cols)
+        let bottom = saturatingSpanEnd(origin: top, length: metrics.rows)
         return right >= screenLeft && left <= screenRight && bottom >= screenTop && top <= screenBottom
     }
 
@@ -2471,15 +3218,16 @@ extension Terminal {
         Set(kittyGraphicsState.placementsByKey.values.lazy.filter(predicate).map(\.imageId))
     }
 
-    private func imageIdsAtCell(col: Int, row: Int, zIndex: Int?) -> Set<UInt32> {
+    private func imageIdsAtCell(col: Int, row: Int, zIndex: Int?, cellSize: (width: Int, height: Int)?) -> Set<UInt32> {
         let colIndex = col - 1
         let rowAdd = (row - 1).addingReportingOverflow(buffer.yBase)
         guard !rowAdd.overflow else { return [] }
         let rowIndex = rowAdd.partialValue
+        let store = kittyGraphicsStore
         return imageIdsForPlacements { record in
             guard !record.isVirtual else { return false }
             if let zIndex, record.zIndex != zIndex { return false }
-            return recordIntersectsCell(record, col: colIndex, row: rowIndex)
+            return recordIntersectsCell(record, col: colIndex, row: rowIndex, in: store, cellSize: cellSize)
         }
     }
 
@@ -2647,7 +3395,7 @@ extension Terminal {
         Set(kittyGraphicsState.placementsByKey.values.map(\.imageId))
     }
 
-    private func composeKittyPixels(
+    func composeKittyPixels(
         destination: inout [UInt8],
         destinationWidth: Int,
         destinationHeight: Int,
@@ -2666,21 +3414,19 @@ extension Terminal {
         let copyWidth = min(sourceWidth - sourceStartX, destinationWidth - startX)
         let copyHeight = min(sourceHeight - sourceStartY, destinationHeight - startY)
         guard copyWidth > 0, copyHeight > 0 else { return }
-        for row in 0..<copyHeight {
-            for column in 0..<copyWidth {
-                let destinationIndex = ((startY + row) * destinationWidth + startX + column) * 4
-                let sourceIndex = ((sourceStartY + row) * sourceWidth + sourceStartX + column) * 4
-                composeKittyPixel(
-                    destination: &destination,
-                    destinationIndex: destinationIndex,
-                    source: source,
-                    sourceIndex: sourceIndex,
-                    overwrite: overwrite)
-            }
-        }
+        Self.composeKittyRect(
+            destination: &destination,
+            destinationStrideBytes: destinationWidth * 4,
+            destinationOffsetBytes: (startY * destinationWidth + startX) * 4,
+            source: source,
+            sourceStrideBytes: sourceWidth * 4,
+            sourceOffsetBytes: (sourceStartY * sourceWidth + sourceStartX) * 4,
+            width: copyWidth,
+            height: copyHeight,
+            overwrite: overwrite)
     }
 
-    private func composeKittyCanvasPixels(
+    func composeKittyCanvasPixels(
         destination: inout [UInt8],
         source: [UInt8],
         canvasWidth: Int,
@@ -2692,48 +3438,381 @@ extension Terminal {
         destinationY: Int,
         overwrite: Bool
     ) {
-        for row in 0..<height {
-            for column in 0..<width {
-                let destinationIndex = ((destinationY + row) * canvasWidth + destinationX + column) * 4
-                let sourceIndex = ((sourceY + row) * canvasWidth + sourceX + column) * 4
-                composeKittyPixel(
-                    destination: &destination,
-                    destinationIndex: destinationIndex,
-                    source: source,
-                    sourceIndex: sourceIndex,
-                    overwrite: overwrite)
+        guard width > 0, height > 0 else { return }
+        let strideBytes = canvasWidth * 4
+        Self.composeKittyRect(
+            destination: &destination,
+            destinationStrideBytes: strideBytes,
+            destinationOffsetBytes: (destinationY * canvasWidth + destinationX) * 4,
+            source: source,
+            sourceStrideBytes: strideBytes,
+            sourceOffsetBytes: (sourceY * canvasWidth + sourceX) * 4,
+            width: width,
+            height: height,
+            overwrite: overwrite)
+    }
+
+    func composeKittyCanvasPixelsInPlace(
+        canvas: inout [UInt8],
+        canvasWidth: Int,
+        width: Int,
+        height: Int,
+        sourceX: Int,
+        sourceY: Int,
+        destinationX: Int,
+        destinationY: Int,
+        overwrite: Bool
+    ) {
+        guard width > 0, height > 0 else { return }
+        precondition(!kittyRectanglesOverlap(
+            x1: sourceX, y1: sourceY,
+            x2: destinationX, y2: destinationY,
+            width: width, height: height))
+        let strideBytes = canvasWidth * 4
+        let rowBytes = width * 4
+        let destinationOffsetBytes = (destinationY * canvasWidth + destinationX) * 4
+        let sourceOffsetBytes = (sourceY * canvasWidth + sourceX) * 4
+        let destinationEnd = destinationOffsetBytes + (height - 1) * strideBytes + rowBytes
+        let sourceEnd = sourceOffsetBytes + (height - 1) * strideBytes + rowBytes
+        precondition(destinationOffsetBytes >= 0 && destinationEnd <= canvas.count)
+        precondition(sourceOffsetBytes >= 0 && sourceEnd <= canvas.count)
+
+        if overwrite {
+            canvas.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                for row in 0..<height {
+                    let rowOffset = row * strideBytes
+                    let dstRow = base + destinationOffsetBytes + rowOffset
+                    let srcRow = UnsafeRawPointer(base + sourceOffsetBytes + rowOffset)
+                    dstRow.copyMemory(from: srcRow, byteCount: rowBytes)
+                }
+            }
+            return
+        }
+
+        #if canImport(Accelerate)
+        Self.blendKittyRectInPlaceWithAccelerate(
+            canvas: &canvas,
+            strideBytes: strideBytes,
+            destinationOffsetBytes: destinationOffsetBytes,
+            sourceOffsetBytes: sourceOffsetBytes,
+            width: width,
+            height: height)
+        #else
+        Self.blendKittyRectInPlaceWithSpan(
+            canvas: &canvas,
+            strideBytes: strideBytes,
+            destinationOffsetBytes: destinationOffsetBytes,
+            sourceOffsetBytes: sourceOffsetBytes,
+            rowBytes: rowBytes,
+            height: height)
+        #endif
+    }
+
+    private static func composeKittyRect(
+        destination: inout [UInt8],
+        destinationStrideBytes: Int,
+        destinationOffsetBytes: Int,
+        source: [UInt8],
+        sourceStrideBytes: Int,
+        sourceOffsetBytes: Int,
+        width: Int,
+        height: Int,
+        overwrite: Bool
+    ) {
+        let rowBytes = width * 4
+        guard rowBytes > 0, height > 0 else { return }
+        let destinationEnd = destinationOffsetBytes + (height - 1) * destinationStrideBytes + rowBytes
+        let sourceEnd = sourceOffsetBytes + (height - 1) * sourceStrideBytes + rowBytes
+        precondition(destinationOffsetBytes >= 0 && destinationEnd <= destination.count)
+        precondition(sourceOffsetBytes >= 0 && sourceEnd <= source.count)
+
+        if overwrite {
+            if rowBytes == destinationStrideBytes && rowBytes == sourceStrideBytes {
+                let totalBytes = rowBytes * height
+                destination.replaceSubrange(
+                    destinationOffsetBytes..<(destinationOffsetBytes + totalBytes),
+                    with: source[sourceOffsetBytes..<(sourceOffsetBytes + totalBytes)])
+            } else {
+                for row in 0..<height {
+                    let dstStart = destinationOffsetBytes + row * destinationStrideBytes
+                    let srcStart = sourceOffsetBytes + row * sourceStrideBytes
+                    destination.replaceSubrange(
+                        dstStart..<(dstStart + rowBytes),
+                        with: source[srcStart..<(srcStart + rowBytes)])
+                }
+            }
+            return
+        }
+
+        #if canImport(Accelerate)
+        blendKittyRectWithAccelerate(
+            destination: &destination,
+            destinationStrideBytes: destinationStrideBytes,
+            destinationOffsetBytes: destinationOffsetBytes,
+            source: source,
+            sourceStrideBytes: sourceStrideBytes,
+            sourceOffsetBytes: sourceOffsetBytes,
+            width: width,
+            height: height)
+        #else
+        blendKittyRectWithSpan(
+            destination: &destination,
+            destinationStrideBytes: destinationStrideBytes,
+            destinationOffsetBytes: destinationOffsetBytes,
+            source: source,
+            sourceStrideBytes: sourceStrideBytes,
+            sourceOffsetBytes: sourceOffsetBytes,
+            rowBytes: rowBytes,
+            height: height)
+        #endif
+    }
+
+    #if canImport(Accelerate)
+    private static let kittyRgbaToArgbPermuteMap: [UInt8] = [3, 0, 1, 2]
+    private static let kittyArgbToRgbaPermuteMap: [UInt8] = [1, 2, 3, 0]
+
+    static func blendKittyRectWithAccelerate(
+        destination: inout [UInt8],
+        destinationStrideBytes: Int,
+        destinationOffsetBytes: Int,
+        source: [UInt8],
+        sourceStrideBytes: Int,
+        sourceOffsetBytes: Int,
+        width: Int,
+        height: Int
+    ) {
+        let rowBytes = width * 4
+        guard rowBytes > 0, height > 0 else { return }
+        let destinationEnd = destinationOffsetBytes + (height - 1) * destinationStrideBytes + rowBytes
+        let sourceEnd = sourceOffsetBytes + (height - 1) * sourceStrideBytes + rowBytes
+        precondition(destinationOffsetBytes >= 0 && destinationEnd <= destination.count)
+        precondition(sourceOffsetBytes >= 0 && sourceEnd <= source.count)
+
+        destination.withUnsafeMutableBytes { dstRaw in
+            source.withUnsafeBytes { srcRaw in
+                guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
+                blendKittyRectWithAcceleratePointers(
+                    destination: dstBase + destinationOffsetBytes,
+                    destinationStrideBytes: destinationStrideBytes,
+                    source: srcBase + sourceOffsetBytes,
+                    sourceStrideBytes: sourceStrideBytes,
+                    width: width,
+                    height: height)
             }
         }
     }
 
-    private func composeKittyPixel(
-        destination: inout [UInt8],
-        destinationIndex: Int,
-        source: [UInt8],
-        sourceIndex: Int,
-        overwrite: Bool
+    static func blendKittyRectInPlaceWithAccelerate(
+        canvas: inout [UInt8],
+        strideBytes: Int,
+        destinationOffsetBytes: Int,
+        sourceOffsetBytes: Int,
+        width: Int,
+        height: Int
     ) {
-        if overwrite {
-            destination[destinationIndex..<(destinationIndex + 4)] = source[sourceIndex..<(sourceIndex + 4)]
-            return
+        let rowBytes = width * 4
+        guard rowBytes > 0, height > 0 else { return }
+        let destinationEnd = destinationOffsetBytes + (height - 1) * strideBytes + rowBytes
+        let sourceEnd = sourceOffsetBytes + (height - 1) * strideBytes + rowBytes
+        precondition(destinationOffsetBytes >= 0 && destinationEnd <= canvas.count)
+        precondition(sourceOffsetBytes >= 0 && sourceEnd <= canvas.count)
+
+        canvas.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            blendKittyRectWithAcceleratePointers(
+                destination: base + destinationOffsetBytes,
+                destinationStrideBytes: strideBytes,
+                source: UnsafeRawPointer(base + sourceOffsetBytes),
+                sourceStrideBytes: strideBytes,
+                width: width,
+                height: height)
         }
-        let sourceAlpha = Int(source[sourceIndex + 3])
-        if sourceAlpha == 0 { return }
-        if sourceAlpha == 255 || destination[destinationIndex + 3] == 0 {
-            destination[destinationIndex..<(destinationIndex + 4)] = source[sourceIndex..<(sourceIndex + 4)]
-            return
+    }
+
+    private static func blendKittyRectWithAcceleratePointers(
+        destination: UnsafeMutableRawPointer,
+        destinationStrideBytes: Int,
+        source: UnsafeRawPointer,
+        sourceStrideBytes: Int,
+        width: Int,
+        height: Int
+    ) {
+        let rowBytes = width * 4
+        let stripeRows = min(height, 64)
+        let flags = vImage_Flags(width * height < 16_384 ? kvImageDoNotTile : kvImageNoFlags)
+        var srcScratch = [UInt8](repeating: 0, count: stripeRows * rowBytes)
+        srcScratch.withUnsafeMutableBytes { scratchRaw in
+            guard let scratchBase = scratchRaw.baseAddress else { return }
+            var y = 0
+            while y < height {
+                let rows = min(stripeRows, height - y)
+                var srcBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: source + y * sourceStrideBytes),
+                    height: vImagePixelCount(rows),
+                    width: vImagePixelCount(width),
+                    rowBytes: sourceStrideBytes)
+                var scratchBuf = vImage_Buffer(
+                    data: scratchBase,
+                    height: vImagePixelCount(rows),
+                    width: vImagePixelCount(width),
+                    rowBytes: rowBytes)
+                var dstBuf = vImage_Buffer(
+                    data: destination + y * destinationStrideBytes,
+                    height: vImagePixelCount(rows),
+                    width: vImagePixelCount(width),
+                    rowBytes: destinationStrideBytes)
+                var err = vImagePermuteChannels_ARGB8888(
+                    &srcBuf, &scratchBuf, kittyRgbaToArgbPermuteMap, flags)
+                precondition(err == kvImageNoError, "vImagePermuteChannels_ARGB8888(src) failed: \(err)")
+                err = vImagePermuteChannels_ARGB8888(
+                    &dstBuf, &dstBuf, kittyRgbaToArgbPermuteMap, flags)
+                precondition(err == kvImageNoError, "vImagePermuteChannels_ARGB8888(dst) failed: \(err)")
+                err = vImageAlphaBlend_ARGB8888(&scratchBuf, &dstBuf, &dstBuf, flags)
+                precondition(err == kvImageNoError, "vImageAlphaBlend_ARGB8888 failed: \(err)")
+                err = vImagePermuteChannels_ARGB8888(
+                    &dstBuf, &dstBuf, kittyArgbToRgbaPermuteMap, flags)
+                precondition(err == kvImageNoError, "vImagePermuteChannels_ARGB8888(out) failed: \(err)")
+                y += rows
+            }
         }
-        let destinationAlpha = Int(destination[destinationIndex + 3])
-        let inverseSourceAlpha = 255 - sourceAlpha
-        let outputAlphaNumerator = sourceAlpha * 255 + destinationAlpha * inverseSourceAlpha
-        let outputAlpha = (outputAlphaNumerator + 127) / 255
-        for component in 0..<3 {
-            let numerator = Int(source[sourceIndex + component]) * sourceAlpha * 255 +
-                Int(destination[destinationIndex + component]) * destinationAlpha * inverseSourceAlpha
-            destination[destinationIndex + component] = UInt8(
-                min(255, (numerator + outputAlphaNumerator / 2) / outputAlphaNumerator))
+    }
+    #endif
+
+    @available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, watchOS 26.0, *)
+    static func blendKittyRectWithSpan(
+        destination: inout [UInt8],
+        destinationStrideBytes: Int,
+        destinationOffsetBytes: Int,
+        source: [UInt8],
+        sourceStrideBytes: Int,
+        sourceOffsetBytes: Int,
+        rowBytes: Int,
+        height: Int
+    ) {
+        guard rowBytes > 0, height > 0 else { return }
+        let destinationEnd = destinationOffsetBytes + (height - 1) * destinationStrideBytes + rowBytes
+        let sourceEnd = sourceOffsetBytes + (height - 1) * sourceStrideBytes + rowBytes
+        precondition(destinationOffsetBytes >= 0 && destinationEnd <= destination.count)
+        precondition(sourceOffsetBytes >= 0 && sourceEnd <= source.count)
+
+        var dst = destination.mutableSpan
+        let src = source.span
+        for row in 0..<height {
+            var dstIndex = destinationOffsetBytes + row * destinationStrideBytes
+            var srcIndex = sourceOffsetBytes + row * sourceStrideBytes
+            let rowEnd = srcIndex + rowBytes
+            while srcIndex < rowEnd {
+                let sourceAlpha = UInt32(src[srcIndex &+ 3])
+                if sourceAlpha == 0 {
+                    if dst[dstIndex &+ 3] == 0 {
+                        dst[dstIndex] = 0
+                        dst[dstIndex &+ 1] = 0
+                        dst[dstIndex &+ 2] = 0
+                    }
+                    srcIndex &+= 4
+                    dstIndex &+= 4
+                    continue
+                }
+                let destinationAlpha = UInt32(dst[dstIndex &+ 3])
+                if sourceAlpha == 255 || destinationAlpha == 0 {
+                    dst[dstIndex] = src[srcIndex]
+                    dst[dstIndex &+ 1] = src[srcIndex &+ 1]
+                    dst[dstIndex &+ 2] = src[srcIndex &+ 2]
+                    dst[dstIndex &+ 3] = src[srcIndex &+ 3]
+                    srcIndex &+= 4
+                    dstIndex &+= 4
+                    continue
+                }
+                let inverseSourceAlpha = 255 &- sourceAlpha
+                let sourceWeight = sourceAlpha &* 255
+                let destinationWeight = destinationAlpha &* inverseSourceAlpha
+                let outputAlphaNumerator = sourceWeight &+ destinationWeight
+                let halfNumerator = outputAlphaNumerator >> 1
+                dst[dstIndex] = UInt8(truncatingIfNeeded:
+                    (UInt32(src[srcIndex]) &* sourceWeight
+                        &+ UInt32(dst[dstIndex]) &* destinationWeight
+                        &+ halfNumerator) / outputAlphaNumerator)
+                dst[dstIndex &+ 1] = UInt8(truncatingIfNeeded:
+                    (UInt32(src[srcIndex &+ 1]) &* sourceWeight
+                        &+ UInt32(dst[dstIndex &+ 1]) &* destinationWeight
+                        &+ halfNumerator) / outputAlphaNumerator)
+                dst[dstIndex &+ 2] = UInt8(truncatingIfNeeded:
+                    (UInt32(src[srcIndex &+ 2]) &* sourceWeight
+                        &+ UInt32(dst[dstIndex &+ 2]) &* destinationWeight
+                        &+ halfNumerator) / outputAlphaNumerator)
+                dst[dstIndex &+ 3] = UInt8(truncatingIfNeeded: (outputAlphaNumerator &+ 127) / 255)
+                srcIndex &+= 4
+                dstIndex &+= 4
+            }
         }
-        destination[destinationIndex + 3] = UInt8(min(255, outputAlpha))
+    }
+
+    @available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, watchOS 26.0, *)
+    static func blendKittyRectInPlaceWithSpan(
+        canvas: inout [UInt8],
+        strideBytes: Int,
+        destinationOffsetBytes: Int,
+        sourceOffsetBytes: Int,
+        rowBytes: Int,
+        height: Int
+    ) {
+        guard rowBytes > 0, height > 0 else { return }
+        let destinationEnd = destinationOffsetBytes + (height - 1) * strideBytes + rowBytes
+        let sourceEnd = sourceOffsetBytes + (height - 1) * strideBytes + rowBytes
+        precondition(destinationOffsetBytes >= 0 && destinationEnd <= canvas.count)
+        precondition(sourceOffsetBytes >= 0 && sourceEnd <= canvas.count)
+
+        var span = canvas.mutableSpan
+        for row in 0..<height {
+            let rowOffset = row * strideBytes
+            var dstIndex = destinationOffsetBytes + rowOffset
+            var srcIndex = sourceOffsetBytes + rowOffset
+            let rowEnd = srcIndex + rowBytes
+            while srcIndex < rowEnd {
+                let sourceAlpha = UInt32(span[srcIndex &+ 3])
+                if sourceAlpha == 0 {
+                    if span[dstIndex &+ 3] == 0 {
+                        span[dstIndex] = 0
+                        span[dstIndex &+ 1] = 0
+                        span[dstIndex &+ 2] = 0
+                    }
+                    srcIndex &+= 4
+                    dstIndex &+= 4
+                    continue
+                }
+                let destinationAlpha = UInt32(span[dstIndex &+ 3])
+                if sourceAlpha == 255 || destinationAlpha == 0 {
+                    span[dstIndex] = span[srcIndex]
+                    span[dstIndex &+ 1] = span[srcIndex &+ 1]
+                    span[dstIndex &+ 2] = span[srcIndex &+ 2]
+                    span[dstIndex &+ 3] = span[srcIndex &+ 3]
+                    srcIndex &+= 4
+                    dstIndex &+= 4
+                    continue
+                }
+                let inverseSourceAlpha = 255 &- sourceAlpha
+                let sourceWeight = sourceAlpha &* 255
+                let destinationWeight = destinationAlpha &* inverseSourceAlpha
+                let outputAlphaNumerator = sourceWeight &+ destinationWeight
+                let halfNumerator = outputAlphaNumerator >> 1
+                span[dstIndex] = UInt8(truncatingIfNeeded:
+                    (UInt32(span[srcIndex]) &* sourceWeight
+                        &+ UInt32(span[dstIndex]) &* destinationWeight
+                        &+ halfNumerator) / outputAlphaNumerator)
+                span[dstIndex &+ 1] = UInt8(truncatingIfNeeded:
+                    (UInt32(span[srcIndex &+ 1]) &* sourceWeight
+                        &+ UInt32(span[dstIndex &+ 1]) &* destinationWeight
+                        &+ halfNumerator) / outputAlphaNumerator)
+                span[dstIndex &+ 2] = UInt8(truncatingIfNeeded:
+                    (UInt32(span[srcIndex &+ 2]) &* sourceWeight
+                        &+ UInt32(span[dstIndex &+ 2]) &* destinationWeight
+                        &+ halfNumerator) / outputAlphaNumerator)
+                span[dstIndex &+ 3] = UInt8(truncatingIfNeeded: (outputAlphaNumerator &+ 127) / 255)
+                srcIndex &+= 4
+                dstIndex &+= 4
+            }
+        }
     }
 
     private func kittyRectanglesOverlap(
@@ -2939,6 +4018,7 @@ extension Terminal {
                 contentGeneration: image.contentGeneration)
         }
 
+        let cellSize = currentKittyCellSize()
         let positions: [KittyPlacementKey: (row: Int, col: Int)] = [:]
         var resolved: [KittyPlacementKey: (row: Int, col: Int)] = [:]
         var placements: [KittyGraphicsRenderPlacement] = []
@@ -2967,6 +4047,21 @@ extension Terminal {
             let sourceHeight = max(0, min(record.sourceHeight > 0 ? record.sourceHeight : availableHeight, availableHeight))
             guard sourceWidth > 0, sourceHeight > 0 else { continue }
 
+            let metrics = kittyPlacementMetrics(
+                requestedCols: record.requestedCols,
+                requestedRows: record.requestedRows,
+                unclippedRows: record.unclippedRows,
+                clippedTopRows: record.clippedTopRows,
+                unclippedOffsetY: record.unclippedOffsetY,
+                unclippedSourceWidth: record.unclippedSourceWidth,
+                unclippedSourceHeight: record.unclippedSourceHeight,
+                rawOffsetX: record.pixelOffsetX,
+                rawOffsetY: record.pixelOffsetY,
+                fallbackCols: max(1, record.cols),
+                fallbackRows: max(1, record.rows),
+                sourceWidth: sourceWidth,
+                sourceHeight: sourceHeight,
+                cellSize: cellSize)
             let rowDiff = position.row.subtractingReportingOverflow(buffer.yDisp)
             let visibleRow = rowDiff.overflow
                 ? (position.row < 0 ? Int.min : Int.max)
@@ -2981,10 +4076,12 @@ extension Terminal {
                 geometry: KittyGraphicsCellGeometry(
                     column: position.col,
                     row: visibleRow,
-                    columns: max(1, record.cols),
-                    rows: max(1, record.rows)),
-                pixelOffsetX: record.pixelOffsetX,
-                pixelOffsetY: record.pixelOffsetY,
+                    columns: metrics.cols,
+                    rows: metrics.rows),
+                pixelOffsetX: metrics.offsetX,
+                pixelOffsetY: metrics.offsetY,
+                pixelWidth: metrics.snapshotPixelWidth,
+                pixelHeight: metrics.snapshotPixelHeight,
                 zIndex: Int32(clamping: record.zIndex),
                 isVirtual: record.isVirtual,
                 insertionOrder: record.insertionOrder)
@@ -2997,7 +4094,9 @@ extension Terminal {
         return KittyGraphicsRenderSnapshot(
             storageGeneration: store.generation,
             imagesById: images,
-            placements: placements)
+            placements: placements,
+            cellWidth: cellSize?.width ?? 0,
+            cellHeight: cellSize?.height ?? 0)
     }
 
     /// The largest inflated payload that can still be used, which bounds the

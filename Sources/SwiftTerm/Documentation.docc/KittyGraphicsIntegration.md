@@ -45,15 +45,56 @@ the media that the session needs:
 - ``KittyGraphicsConfiguration/LocalMediaPolicy/regularFiles`` lets the client
   name a regular file that the host can read.
 - ``KittyGraphicsConfiguration/LocalMediaPolicy/temporaryFiles`` accepts files
-  only in ``KittyGraphicsConfiguration/trustedTemporaryDirectory``. The base
-  name must start with `tty-graphics-protocol`.
+  only in ``KittyGraphicsConfiguration/trustedTemporaryDirectory``. The resolved
+  path below that directory must contain `tty-graphics-protocol`.
 - ``KittyGraphicsConfiguration/LocalMediaPolicy/sharedMemory`` lets the client
-  name a POSIX shared-memory object.
+  name a POSIX shared-memory object. The name can include an app group on macOS.
 
-SwiftTerm removes an accepted temporary file or shared-memory object after it
-reads the object. Do not use an object that another part of the host must keep.
-Do not use a broad directory as the trusted temporary directory. Use a directory
-that the host controls for this terminal integration.
+Use the following example only for a trusted local shell. Commands in a file
+or output from an SSH connection can also request access. Keep local media
+disabled if the shell can receive untrusted output.
+
+After a successful temporary file probe, `kitten icat` can send a small PNG
+as a regular file (`t=f`). It can also suppress errors with `q=2`. Without
+`regularFiles`, the image can be missing with no error message. This
+permission lets the client read any regular file that the host can read.
+The trusted directory limit applies only to `temporaryFiles`.
+
+Kitty clients put temporary files in `TMPDIR`. Use the temporary directory of the
+user as the trusted directory, and pass the same path to the shell:
+
+```swift
+let directory = FileManager.default.temporaryDirectory
+let graphics = KittyGraphicsConfiguration(
+    localMediaPolicy: [.regularFiles, .temporaryFiles, .sharedMemory],
+    trustedTemporaryDirectory: directory
+)
+let options = TerminalOptions(kittyGraphics: graphics)
+let environment = Terminal.getEnvironmentVariables() + ["TMPDIR=\(directory.path)/"]
+```
+
+Use `options` to create the terminal and `environment` to start its shell.
+`Terminal.getEnvironmentVariables()` does not include `TMPDIR`. If the shell has a
+different `TMPDIR`, SwiftTerm rejects the temporary files of its clients.
+
+The marker `tty-graphics-protocol` can be in the file name or a subdirectory
+name. For example, `tg doctor` puts its `probe` file in a marked subdirectory.
+A client can ask SwiftTerm to read and remove any regular file at any depth
+below that subdirectory. Keep unrelated files outside marked subdirectories.
+
+Do not give each shell of a desktop terminal its own `TMPDIR`:
+
+- Programs use `TMPDIR` to find each other. For example, `emacsclient` in one
+  terminal can fail to find an Emacs server that started in a different terminal.
+- A background program can continue after its shell exits. If the host removes the
+  directory, the program can no longer create temporary files.
+
+Use a private directory for each session only if the sessions must be isolated
+from each other, for example in a server that has many users. The host must then
+remove each directory when its session ends.
+
+SwiftTerm removes accepted temporary files and the names of shared memory
+objects that it decodes. Do not use a file or object that the host must keep.
 
 ## Take a render snapshot
 

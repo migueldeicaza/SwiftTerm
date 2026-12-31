@@ -256,7 +256,15 @@ open class TerminalRenderView: UIView, CaretHost {
     }
 
     func getImageScale () -> CGFloat {
-        window?.contentScaleFactor ?? 1
+        #if os(visionOS)
+        if let windowScale = window?.contentScaleFactor, windowScale > 0 {
+            return windowScale
+        }
+        let traitScale = traitCollection.displayScale
+        return traitScale > 0 ? traitScale : 2.0
+        #else
+        window?.contentScaleFactor ?? backingScaleFactor()
+        #endif
     }
 
     func captureFrameViewState () -> FrameViewState? {
