@@ -67,43 +67,6 @@ struct ImageDrawBuffer {
     let vertexCount: Int
 }
 
-struct RowDrawData {
-    var backgroundCells: [ColorCell]
-    var powerlineJoinCells: [ColorCell]
-    var glyphCellsGray: [TextCell]
-    var glyphCellsColor: [TextCell]
-    var decorationCells: [ColorCell]
-    var underImageDraws: [ImageDraw]
-    var placeholderImageDraws: [ImageDraw]
-    var overImageDraws: [ImageDraw]
-    var otherImageDraws: [ImageDraw]
-}
-
-struct RowDrawBuffers {
-    var backgroundBuffer: MTLBuffer?
-    var backgroundCount: Int
-    var powerlineJoinBuffer: MTLBuffer?
-    var powerlineJoinCount: Int
-    var glyphGrayBuffer: MTLBuffer?
-    var glyphGrayCount: Int
-    var glyphColorBuffer: MTLBuffer?
-    var glyphColorCount: Int
-    var decorationBuffer: MTLBuffer?
-    var decorationCount: Int
-    var underImageBuffers: [ImageDrawBuffer]
-    var placeholderImageBuffers: [ImageDrawBuffer]
-    var overImageBuffers: [ImageDrawBuffer]
-    var otherImageBuffers: [ImageDrawBuffer]
-}
-
-struct RowCacheEntry {
-    var lineRef: BufferLine
-    var generation: UInt64
-    var bidiParagraphRevision: Int
-    var data: RowDrawData?
-    var buffers: RowDrawBuffers?
-}
-
 struct FrameDrawData {
     var backgroundCells: [ColorCell]
     var powerlineJoinCells: [ColorCell]
@@ -166,22 +129,6 @@ struct KittyCacheStamp: Hashable {
     let nextPlacementId: UInt32
 }
 
-struct CacheSignature: Hashable {
-    let scale: Double
-    let cellWidth: Double
-    let cellHeight: Double
-    let viewWidth: Double
-    let viewHeight: Double
-    let yDisp: Int
-    let rows: Int
-    let cols: Int
-    let fontName: String
-    let fontSize: Double
-    let isAltBuffer: Bool
-    let kittyStamp: KittyCacheStamp
-    let bidiHostPolicy: BidiHostPolicy
-}
-
 final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
 #if canImport(os)
     private static let profileLog = OSLog(subsystem: "org.tirania.SwiftTerm", category: "MetalProfile")
@@ -210,6 +157,10 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
     private let imageTextureCache = NSMapTable<AnyObject, MTLTexture>(keyOptions: .weakMemory, valueOptions: .strongMemory)
     private var kittyTextureCache: [UInt32: (signature: KittyImageSignature, texture: MTLTexture)] = [:]
     private var rowCache: [Int: RowCacheEntry] = [:]
+    // Empty glyphs have no atlas region. The retained font prevents identity reuse.
+    private static let maximumEmptyGlyphs = 4_096
+    private var emptyGlyphs: Set<EmptyGlyphKey> = []
+    private var rowNeedsGlyphRetry = false
     private var cacheBufferingMode: MetalBufferingMode?
     private var cacheSignature: CacheSignature?
     private var atlasInvalidatedDuringBuild = false
@@ -313,6 +264,16 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
+#if os(macOS)
+        // Metal may draw outside AppKit's view drawing pass. Resolve the cache key
+        // and the actual glyph colors under the same window appearance.
+        view.effectiveAppearance.performAsCurrentDrawingAppearance { drawFrame(in: view) }
+#else
+        drawFrame(in: view)
+#endif
+    }
+
+    private func drawFrame(in view: MTKView) {
 #if canImport(os)
         let drawID = OSSignpostID(log: MetalTerminalRenderer.profileLog)
         if MetalTerminalRenderer.profileEnabled {
@@ -667,9 +628,11 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                                        fontSize: Double(terminalView.fontSet.normal.pointSize),
                                        isAltBuffer: terminalView.terminal.isCurrentBufferAlternate,
                                        kittyStamp: kittyStamp,
-                                       bidiHostPolicy: terminalView.bidiHostPolicy)
+                                       bidiHostPolicy: terminalView.bidiHostPolicy,
+                                       colors: MetalFrameColors(terminalView))
         let signatureChanged = signature != cacheSignature
         if signatureChanged {
+            signature.colors.invalidateAttributes(in: terminalView, replacing: cacheSignature?.colors)
             rowCache.removeAll()
             cacheSignature = signature
         }
@@ -683,6 +646,9 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         terminalView.metalDirtyRange = nil
         let needsFullRebuild = signatureChanged || rowCache.isEmpty
         let rebuildRange = needsFullRebuild ? visibleRange : intersect(dirtyRange, visibleRange)
+        // Input can change a line's generation before the view posts its dirty range.
+        // Never seed the cache on a viewport change. Cap both row count and segment lengths.
+        let canReuseText = bufferingMode == .perFrameAggregated && !needsFullRebuild && buffer.rows <= 96
 
         var rows: [RowDrawBuffers] = []
         var frameData: FrameDrawData?
@@ -725,10 +691,21 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                 (rebuildRange?.contains(row) ?? false) ||
                 !cacheValid ||
                 (bufferingMode == .perFrameAggregated && entry?.data == nil)
+            let rewrite = entry?.lineRef === line && (entry?.generation != lineGeneration || entry?.textRow != nil)
+            let info = canReuseText && needsRebuild && rewrite
+                ? terminalView.buildAttributedString(row: row, line: line, cols: buffer.cols)
+                : nil
+            let text = info.flatMap { MetalTextRow($0, line: line, view: terminalView) }
+            let reuse = entry?.reuseText(text, for: line, generation: lineGeneration, bidiRevision: bidiParagraphRevision) == true
+            if reuse {
+                rowCache[row] = entry
+            }
             let rowBuffers: RowDrawBuffers?
             let rowData: RowDrawData
-            if needsRebuild {
+            if needsRebuild && !reuse {
+                rowNeedsGlyphRetry = false
                 rowData = buildRowDrawData(row: row,
+                                           lineInfo: info,
                                            buffer: buffer,
                                            yDisp: visibleDisp,
                                            cellWidth: cellWidth,
@@ -740,8 +717,9 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                 let buffers = bufferingMode == .perRowPersistent ? makeRowBuffers(from: rowData) : nil
                 entry = RowCacheEntry(lineRef: line, generation: lineGeneration,
                                       bidiParagraphRevision: bidiParagraphRevision,
-                                      data: rowData, buffers: buffers)
-                rowCache[row] = entry
+                                      data: rowData, buffers: buffers, textRow: text)
+                // Never let an incomplete eligible row seed a later text match.
+                rowCache[row] = text != nil && rowNeedsGlyphRetry ? nil : entry
                 rowBuffers = buffers
                 rebuiltRows += 1
             } else if let cached = entry {
@@ -874,6 +852,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
     }
 
     private func buildRowDrawData(row: Int,
+                                  lineInfo: ViewLineInfo? = nil,
                                   buffer: Buffer,
                                   yDisp: Int,
                                   cellWidth: CGFloat,
@@ -920,7 +899,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         let lineOffset = cellHeight * CGFloat(row - yDisp + 1)
         let lineOrigin = CGPoint(x: 0, y: terminalView.bounds.height - lineOffset)
         let rowBase = lineOrigin.y + cellHeight
-        let lineInfo = terminalView.buildAttributedString(row: row, line: line, cols: buffer.cols)
+        let lineInfo = lineInfo ?? terminalView.buildAttributedString(row: row, line: line, cols: buffer.cols)
         let shapedSegments = buildShapedSegments(lineInfo.segments, terminalView: terminalView)
         let lineOriginPx = CGPoint(x: lineOrigin.x * scale, y: lineOrigin.y * scale)
         let cellWidthPx = cellWidth * scale
@@ -1588,7 +1567,22 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         if let cached = glyphCache[key] {
             return cached
         }
-        guard let bitmap = rasterizer.rasterize(font: font, glyph: glyph) else {
+        let emptyKey = EmptyGlyphKey(font: font, glyph: glyph)
+        if emptyGlyphs.contains(emptyKey) {
+            return nil
+        }
+        let bitmap: GlyphBitmap
+        switch rasterizer.rasterize(font: font, glyph: glyph) {
+        case .bitmap(let rasterized):
+            bitmap = rasterized
+        case .empty:
+            if emptyGlyphs.count >= Self.maximumEmptyGlyphs {
+                emptyGlyphs.removeAll(keepingCapacity: true)
+            }
+            emptyGlyphs.insert(emptyKey)
+            return nil
+        case .transientFailure:
+            rowNeedsGlyphRetry = true
             return nil
         }
         let atlasKind: GlyphAtlasKind = bitmap.isColor ? .color : .grayscale
@@ -1597,6 +1591,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         let maybeRegion = atlas.ensureRegion(width: bitmap.width, height: bitmap.height)
         handleAtlasChange(atlas, previousSize: previousSize)
         guard let region = maybeRegion else {
+            rowNeedsGlyphRetry = true
             return nil
         }
         atlas.write(region: region, pixels: bitmap.pixels, width: bitmap.width, height: bitmap.height)

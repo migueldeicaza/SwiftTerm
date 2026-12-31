@@ -2,14 +2,38 @@
 import CoreGraphics
 import CoreText
 
+/// Match the exact scaled Core Text font, including variants with the same PostScript name.
+struct EmptyGlyphKey: Hashable {
+    let font: CTFont
+    let glyph: CGGlyph
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        ObjectIdentifier(lhs.font) == ObjectIdentifier(rhs.font) && lhs.glyph == rhs.glyph
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(ObjectIdentifier(font))
+        hasher.combine(glyph)
+    }
+}
+
+enum GlyphRasterizationResult {
+    case bitmap(GlyphBitmap)
+    case empty
+    case transientFailure
+}
+
 final class CoreTextGlyphRasterizer {
     var fontSmoothing: Bool = true
 
-    func rasterize(font: CTFont, glyph: CGGlyph) -> GlyphBitmap? {
+    func rasterize(font: CTFont, glyph: CGGlyph) -> GlyphRasterizationResult {
         var glyphVar = glyph
         let rect = CTFontGetBoundingRectsForGlyphs(font, .default, &glyphVar, nil, 1)
+        guard rect.minX.isFinite, rect.minY.isFinite, rect.maxX.isFinite, rect.maxY.isFinite else {
+            return .transientFailure
+        }
         if rect.width <= 0 || rect.height <= 0 {
-            return nil
+            return .empty
         }
 
         let minX = floor(rect.origin.x)
@@ -19,7 +43,7 @@ final class CoreTextGlyphRasterizer {
         let width = Int(maxX - minX)
         let height = Int(maxY - minY)
         if width <= 0 || height <= 0 {
-            return nil
+            return .transientFailure
         }
 
         let bytesPerPixel = 4
@@ -64,7 +88,7 @@ final class CoreTextGlyphRasterizer {
             return true
         }
         if !drew {
-            return nil
+            return .transientFailure
         }
 
         var isColor = false
@@ -80,11 +104,11 @@ final class CoreTextGlyphRasterizer {
             idx += 4
         }
 
-        return GlyphBitmap(width: width,
-                           height: height,
-                           bearing: CGPoint(x: minX, y: minY),
-                           pixels: pixels,
-                           isColor: isColor)
+        return .bitmap(GlyphBitmap(width: width,
+                                   height: height,
+                                   bearing: CGPoint(x: minX, y: minY),
+                                   pixels: pixels,
+                                   isColor: isColor))
     }
 }
 #endif
