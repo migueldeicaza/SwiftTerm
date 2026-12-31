@@ -14,7 +14,6 @@
 		49C75E522419C917008977FE /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = 49C75E512419C917008977FE /* SwiftTerm */; };
 		49E855272427A3B400A3C3AB /* DebugViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E855262427A3B400A3C3AB /* DebugViewController.swift */; };
 		4A1B2C3D0000000000000102 /* IOBaselineHarness.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A1B2C3D0000000000000101 /* IOBaselineHarness.swift */; };
-		4A1B2C3D0000000000000104 /* ShellTemporaryDirectory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A1B2C3D0000000000000103 /* ShellTemporaryDirectory.swift */; };
 		4B1B2C3D0000000000000102 /* VTEBenchWorkloads in Frameworks */ = {isa = PBXBuildFile; productRef = 4B1B2C3D0000000000000101 /* VTEBenchWorkloads */; };
 		49F8A84024390F5200EF9C97 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49F8A83F24390F5200EF9C97 /* AppDelegate.swift */; };
 /* End PBXBuildFile section */
@@ -31,7 +30,6 @@
 		49C75E4D2419C7E9008977FE /* MacTerminal.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MacTerminal.entitlements; sourceTree = "<group>"; };
 		49E855262427A3B400A3C3AB /* DebugViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugViewController.swift; sourceTree = "<group>"; };
 		4A1B2C3D0000000000000101 /* IOBaselineHarness.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOBaselineHarness.swift; sourceTree = "<group>"; };
-		4A1B2C3D0000000000000103 /* ShellTemporaryDirectory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellTemporaryDirectory.swift; sourceTree = "<group>"; };
 		49F8A83F24390F5200EF9C97 /* AppDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		757B4637245840BF00CFAC62 /* SwiftTerm */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SwiftTerm; path = ..; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -90,7 +88,6 @@
 				49C75E4D2419C7E9008977FE /* MacTerminal.entitlements */,
 				49E855262427A3B400A3C3AB /* DebugViewController.swift */,
 				4A1B2C3D0000000000000101 /* IOBaselineHarness.swift */,
-				4A1B2C3D0000000000000103 /* ShellTemporaryDirectory.swift */,
 			);
 			path = MacTerminal;
 			sourceTree = "<group>";
@@ -177,7 +174,6 @@
 				49C75E442419C7E9008977FE /* ViewController.swift in Sources */,
 				49E855272427A3B400A3C3AB /* DebugViewController.swift in Sources */,
 				4A1B2C3D0000000000000102 /* IOBaselineHarness.swift in Sources */,
-				4A1B2C3D0000000000000104 /* ShellTemporaryDirectory.swift in Sources */,
 				49C75E462419C7E9008977FE /* Document.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

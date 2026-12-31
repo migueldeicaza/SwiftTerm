@@ -60,16 +60,11 @@ as a regular file (`t=f`). It can also suppress errors with `q=2`. Without
 permission lets the client read any regular file that the host can read.
 The trusted directory limit applies only to `temporaryFiles`.
 
-Create a private directory for each shell. Pass its path to the shell in
-`TMPDIR`. If directory creation fails, do not enable temporary file transfers.
+Kitty clients put temporary files in `TMPDIR`. Use the temporary directory of the
+user as the trusted directory, and pass the same path to the shell:
 
 ```swift
 let directory = FileManager.default.temporaryDirectory
-    .appendingPathComponent("swiftterm-\(UUID().uuidString)", isDirectory: true)
-try FileManager.default.createDirectory(
-    at: directory, withIntermediateDirectories: false,
-    attributes: [.posixPermissions: 0o700]
-)
 let graphics = KittyGraphicsConfiguration(
     localMediaPolicy: [.regularFiles, .temporaryFiles, .sharedMemory],
     trustedTemporaryDirectory: directory
@@ -79,25 +74,23 @@ let environment = Terminal.getEnvironmentVariables() + ["TMPDIR=\(directory.path
 ```
 
 Use `options` to create the terminal and `environment` to start its shell.
+`Terminal.getEnvironmentVariables()` does not include `TMPDIR`. If the shell has a
+different `TMPDIR`, SwiftTerm rejects the temporary files of its clients.
 
-The host creates the directory, so the host must remove it:
+The client can make SwiftTerm read and remove any file in the trusted directory
+if the file name contains `tty-graphics-protocol`. Do not use this text in the
+names of other files.
 
-- Remove the directory only if it is empty. Other programs also put files in
-  `TMPDIR`. The host did not create these files, so it must not delete them.
-  Use `rmdir`. Do not use `FileManager.removeItem(at:)`, which also deletes
-  the contents.
-- Try to remove the directory when the terminal closes or the shell exits.
-- Try again for all the directories when the application quits. If a macOS application
-  sets `NSSupportsSuddenTermination`, call
-  `ProcessInfo.disableSuddenTermination()` while a directory exists. If not,
-  macOS can stop the application before it removes the directories.
-- At launch, remove the empty directories that a crash or a forced quit left. Put the
-  process ID in the directory name, and remove a directory only if that process
-  does not exist.
+Do not give each shell of a desktop terminal its own `TMPDIR`:
 
-For an example that does all these steps, refer to
-`TerminalApp/MacTerminal/ShellTemporaryDirectory.swift` in the SwiftTerm
-repository.
+- Programs use `TMPDIR` to find each other. For example, `emacsclient` in one
+  terminal can fail to find an Emacs server that started in a different terminal.
+- A background program can continue after its shell exits. If the host removes the
+  directory, the program can no longer create temporary files.
+
+Use a private directory for each session only if the sessions must be isolated
+from each other, for example in a server that has many users. The host must then
+remove each directory when its session ends.
 
 SwiftTerm removes accepted temporary files and the names of shared memory
 objects that it decodes. Do not use a file or object that the host must keep.

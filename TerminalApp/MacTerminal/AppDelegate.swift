@@ -13,17 +13,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @IBOutlet var loggingMenuItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ aNotification: Notification) {
-        // Remove empty directories that a crash or a forced quit left.
-        DispatchQueue.global(qos: .utility).async {
-            ShellTemporaryDirectory.removeStale()
-        }
+        // Insert code here to initialize your application
     }
 
     func applicationWillTerminate(_ aNotification: Notification) {
         if let terminal = ViewController.lastTerminal {
             ViewController.closeTerminalUIWhenMetalIsIdle(terminal)
         }
-        ShellTemporaryDirectory.removeAll()
     }
 
 

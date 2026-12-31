@@ -7,9 +7,6 @@ Command-C goes to the program. Other MacTerminal menu shortcuts go to the
 program while it uses this protocol. In legacy keyboard mode, the menu
 shortcuts still work. The setting is in `ViewController.viewDidLoad`.
 
-MacTerminal gives each shell a private `TMPDIR` for Kitty image transfers. It
-removes the directory when the window closes, when the shell exits, and when the
-application quits. The next launch removes directories that a crash left.
-MacTerminal removes only empty directories, and does not delete files that other
-programs created. To do the same in your application, start with
-`ShellTemporaryDirectory.swift`.
+MacTerminal accepts Kitty images from the temporary directory of the user, and
+gives that directory to each shell in `TMPDIR`. All windows share the directory,
+so programs that use `TMPDIR` to find each other continue to work.
