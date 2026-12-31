@@ -74,7 +74,62 @@ struct ResetCursorTests {
         let afterDecscusrZero = terminal.makeRenderSnapshot(scope: .full).cursor
         #expect(afterDecscusrZero.style == .steadyBar)
         #expect(!afterDecscusrZero.blink)
-        #expect(delegate.styles == [.steadyBar, .steadyBlock, .steadyBar])
+
+        // DECSTR also restores the updated default after a program changes the cursor style.
+        terminal.feed(text: "\u{1b}[2 q")
+        #expect(terminal.makeRenderSnapshot(scope: .full).cursor.style == .steadyBlock)
+        if useParser {
+            terminal.feed(text: "\u{1b}[!p")
+        } else {
+            terminal.softReset()
+        }
+        let afterDECSTR = terminal.makeRenderSnapshot(scope: .full).cursor
+        #expect(afterDECSTR.style == .steadyBar)
+        #expect(!afterDECSTR.blink)
+        #expect(delegate.styles == [.steadyBar, .steadyBlock, .steadyBar, .steadyBlock, .steadyBar])
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func softResetRestoresCursor(useParser: Bool, defaultBlinks: Bool) {
+        let delegate = CursorDelegate()
+        let defaultStyle: CursorStyle = defaultBlinks ? .blinkUnderline : .steadyUnderline
+        let terminal = Terminal(delegate: delegate, options: TerminalOptions(cursorStyle: defaultStyle))
+        terminal.feed(text: "\u{1b}[?25l")
+        if defaultBlinks {
+            terminal.feed(text: "\u{1b}[6 q")
+        } else {
+            terminal.feed(text: "\u{1b}[?12h\u{1b}[5 q")
+        }
+        let overriddenCursor = terminal.makeRenderSnapshot(scope: .full).cursor
+        #expect(overriddenCursor.hidden)
+        #expect(overriddenCursor.blink == !defaultBlinks)
+
+        if useParser {
+            terminal.feed(text: "\u{1b}[!p")
+        } else {
+            terminal.softReset()
+        }
+
+        let cursor = terminal.makeRenderSnapshot(scope: .full).cursor
+        #expect(!cursor.hidden)
+        #expect(cursor.blink == defaultBlinks)
+        #expect(cursor.style == defaultStyle)
+        #expect(delegate.visibility == [false, true])
+        #expect(delegate.styles == [overriddenCursor.style, defaultStyle])
+    }
+
+    @Test(arguments: [false, true])
+    func softResetDisablesInsertModeOnBuffer(useParser: Bool) {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 12, rows: 4)
+        terminal.feed(text: "abcdef\r\u{1b}[4h")
+        if useParser {
+            terminal.feed(text: "\u{1b}[!p")
+        } else {
+            terminal.softReset()
+        }
+        // Bulk ASCII write must overwrite "ab" instead of shifting "abcdef" right.
+        terminal.feed(text: "XY")
+        TerminalTestHarness.assertLineText(terminal.buffer, row: 0, equals: "XYcdef")
     }
 
 #if os(macOS) || os(iOS)
@@ -92,6 +147,12 @@ struct ResetCursorTests {
         #expect(view.terminalStateSnapshot().cursorStyle == .steadyBlock)
 
         view.feed(text: "\u{1b}[0 q")
+        #expect(view.terminalStateSnapshot().cursorStyle == .steadyBar)
+
+        view.feed(text: "\u{1b}[2 q")
+        #expect(view.terminalStateSnapshot().cursorStyle == .steadyBlock)
+
+        view.feed(text: "\u{1b}[!p")
         #expect(view.terminalStateSnapshot().cursorStyle == .steadyBar)
     }
 #endif
