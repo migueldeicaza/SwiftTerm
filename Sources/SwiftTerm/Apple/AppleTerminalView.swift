@@ -2159,8 +2159,8 @@ extension TerminalView {
         frameSignal.markDirty()
     }
 
-    /// Changes the default cursor style used by full resets (RIS) and
-    /// `CSI 0 SP q`, without changing the current cursor style.
+    /// Changes the default cursor style used by full resets (RIS), soft resets
+    /// (DECSTR), and `CSI 0 SP q`, without changing the current cursor style.
     public func setDefaultCursorStyle(_ style: CursorStyle) {
         renderOwner.setDefaultCursorStyle(style)
     }
@@ -5527,12 +5527,13 @@ extension TerminalView {
                 rows: rows,
                 cellWidth: cellPixels.width,
                 cellHeight: cellPixels.height)
-            terminal.softReset()
+            terminal.softResetPreservingCursorStyle()
             // Search positions and highlight ranges are for the old layout.
             search?.invalidate()
         }
         terminalDelegate?.sizeChanged(source: self, newCols: cols, newRows: rows)
         updateScroller()
+        frameDriver.markDirty()
     }
 
     /**

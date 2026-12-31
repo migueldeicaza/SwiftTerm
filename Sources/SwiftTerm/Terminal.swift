@@ -609,6 +609,21 @@ open class Terminal {
         }
     }
 
+    /// Clears all active attached selections, e.g. when a full reset replaces
+    /// the buffers.
+    private func clearActiveSelections ()
+    {
+        guard activeSelectionCount > 0 else {
+            return
+        }
+        let currentSelections = selections
+        for entry in currentSelections {
+            if entry.value.active {
+                entry.value.selectNone ()
+            }
+        }
+    }
+
     private func repairWideCellsForColumnRestrictedShift (row: Int)
     {
         let line = buffer.lines [row]
@@ -1518,9 +1533,11 @@ open class Terminal {
         _rows = max (options.rows, MINIMUM_ROWS)
         
         if isReset {
+            readingBuffer.reset()
             clearRepeatGraphic()
             clearProgramStatus()
             resetMousePointerShapes()
+            clearActiveSelections()
             // A full reset clears both screens — including the alternate screen
             // when it is not active — and returns to the normal screen without
             // copying cursor or pending-wrap state across buffers (unlike
@@ -1529,6 +1546,7 @@ open class Terminal {
             resetNormalBuffer()
             resetAltBuffer()
             _buffer = normalBuffer
+            TinyAtom.release(codes: payloads.releaseAll())
             kittyGraphicsState.activeIsAlternate = false
             kittyGraphicsDidActivateScreen()
             cursorStartsNewGrapheme = true
@@ -1542,11 +1560,15 @@ open class Terminal {
         // modes
         applicationKeypad = false
         applicationCursor = false
+        sendFocus = false
         keyboardActionMode = false
         sendReceiveMode = true
         backarrowKeyMode = false
         setReverseColors(false)
         originMode = false
+        reverseWraparound = false
+        reverseWraparoundExtended = false
+        smoothScroll = false
         
         setMarginMode(false)
         setInsertMode(false)
@@ -1566,6 +1588,12 @@ open class Terminal {
         if isReset {
             savedPrivateModes.removeAll()
             cold.clearSavedMouseState()
+            cold.hasActiveProgressReport = false
+            terminalTitleStack.removeAll()
+            terminalIconStack.removeAll()
+            terminalTitle = ""
+            iconTitle = ""
+            hostCurrentDocument = nil
 #if !SWIFTTERM_EMBEDDED
             kittyClipboardProtocol?.clear()
 #endif
@@ -1583,6 +1611,7 @@ open class Terminal {
         
         mouseModeChangesDeferred = true
         mouseMode = .off
+        mouseProtocol = .x10
         mouseShiftCapture = false
         mouseModeChangesDeferred = false
         tdel?.mouseModeChanged (source: self)
@@ -4098,6 +4127,10 @@ open class Terminal {
         var savedMouseMode: MouseMode? = nil
         var savedMouseProtocol: MouseProtocolEncoding? = nil
 
+        /// Whether an OSC 9;4 progress report is currently live (i.e. last
+        /// report was not `.remove`), so RIS can emit a single `.remove`.
+        var hasActiveProgressReport = false
+
         func clearSavedMouseState() {
             savedX10MouseMode = nil
             savedMouseMode = nil
@@ -4334,6 +4367,7 @@ open class Terminal {
             return false
         }
 
+        cold.hasActiveProgressReport = report.state != .remove
         tdel?.progressReport(source: self, report: report)
         return true
     }
@@ -6009,7 +6043,8 @@ open class Terminal {
     }
 
     /// Changes the default cursor style used by full resets (RIS, `ESC c` /
-    /// `resetToInitialState()`) and `CSI 0 SP q` (DECSCUSR with parameter 0).
+    /// `resetToInitialState()`), soft resets (DECSTR, `CSI ! p` / `softReset()`),
+    /// and `CSI 0 SP q` (DECSCUSR with parameter 0).
     ///
     /// This updates only the default; the current cursor style is unchanged
     /// until a reset or `CSI 0 SP q` occurs.
@@ -6679,15 +6714,20 @@ open class Terminal {
     // http://vt100.net/docs/vt220-rm/table4-10.html
     //
     /* ! - CSI ! p   Soft terminal reset (DECSTR). */
-    func cmdSoftReset ()
+    func cmdSoftReset (resetCursorStyle: Bool = true)
     {
         setCurrentBidiState(options.initialBidiState)
         bidiArrowKeySwap = options.initialBidiArrowKeySwap
         for mode in [1243, 2500, 2501] {
             savedPrivateModes.removeValue(forKey: mode)
         }
+        let wasCursorHidden = cursorHidden
+        let paletteModified = ansiColors != defaultAnsiColors
         cursorHidden = false
-        insertMode = false
+        if resetCursorStyle {
+            cursorBlink = false
+        }
+        setInsertMode(false)
         keyboardActionMode = false
         sendReceiveMode = true
         backarrowKeyMode = false
@@ -6716,8 +6756,15 @@ open class Terminal {
         conformance = .vt500
         activeHyperlink = nil
         lineFeedMode = options.convertEol
-        resetAllColors()
-        tdel?.showCursor(source: self)
+        if paletteModified {
+            resetAllColors()
+        }
+        if wasCursorHidden {
+            tdel?.showCursor(source: self)
+        }
+        if resetCursorStyle {
+            setCursorStyle(defaultCursorStyle)
+        }
         // MIGUEL TODO:
         // TODO: audit any new variables, those in setup might be useful
     }
@@ -6727,6 +6774,13 @@ open class Terminal {
     public func softReset ()
     {
         cmdSoftReset()
+    }
+
+    /// Soft-reset path used by `TerminalView.resize(cols:rows:)`, which must not
+    /// clobber a cursor shape or blink state set by the running application or host.
+    func softResetPreservingCursorStyle ()
+    {
+        cmdSoftReset(resetCursorStyle: false)
     }
     
     //
@@ -8766,18 +8820,32 @@ open class Terminal {
     /// for a soft reset see `softReset`
     public func resetToInitialState ()
     {
+        // Only reset the parser when called outside an active parse; resetting
+        // during a delegate callback inside `parse` would drop any trailing
+        // incomplete escape sequence in the same chunk.
+        if parseDepth == 0 {
+            parser.reset (self)
+        }
         setCurrentBidiState(options.initialBidiState)
         bidiArrowKeySwap = options.initialBidiArrowKeySwap
         options.rows = rows
         options.cols = cols
         let wasCursorHidden = cursorHidden
         let hadDirectory = hostCurrentDirectory != nil
+        let hadDocument = hostCurrentDocument != nil
+        let hadTitle = !terminalTitle.isEmpty
+        let hadIconTitle = !iconTitle.isEmpty
+        let hadProgressReport = cold.hasActiveProgressReport
+        let paletteModified = ansiColors != defaultAnsiColors
         setup (isReset: true)
+        if paletteModified {
+            resetAllColors ()
+        }
         clearAllKittyImages()
-        setCursorStyle(defaultCursorStyle)
         if wasCursorHidden {
             tdel?.showCursor(source: self)
         }
+        setCursorStyle(defaultCursorStyle)
         refresh (startRow: 0, endRow: rows-1)
         syncScrollArea ()
         // A full reset replaces the buffer, so the view's scroll geometry — which
@@ -8790,6 +8858,18 @@ open class Terminal {
         tdel?.bufferActivated (source: self)
         if hadDirectory {
             tdel?.hostCurrentDirectoryUpdated(source: self)
+        }
+        if hadDocument {
+            tdel?.hostCurrentDocumentUpdated(source: self)
+        }
+        if hadTitle {
+            tdel?.setTerminalTitle(source: self, title: "")
+        }
+        if hadIconTitle {
+            tdel?.setTerminalIconTitle(source: self, title: "")
+        }
+        if hadProgressReport {
+            tdel?.progressReport(source: self, report: ProgressReport(state: .remove, progress: nil))
         }
     }
 
