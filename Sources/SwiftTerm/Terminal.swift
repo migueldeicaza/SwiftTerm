@@ -457,7 +457,7 @@ open class Terminal {
         set { _options = newValue }
     }
     private var _options: TerminalOptions
-    private let defaultCursorStyle: CursorStyle
+    private var defaultCursorStyle: CursorStyle
 
     /// Accept OSC 8 hyperlinks. Changes take effect without a terminal reset.
     /// Implicit URL and path detection remain available when this is false.
@@ -6006,6 +6006,16 @@ open class Terminal {
             options.cursorStyle = style
             tdel?.cursorStyleChanged(source: self, newStyle: style)
         }
+    }
+
+    /// Changes the default cursor style used by full resets (RIS, `ESC c` /
+    /// `resetToInitialState()`) and `CSI 0 SP q` (DECSCUSR with parameter 0).
+    ///
+    /// This updates only the default; the current cursor style is unchanged
+    /// until a reset or `CSI 0 SP q` occurs.
+    public func setDefaultCursorStyle (_ style: CursorStyle)
+    {
+        defaultCursorStyle = style
     }
     
     //

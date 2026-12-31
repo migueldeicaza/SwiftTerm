@@ -2159,6 +2159,12 @@ extension TerminalView {
         frameSignal.markDirty()
     }
 
+    /// Changes the default cursor style used by full resets (RIS) and
+    /// `CSI 0 SP q`, without changing the current cursor style.
+    public func setDefaultCursorStyle(_ style: CursorStyle) {
+        renderOwner.setDefaultCursorStyle(style)
+    }
+
     /// Strategy used to derive palette entries 16 through 255.
     public var ansi256PaletteStrategy: Ansi256PaletteStrategy {
         get { renderOwner.ansi256PaletteStrategy() }

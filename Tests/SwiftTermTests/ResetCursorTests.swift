@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import SwiftTerm
 
@@ -41,4 +42,57 @@ struct ResetCursorTests {
         #expect(delegate.visibility == [false, true])
         #expect(delegate.styles == [overriddenCursor.style, defaultStyle])
     }
+
+    @Test(arguments: [false, true])
+    func setDefaultCursorStyleUpdatesRISAndDecscusrZeroWithoutChangingCurrent(useParser: Bool) {
+        let delegate = CursorDelegate()
+        let terminal = Terminal(delegate: delegate, options: TerminalOptions(cursorStyle: .blinkBlock))
+
+        terminal.setDefaultCursorStyle(.steadyBar)
+
+        // Changing the default must not change the current cursor style or emit a change.
+        let beforeReset = terminal.makeRenderSnapshot(scope: .full).cursor
+        #expect(beforeReset.style == .blinkBlock)
+        #expect(beforeReset.blink)
+        #expect(delegate.styles.isEmpty)
+
+        // RIS restores the updated default.
+        if useParser {
+            terminal.feed(text: "\u{1b}c")
+        } else {
+            terminal.resetToInitialState()
+        }
+        let afterRIS = terminal.makeRenderSnapshot(scope: .full).cursor
+        #expect(afterRIS.style == .steadyBar)
+        #expect(!afterRIS.blink)
+        #expect(delegate.styles == [.steadyBar])
+
+        // CSI 0 SP q also restores the updated default after a program changes the cursor style.
+        terminal.feed(text: "\u{1b}[2 q")
+        #expect(terminal.makeRenderSnapshot(scope: .full).cursor.style == .steadyBlock)
+        terminal.feed(text: "\u{1b}[0 q")
+        let afterDecscusrZero = terminal.makeRenderSnapshot(scope: .full).cursor
+        #expect(afterDecscusrZero.style == .steadyBar)
+        #expect(!afterDecscusrZero.blink)
+        #expect(delegate.styles == [.steadyBar, .steadyBlock, .steadyBar])
+    }
+
+#if os(macOS) || os(iOS)
+    @MainActor
+    @Test func terminalViewSetDefaultCursorStyleUpdatesRISAndDecscusrZero() {
+        let view = TerminalView(frame: .zero, options: TerminalOptions(cursorStyle: .blinkBlock))
+
+        view.setDefaultCursorStyle(.steadyBar)
+        #expect(view.terminalStateSnapshot().cursorStyle == .blinkBlock)
+
+        view.feed(text: "\u{1b}c")
+        #expect(view.terminalStateSnapshot().cursorStyle == .steadyBar)
+
+        view.feed(text: "\u{1b}[2 q")
+        #expect(view.terminalStateSnapshot().cursorStyle == .steadyBlock)
+
+        view.feed(text: "\u{1b}[0 q")
+        #expect(view.terminalStateSnapshot().cursorStyle == .steadyBar)
+    }
+#endif
 }

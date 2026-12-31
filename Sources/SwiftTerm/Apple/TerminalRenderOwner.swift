@@ -425,6 +425,13 @@ final class TerminalRenderOwner: Sendable {
         }
     }
 
+    func setDefaultCursorStyle(_ style: CursorStyle) {
+        guard let terminal = currentSession()?.terminal else { return }
+        terminal.terminalLock.withLock {
+            terminal.setDefaultCursorStyle(style)
+        }
+    }
+
     func updateColorScheme(_ colorScheme: TerminalColorScheme, notify: Bool) {
         guard let terminal = currentSession()?.terminal else { return }
         terminal.terminalLock.withLock {
