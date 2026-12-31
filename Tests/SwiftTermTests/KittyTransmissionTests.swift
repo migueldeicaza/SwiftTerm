@@ -126,6 +126,49 @@ final class KittyTransmissionTests {
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
     }
 
+    @Test func testTemporaryFileMarkerInClientDirectory() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let client = dir.appendingPathComponent("tgk-123-tty-graphics-protocol", isDirectory: true)
+        try FileManager.default.createDirectory(at: client, withIntermediateDirectories: false)
+        let graphics = KittyGraphicsConfiguration(localMediaPolicy: .temporaryFiles, trustedTemporaryDirectory: dir)
+        let (t, delegate) = TerminalTestHarness.makeTerminal(cols: 10, rows: 5, kittyGraphics: graphics)
+
+        // tg doctor names its probe "probe". Frame files have short sequence numbers.
+        for (action, name) in [("q", "probe"), ("T", "1")] {
+            let file = client.appendingPathComponent(name)
+            try Data([1, 2, 3]).write(to: file)
+            delegate.clearSentData()
+            sendKitty(terminal: t, control: "a=\(action),i=1,f=24,t=t,s=1,v=1,S=3",
+                      payload: Data(file.path.utf8))
+            #expect(delegate.sentData.last == Array("\u{1b}_Gi=1;OK\u{1b}\\".utf8))
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+            let image = t.kittyGraphicsRenderSnapshot().imagesById[1]
+            if action == "q" {
+                #expect(image == nil)
+            } else {
+                #expect(image?.rgba == [1, 2, 3, 255])
+            }
+        }
+    }
+
+    @Test func testTemporaryFileMarkerMustSurviveResolutionBelowTrustedRoot() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let root = dir.appendingPathComponent("tty-graphics-protocol-root", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let file = root.appendingPathComponent("unmarked")
+        try Data([1, 2, 3]).write(to: file)
+        let link = root.appendingPathComponent("tty-graphics-protocol-link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        let t = makeTerminal(trustedTemporaryDirectory: root)
+        for url in [file, link] {
+            sendKitty(terminal: t, control: "i=1,f=24,t=t,s=1,v=1,S=3", payload: Data(url.path.utf8))
+            #expect(t.kittyGraphicsState.imagesById[1] == nil)
+            #expect(FileManager.default.fileExists(atPath: file.path))
+        }
+    }
+
     @Test(arguments: ["q", "T"])
     func testKittenTemporaryFile(action: String) throws {
         let dir = try makeTempDir()

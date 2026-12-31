@@ -45,8 +45,8 @@ the media that the session needs:
 - ``KittyGraphicsConfiguration/LocalMediaPolicy/regularFiles`` lets the client
   name a regular file that the host can read.
 - ``KittyGraphicsConfiguration/LocalMediaPolicy/temporaryFiles`` accepts files
-  only in ``KittyGraphicsConfiguration/trustedTemporaryDirectory``. The base
-  name must contain `tty-graphics-protocol`.
+  only in ``KittyGraphicsConfiguration/trustedTemporaryDirectory``. The resolved
+  path below that directory must contain `tty-graphics-protocol`.
 - ``KittyGraphicsConfiguration/LocalMediaPolicy/sharedMemory`` lets the client
   name a POSIX shared-memory object. The name can include an app group on macOS.
 
@@ -77,9 +77,10 @@ Use `options` to create the terminal and `environment` to start its shell.
 `Terminal.getEnvironmentVariables()` does not include `TMPDIR`. If the shell has a
 different `TMPDIR`, SwiftTerm rejects the temporary files of its clients.
 
-The client can make SwiftTerm read and remove any file in the trusted directory
-if the file name contains `tty-graphics-protocol`. Do not use this text in the
-names of other files.
+The marker `tty-graphics-protocol` can be in the file name or a subdirectory
+name. For example, `tg doctor` puts its `probe` file in a marked subdirectory.
+A client can ask SwiftTerm to read and remove any regular file in that
+subdirectory. Keep unrelated files outside marked subdirectories.
 
 Do not give each shell of a desktop terminal its own `TMPDIR`:
 

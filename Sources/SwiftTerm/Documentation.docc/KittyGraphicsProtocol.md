@@ -82,7 +82,9 @@ Direct payloads (`t=d`) are always eligible. A host must opt in to regular
 files (`t=f`), temporary files (`t=t`), and POSIX shared memory (`t=s`). The
 default policy permits direct payloads only. Temporary files also require a
 trusted temporary directory. The resolved path must identify a regular file
-in that directory. The file name must contain `tty-graphics-protocol`.
+in that directory. The file name or a subdirectory name below the trusted
+directory must contain `tty-graphics-protocol`. A marker in the trusted
+directory name alone does not qualify.
 
 SwiftTerm accepts local names with or without Base64 padding. A shared
 memory name must have one leading slash and no other slash. SwiftTerm
