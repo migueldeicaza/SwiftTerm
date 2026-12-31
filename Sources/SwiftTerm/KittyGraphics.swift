@@ -3009,6 +3009,9 @@ extension Terminal {
     /// Removes the placements on the screen rows, then each image of this screen that has no
     /// placement, as Ghostty does for a full-screen erase. Placements in scrollback, virtual
     /// placements, and the other screen stay.
+    ///
+    /// A relative placement goes when it is on the screen, as in kitty. Its parent can stay,
+    /// because the parent is virtual or in scrollback.
     func clearKittyImagesOnScreen() {
         let store = kittyGraphicsStore
         guard !store.placementsByKey.isEmpty else {
@@ -3017,17 +3020,58 @@ extension Terminal {
         }
         let cellSize = currentKittyCellSize()
         let screenTop = buffer.yBase
-        let screenBottom = buffer.yBase + rows - 1
+        var resolved: [KittyPlacementKey: (row: Int, col: Int)] = [:]
         // Only the rows decide: after DECCOLM, a placement can start past the right edge.
-        // Relative placements go with their parents (removeOrphanedKittyPlacements).
+        // There is no test for the last row: a placement is below it only after the screen
+        // became shorter, and it must not come back when the screen becomes taller.
         _ = removePlacementRecords { record in
-            guard !record.isVirtual, record.parentImageId == nil else { return false }
+            guard !record.isVirtual else { return false }
+            var visiting = Set<KittyPlacementKey>()
+            guard let position = resolveKittyPlacementPosition(
+                for: record.key,
+                positions: [:],
+                resolved: &resolved,
+                visiting: &visiting) else { return true }
             let rowSpan = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize).rows
-            let bottom = record.row + max(1, rowSpan) - 1
-            return record.row <= screenBottom && bottom >= screenTop
+            return saturatingSpanEnd(origin: position.row, length: rowSpan) >= screenTop
         }
         _ = removeOrphanedKittyPlacements()
         cleanupUnusedKittyImages()
+    }
+
+    /// Removes the placements that are fully in the first `count` rows of the active buffer,
+    /// and moves the others up by `count` rows. ED 3 calls this when it removes these rows.
+    ///
+    /// The images stay, as they do when the scrollback buffer recycles a row.
+    func eraseKittyPlacementsInScrollback(rowCount count: Int) {
+        let store = kittyGraphicsStore
+        guard count > 0, !store.placementsByKey.isEmpty else { return }
+        let cellSize = currentKittyCellSize()
+        var resolved: [KittyPlacementKey: (row: Int, col: Int)] = [:]
+        // The position of a relative placement comes from its parent, so find the placements
+        // to remove before the anchors move.
+        _ = removePlacementRecords { record in
+            guard !record.isVirtual else { return false }
+            var visiting = Set<KittyPlacementKey>()
+            guard let position = resolveKittyPlacementPosition(
+                for: record.key,
+                positions: [:],
+                resolved: &resolved,
+                visiting: &visiting) else { return false }
+            let rowSpan = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize).rows
+            return saturatingSpanEnd(origin: position.row, length: rowSpan) < count
+        }
+        _ = removeOrphanedKittyPlacements()
+
+        // A virtual placement moves too: it can be the parent of a relative placement.
+        var moved = false
+        for (key, record) in store.placementsByKey where record.parentImageId == nil {
+            store.placementsByKey[key]?.row = record.row - count
+            moved = true
+        }
+        if moved {
+            _ = nextKittyGeneration()
+        }
     }
 
     private func resetKittyGraphicsStore(_ store: KittyGraphicsScreenState) {
