@@ -788,6 +788,37 @@ final class LocalProcessLifecycleTests: XCTestCase {
                        "Without any PATH, the system directories are used")
     }
 
+    func testLookupInPathGivesTheChildThePathThatWasSearched() throws {
+        let files = FileManager.default
+        let bin = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: bin) }
+        try files.createDirectory(at: bin, withIntermediateDirectories: true)
+        // Like npm, which starts with "#!/usr/bin/env node": env must find the
+        // helper in the PATH of the child.
+        let helper = "swiftterm-lookup-helper"
+        let name = "swiftterm-lookup-env-test"
+        for (program, script) in [(helper, "#!/bin/sh\nexit 7\n"), (name, "#!/usr/bin/env \(helper)\n")] {
+            let url = bin.appendingPathComponent(program)
+            try Data(script.utf8).write(to: url)
+            try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+
+        let path = getenv("PATH").map { String(cString: $0) }
+        defer { if let path { setenv("PATH", path, 1) } else { unsetenv("PATH") } }
+        setenv("PATH", "\(bin.path):/usr/bin:/bin", 1)
+        XCTAssertEqual(exitCode(of: name, lookupInPath: true), 7,
+                       "Without a PATH for the child, the child must get the PATH that was searched")
+        XCTAssertEqual(exitCode(of: bin.appendingPathComponent(name).path, lookupInPath: true), 7,
+                       "A program given as a path must get the same PATH")
+        XCTAssertEqual(exitCode(of: bin.appendingPathComponent(name).path), 127,
+                       "Without the option, the environment of the child must not change")
+
+        let printPath = ["-c", "test \"$PATH\" = /usr/bin:/bin && exit 7"]
+        XCTAssertEqual(exitCode(
+            of: "sh", args: printPath, environment: ["PATH=/usr/bin:/bin"], lookupInPath: true), 7,
+            "A PATH that the caller sets for the child must not change")
+    }
+
     private func exitCode(
         of executable: String,
         args: [String] = [],
