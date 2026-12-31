@@ -79,8 +79,8 @@ different `TMPDIR`, SwiftTerm rejects the temporary files of its clients.
 
 The marker `tty-graphics-protocol` can be in the file name or a subdirectory
 name. For example, `tg doctor` puts its `probe` file in a marked subdirectory.
-A client can ask SwiftTerm to read and remove any regular file in that
-subdirectory. Keep unrelated files outside marked subdirectories.
+A client can ask SwiftTerm to read and remove any regular file at any depth
+below that subdirectory. Keep unrelated files outside marked subdirectories.
 
 Do not give each shell of a desktop terminal its own `TMPDIR`:
 
