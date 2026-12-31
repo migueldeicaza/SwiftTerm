@@ -49,18 +49,56 @@ public class PseudoTerminalHelpers {
         array.base.deallocate()
     }
 
+    /// Returns `name` if it has a slash, else its first executable match in
+    /// `path`, else an empty string, which `execve` rejects.
+    ///
+    /// This runs before the fork: Darwin has no `execvpe`, and the child must
+    /// not allocate.
+    private static func findInPath(_ name: String, path: String, currentDirectory: String?) -> String {
+        guard !name.contains("/") else { return name }
+        // chdir("") fails, so the child then stays in the directory of the parent.
+        let directory = currentDirectory.flatMap { $0.isEmpty ? nil : $0 } ?? "."
+        for entry in path.split(separator: ":", omittingEmptySubsequences: false) {
+            // An empty entry is the child's directory.
+            let candidate = entry.isEmpty ? "./\(name)" : "\(entry)/\(name)"
+            // execve runs after chdir, so check relative entries from there.
+            let file = candidate.hasPrefix("/") ? candidate : "\(directory)/\(candidate)"
+            // access(X_OK) also accepts directories and, for root on macOS, files
+            // without an execute bit. execve rejects both.
+            var info = stat()
+            if stat(file, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, (info.st_mode & 0o111) != 0, access(file, X_OK) == 0 {
+                return candidate
+            }
+        }
+        return ""
+    }
+
     /**
      * This method both forks and executes the provided command under a Pseudo Terminal (pty)
      * - Parameter andExec: the name of the executable to run
      * - Parameter args: arguments to be passed to the executable
      * - Parameter env: the environment variables for the child process
+     * - Parameter lookupInPath: if true, an executable name without a slash is looked up in the `PATH` of `env`, or of this process when `env` has none (`/usr/bin:/bin` if neither has one). Relative entries start at `currentDirectory`. When `env` has no `PATH`, the child also gets the one used here, so that it can find other programs, such as the interpreter of a `#!/usr/bin/env` script. If false, the executable is used as a path.
      * - Parameter desiredWindowSize: the window size that will be set on the pseudo terminal.
      *
      * - Returns: nil on error, or a tuple containing the process ID, and the file descriptor to the primary side of the newly created pseudo-terminal.
      * The primary descriptor is close-on-exec. On nil, `errno` has the cause.
      */
-    public static func fork (andExec: String, args: [String], env: [String], currentDirectory: String? = nil, desiredWindowSize: inout winsize) -> (pid: pid_t, masterFd: Int32)?
+    public static func fork (andExec: String, args: [String], env: [String], currentDirectory: String? = nil, lookupInPath: Bool = false, desiredWindowSize: inout winsize) -> (pid: pid_t, masterFd: Int32)?
     {
+        var env = env
+        var executable = andExec
+        if lookupInPath {
+            let path: String
+            if let entry = env.first(where: { $0.hasPrefix("PATH=") }) {
+                path = String(entry.dropFirst(5))
+            } else {
+                path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+                env.append("PATH=\(path)")
+            }
+            executable = findInPath(andExec, path: path, currentDirectory: currentDirectory)
+        }
+
         guard let cArgs = allocateCStringArray(args) else {
             return nil
         }
@@ -68,7 +106,7 @@ public class PseudoTerminalHelpers {
             freeCStringArray(cArgs)
             return nil
         }
-        guard let cExecutable = strdup(andExec) else {
+        guard let cExecutable = strdup(executable) else {
             freeCStringArray(cEnv)
             freeCStringArray(cArgs)
             return nil
