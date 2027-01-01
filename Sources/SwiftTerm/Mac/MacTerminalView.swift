@@ -2927,6 +2927,8 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         // host-selected themes and terminal foreground-color changes.
         let display = NSMutableAttributedString(attributedString: markedTextStorage)
         let fullRange = NSRange(location: 0, length: display.length)
+        display.removeAttribute(.underlineStyle, range: fullRange)
+        display.removeAttribute(.underlineColor, range: fullRange)
         display.addAttributes([
             .font: fontSet.normal,
             .foregroundColor: caretColors.foreground,
