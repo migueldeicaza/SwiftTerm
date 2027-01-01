@@ -85,6 +85,8 @@ struct KittyPlacementRecord {
     var pixelOffsetX: Int
     var pixelOffsetY: Int
     var col: Int
+    /// The absolute buffer row. For a virtual placement this does not include the rows that the
+    /// scrollback dropped: read it with `KittyGraphicsScreenState.row(of:)`.
     var row: Int
     var cols: Int
     var rows: Int
@@ -206,6 +208,19 @@ final class KittyGraphicsScreenState {
     var generation: UInt64 = 0
     var nextToken: UInt64 = 1
     var nextInsertionOrder: UInt64 = 1
+    /// The number of rows that the full scrollback dropped. A program can leave many virtual
+    /// placements behind, so a dropped row changes this count and not each of their records.
+    var droppedRows = 0
+
+    /// The absolute buffer row of a placement that is not relative.
+    func row(of record: KittyPlacementRecord) -> Int {
+        record.isVirtual ? record.row - droppedRows : record.row
+    }
+
+    /// The value of `KittyPlacementRecord.row` for a placement at the absolute buffer row `row`.
+    func recordRow(_ row: Int, isVirtual: Bool) -> Int {
+        isVirtual ? row + droppedRows : row
+    }
 }
 
 final class KittyGraphicsState {
@@ -2344,7 +2359,7 @@ extension Terminal {
 
         var base: (row: Int, col: Int)?
         if record.isVirtual {
-            base = (row: record.row, col: record.col)
+            base = (row: kittyGraphicsState.active.row(of: record), col: record.col)
         } else if let pos = positions[key] {
             base = pos
         } else {
@@ -2863,7 +2878,7 @@ extension Terminal {
         let tracker = BufferCellTracker()
         for (key, record) in store.placementsByKey where record.parentImageId == nil {
             let rowSpan = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize).rows
-            tracker.addObject(row: record.row, col: record.col, rowCount: rowSpan, in: buffer)
+            tracker.addObject(row: store.row(of: record), col: record.col, rowCount: rowSpan, in: buffer)
             keys.append(key)
         }
 
@@ -2877,8 +2892,9 @@ extension Terminal {
                 lost.insert(key)
                 continue
             }
-            if record.row != cell.row || record.col != cell.col {
-                store.placementsByKey[key]?.row = cell.row
+            let row = store.recordRow(cell.row, isVirtual: record.isVirtual)
+            if record.row != row || record.col != cell.col {
+                store.placementsByKey[key]?.row = row
                 store.placementsByKey[key]?.col = cell.col
                 moved = true
             }
@@ -2913,29 +2929,47 @@ extension Terminal {
 
     /// Translate absolute row anchors when the bounded scrollback buffer
     /// recycles its oldest row.
+    ///
+    /// This runs for each line of output when the scrollback is full, so it does not write the
+    /// records of virtual placements, and it does not change the generation for them if they
+    /// have no relative placements: nothing that a renderer draws uses their row.
     func trimKittyPlacementRows() {
         let store = kittyGraphicsStore
         guard !store.placementsByKey.isEmpty else { return }
+        store.droppedRows += 1
         let cellSize = currentKittyCellSize()
         var removals = Set<KittyPlacementKey>()
         var moved = false
         for (key, original) in store.placementsByKey {
-            // A virtual placement moves too: it can be the parent of a relative placement.
-            guard original.parentImageId == nil else { continue }
-            let rowSpan = kittyPlacementMetrics(for: original, in: store, cellSize: cellSize).rows
-            store.placementsByKey[key]?.row = original.row - 1
-            moved = true
-            // A virtual placement stays above the buffer, so find it only when it leaves.
-            let rowsLeft = original.row - 1 + max(1, rowSpan)
-            if original.isVirtual ? rowsLeft == 0 : rowsLeft <= 0 {
-                removals.insert(key)
+            if let parentImageId = original.parentImageId {
+                let parentKey = KittyPlacementKey(
+                    imageId: parentImageId,
+                    placementId: original.parentPlacementId ?? 0,
+                    isAnonymous: original.parentPlacementIsAnonymous)
+                guard let parent = store.placementsByKey[parentKey], parent.isVirtual else { continue }
+                moved = true
+                // The parent stays above the buffer, so find it only when it leaves.
+                let rowSpan = kittyPlacementMetrics(for: parent, in: store, cellSize: cellSize).rows
+                if store.row(of: parent) + max(1, rowSpan) == 0 {
+                    removals.insert(parentKey)
+                }
+                continue
             }
-        }
-        if moved {
-            _ = nextKittyGeneration()
+            guard !original.isVirtual else { continue }
+            let rowSpan = kittyPlacementMetrics(for: original, in: store, cellSize: cellSize).rows
+            var record = original
+            record.row -= 1
+            if record.row + max(1, rowSpan) <= 0 {
+                removals.insert(key)
+            } else {
+                store.placementsByKey[key] = record
+                moved = true
+            }
         }
         if !removals.isEmpty {
             removeKittyPlacementsOutsideBuffer(removals)
+        } else if moved {
+            _ = nextKittyGeneration()
         }
     }
 
@@ -2983,7 +3017,7 @@ extension Terminal {
                                           pixelOffsetX: pixelOffsetX,
                                           pixelOffsetY: pixelOffsetY,
                                           col: col,
-                                          row: row,
+                                          row: store.recordRow(row, isVirtual: isVirtual),
                                           cols: cols,
                                           rows: rows,
                                           zIndex: zIndex,
@@ -3151,6 +3185,7 @@ extension Terminal {
         store.imagesById.removeAll()
         store.imageNumbers.removeAll()
         store.placementsByKey.removeAll()
+        store.droppedRows = 0
         store.totalImageBytes = 0
         store.nextImageAccessTick = 1
         store.nextImplicitImageId = 0x8000_0000
@@ -3241,7 +3276,7 @@ extension Terminal {
 
     private func removePlacementRecords(_ predicate: (KittyPlacementRecord) -> Bool) -> Set<KittyPlacementKey> {
         // `clearKittyImages(in:isAlternateBuffer:)` and
-        // `keepKittyPlacementsOnText(in:reflowingTo:_:)` point the state at
+        // `keepKittyPlacementsOnText(in:_:)` point the state at
         // the other screen around this call, so read `active` rather than the
         // `kittyGraphicsStore` accessor, which would point it back.
         let store = kittyGraphicsState.active
@@ -4154,7 +4189,7 @@ extension Terminal {
                 position = relativePosition
             } else {
                 guard record.isAlternateBuffer == isAlternate else { continue }
-                position = (row: record.row, col: record.col)
+                position = (row: store.row(of: record), col: record.col)
             }
 
             let sourceX = max(0, min(record.sourceX, image.width))

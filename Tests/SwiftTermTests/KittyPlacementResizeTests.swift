@@ -39,7 +39,8 @@ final class KittyPlacementResizeTests {
             }
         }
         #expect(mark != nil, sourceLocation: sourceLocation)
-        #expect(placement(t).map { [$0.row, $0.col] } == mark, sourceLocation: sourceLocation)
+        let store = t.kittyGraphicsState.primary
+        #expect(placement(t).map { [store.row(of: $0), $0.col] } == mark, sourceLocation: sourceLocation)
     }
 
     @Test func narrower() {
@@ -308,6 +309,32 @@ final class KittyPlacementResizeTests {
         t.feed(text: "\r\n")
         #expect(placement(t, image: 2) == nil)
         #expect(placement(t) != nil)
+    }
+
+    /// Programs can leave many virtual placements behind. A line that the full scrollback drops
+    /// must not change their records, or the generation that clears the caches of the renderer.
+    @Test func droppedRowsDoNotChangeVirtualPlacements() {
+        let h = makeTerminal(scrollback: 5)
+        let t = h.terminal!
+        t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=1,q=2;/wAA\u{1b}\\")
+        for line in 0..<30 { t.feed(text: "\(line)\r\n") }
+        t.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=2,r=1,q=2\u{1b}\\")
+        let store = t.kittyGraphicsState.primary
+        let row = placement(t).map { store.row(of: $0) }
+        let recordRow = placement(t)?.row
+        let generation = store.generation
+        for line in 0..<3 { t.feed(text: "\(line)\r\n") }
+        #expect(placement(t).map { store.row(of: $0) } == row.map { $0 - 3 })
+        #expect(placement(t)?.row == recordRow)
+        #expect(store.generation == generation)
+
+        // A relative placement gets its position from the virtual placement, so it does move.
+        t.feed(text: "\u{1b}_Ga=T,f=24,s=1,v=1,i=2,p=1,P=1,Q=1,H=2,c=1,r=1,C=1,q=2;/wAA\u{1b}\\")
+        let withChild = store.generation
+        t.feed(text: "\r\n")
+        #expect(store.generation != withChild)
+        let child = t.kittyGraphicsRenderSnapshot().placements.first { $0.imageId == 2 }
+        #expect(child.map { $0.geometry.row + t.buffer.yDisp } == row.map { $0 - 4 })
     }
 }
 #endif
