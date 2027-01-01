@@ -5,6 +5,7 @@
 //  the renderer draws the cursor and does not move `caretView`, so
 //  `caretFrame` gets the cell from the terminal's cursor. Under Core Graphics
 //  it stays at the cursor that the last frame drew.
+//  A frame that moves the caret moves the marked text with it.
 //
 #if os(macOS) && canImport(MetalKit)
 import AppKit
@@ -104,6 +105,81 @@ struct MarkedTextOverlayMetalTests {
         view.setMarkedText("ka")
         expectNear(candidateRect(view), onScreen(cellRect(view, row: 1, column: 2), view, window),
                    "firstRect after the cursor moves")
+    }
+
+    /// True when line 1 of the marked text and the candidate window are at `caret`.
+    private func markedTextIsAt(_ caret: CGRect, _ view: TerminalView, _ window: NSWindow) -> Bool {
+        guard let overlay = view.dictationOverlay else { return false }
+        let candidate = onScreen(caret, view, window)
+        return abs(overlay.frame.maxY - caret.maxY) < 0.5
+            && abs(overlay.firstLineIndent - caret.minX) < 0.5
+            && abs(candidateRect(view).minX - candidate.minX) < 0.5
+            && abs(candidateRect(view).minY - candidate.minY) < 0.5
+    }
+
+    private func placement(_ view: TerminalView) -> String {
+        "overlay \(String(describing: view.dictationOverlay?.frame)), "
+            + "indent \(String(describing: view.dictationOverlay?.firstLineIndent))"
+    }
+
+    /// A Korean IME commits a syllable and marks the next one in the same key
+    /// event, before the program echoes the commit. The echo moves the caret,
+    /// and the marked text moves with it.
+    @Test func coreGraphicsMarkedTextFollowsTheCaretAfterOutput() throws {
+        let (view, window) = try makeView(metal: false)
+        defer { close(view, window) }
+        view.feed(text: "$ ")
+        view.frameTick()
+        view.setMarkedText("\u{3131}")
+        #expect(markedTextIsAt(cellRect(view, row: 0, column: 2), view, window), Comment(rawValue: placement(view)))
+
+        view.feed(text: "\u{D55C}")
+        view.frameTick()
+        #expect(markedTextIsAt(cellRect(view, row: 0, column: 4), view, window), Comment(rawValue: placement(view)))
+
+        view.feed(text: "\r\n$ ")
+        view.frameTick()
+        #expect(markedTextIsAt(cellRect(view, row: 1, column: 2), view, window), Comment(rawValue: placement(view)))
+    }
+
+    /// A write to the last column leaves the caret there with a wrap pending,
+    /// and the marked text goes to the next row.
+    @Test func coreGraphicsMarkedTextMovesToTheNextRowWhenAWrapIsPending() throws {
+        let (view, window) = try makeView(metal: false)
+        defer { close(view, window) }
+        let cols = view.withTerminal { $0.cols }
+        view.feed(text: "\u{1b}[1;\(cols)H")
+        view.frameTick()
+        view.setMarkedText("k")
+        #expect(markedTextIsAt(cellRect(view, row: 0, column: cols - 1), view, window), Comment(rawValue: placement(view)))
+
+        view.feed(text: "x")
+        view.frameTick()
+        let overlay = try #require(view.dictationOverlay)
+        #expect(abs(overlay.firstLineIndent) < 0.5, Comment(rawValue: placement(view)))
+        expectNear(candidateRect(view), onScreen(cellRect(view, row: 1, column: 0), view, window),
+                   "firstRect after the wrap")
+    }
+
+    @Test(.enabled(if: metalIsUsable))
+    func metalMarkedTextFollowsTheCaretAfterOutput() async throws {
+        let (view, window) = try makeView(metal: true)
+        defer { close(view, window) }
+        view.suspendsRenderingWhenNotVisible = false
+        #expect(view.isUsingRenderLoop)
+        view.feed(text: "$ ")
+        view.setMarkedText("\u{3131}")
+        #expect(markedTextIsAt(cellRect(view, row: 0, column: 2), view, window), Comment(rawValue: placement(view)))
+
+        // The render loop prepares the frame and hands its effects to the main actor.
+        view.feed(text: "\u{D55C}")
+        view.frameTick()
+        let moved = cellRect(view, row: 0, column: 4)
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline, !markedTextIsAt(moved, view, window) {
+            await withCheckedContinuation { DispatchQueue.main.async(execute: $0.resume) }
+        }
+        #expect(markedTextIsAt(moved, view, window), Comment(rawValue: placement(view)))
     }
 
     /// On a wide character, the caret covers its two cells.
