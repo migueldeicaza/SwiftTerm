@@ -874,7 +874,7 @@ open class Terminal {
 
     /// The current parser nesting depth. Scroll notifications are delivered
     /// when the outer parse operation finishes.
-    private var parseDepth = 0
+    var parseDepth = 0
 
     /// Whether the current parse operation produced a scroll. Multiple
     /// scrolled lines need only one delegate notification.
@@ -8425,6 +8425,7 @@ open class Terminal {
             if parseDepth == 0 {
                 deliverPendingScrollNotification()
                 reconcileSynchronizedOutputWatchdog()
+                reconcileKittyAnimationsAfterParse()
             }
             #if DEBUG
             assertCursorInvariant()
@@ -8457,6 +8458,7 @@ open class Terminal {
             if parseDepth == 0 {
                 deliverPendingScrollNotification()
                 reconcileSynchronizedOutputWatchdog()
+                reconcileKittyAnimationsAfterParse()
             }
             #if DEBUG
             assertCursorInvariant()
@@ -9577,6 +9579,7 @@ open class Terminal {
         synchronizedOutputWatchdogDirty = true
         refresh (startRow: 0, endRow: rows - 1)
         tdel?.synchronizedOutputChanged(source: self, active: false)
+        kittyGraphicsDidEndSynchronizedOutput()
         if parseDepth == 0 {
             reconcileSynchronizedOutputWatchdog()
         }
