@@ -502,6 +502,25 @@ struct MacPointerCursorTests {
         #expect(NSCursor.current === NSCursor.iBeam)
     }
 
+    /// A host's own control over the terminal, a sibling of the view, keeps the
+    /// pointer it set when AppKit sends the terminal a cursor update there.
+    @Test func aCursorUpdateUnderACoveringViewLeavesThePointerAlone() throws {
+        let view = makeView()
+        let window = showInWindow(view)
+        defer {
+            window.orderOut(nil)
+            NSCursor.arrow.set()
+        }
+        window.contentView?.addSubview(NSView(frame: CGRect(x: 0, y: 0, width: 100, height: 50)))
+
+        NSCursor.arrow.set()
+        try cursorUpdate(of: view, at: CGPoint(x: 10, y: 10))
+        #expect(NSCursor.current === NSCursor.arrow)
+
+        try cursorUpdate(of: view, at: CGPoint(x: 200, y: 100))
+        #expect(NSCursor.current === NSCursor.iBeam)
+    }
+
     @Test func theFindBarLeavesThePointerAlone() throws {
         let view = makeView()
         let window = showInWindow(view)
