@@ -145,6 +145,9 @@ extension Terminal {
     func kittyGraphicsDidActivateScreen() {}
     func scrollKittyPlacementsInMargins(top: Int, bottom: Int, left: Int, right: Int, delta: Int) {}
     func trimKittyPlacementRows() {}
+    func keepKittyPlacementsOnText(in buffer: Buffer, _ change: (BufferCellTracker?) -> Void) {
+        change(nil)
+    }
     func kittyPixelGeometryDidChange() {}
 }
 #endif

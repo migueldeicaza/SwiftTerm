@@ -1503,7 +1503,7 @@ open class Terminal {
 
         let oldCols = normalBuffer.cols
         let dy = normalBuffer.savedY - normalBuffer.y
-        normalBuffer.resize(newCols: cols, newRows: rows)
+        resizeBuffer(normalBuffer, newCols: cols, newRows: rows)
         normalBuffer.savedY = normalBuffer.y + dy
         normalBuffer.setupTabStops(index: oldCols, tabStopWidth: tabStopWidth)
     }
@@ -1519,11 +1519,19 @@ open class Terminal {
             // Correct the savedY cursor to follow changes to y. When the alternate buffer is
             // active, defer this potentially large normal-buffer reflow until it is visible.
             let dy = normalBuffer.savedY - normalBuffer.y
-            normalBuffer.resize(newCols: newColumns, newRows: newRows)
+            resizeBuffer(normalBuffer, newCols: newColumns, newRows: newRows)
             normalBuffer.savedY = normalBuffer.y + dy
         }
-        altBuffer.resize (newCols: newColumns, newRows: newRows)
+        resizeBuffer(altBuffer, newCols: newColumns, newRows: newRows)
     }
+
+    /// Resizes `buffer` and keeps its Kitty images on their text.
+    private func resizeBuffer(_ buffer: Buffer, newCols: Int, newRows: Int) {
+        keepKittyPlacementsOnText(in: buffer) { tracker in
+            buffer.resize(newCols: newCols, newRows: newRows, tracker: tracker)
+        }
+    }
+
     public func setup (isReset: Bool = false)
     {
         styleReclamationRetryBytes = 0
@@ -1552,8 +1560,8 @@ open class Terminal {
             cursorStartsNewGrapheme = true
             resetSemanticPromptState(clearingScreenMarks: true)
         } else {
-            normalBuffer.resize(newCols: cols, newRows: rows)
-            altBuffer.resize(newCols: cols, newRows: rows)
+            resizeBuffer(normalBuffer, newCols: cols, newRows: rows)
+            resizeBuffer(altBuffer, newCols: cols, newRows: rows)
         }
         cursorHidden = false
         
@@ -9505,7 +9513,9 @@ open class Terminal {
     {
         // Only the normal buffer has scrollback
         if normalBuffer.yBase > 0 { styleReclamationRetryBytes = 0 }
-        normalBuffer.clearScrollback ()
+        keepKittyPlacementsOnText(in: normalBuffer) { _ in
+            normalBuffer.clearScrollback ()
+        }
         refresh (startRow: 0, endRow: self.rows - 1)
     }
 
@@ -9513,7 +9523,9 @@ open class Terminal {
     {
         // Only the normal buffer has scrollback, the alt buffer should never have scrollback.
         let previousLineCount = normalBuffer.lines.count
-        normalBuffer.changeHistorySize(newScrollback)
+        keepKittyPlacementsOnText(in: normalBuffer) { _ in
+            normalBuffer.changeHistorySize(newScrollback)
+        }
         if normalBuffer.lines.count < previousLineCount { styleReclamationRetryBytes = 0 }
 
         // Update the options to reflect the new scrollback size.
