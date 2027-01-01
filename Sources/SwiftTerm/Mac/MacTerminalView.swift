@@ -4143,6 +4143,10 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
            !didSelectionDrag,
            let result = linkForClick(at: hit, hasCommandModifier: event.modifierFlags.contains(.command)) {
             activateLink(result.link, params: result.params, isExplicit: result.isExplicit)
+            // An application that got the press as a report gets the release too.
+            if withTerminal({ terminal in reportsMouseLocked(for: event) && terminal.mouseMode.sendButtonRelease() }) {
+                sharedMouseEvent(with: event)
+            }
             return
         }
         if withTerminal({ terminal in reportsMouseLocked(for: event) && terminal.mouseMode.sendButtonRelease() }) {
