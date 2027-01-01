@@ -1527,8 +1527,8 @@ open class Terminal {
 
     /// Resizes `buffer` and keeps its Kitty images on their text.
     private func resizeBuffer(_ buffer: Buffer, newCols: Int, newRows: Int) {
-        keepKittyPlacementsOnText(in: buffer, reflowingTo: newCols) {
-            buffer.resize(newCols: newCols, newRows: newRows)
+        keepKittyPlacementsOnText(in: buffer) { tracker in
+            buffer.resize(newCols: newCols, newRows: newRows, tracker: tracker)
         }
     }
 
@@ -9513,7 +9513,7 @@ open class Terminal {
     {
         // Only the normal buffer has scrollback
         if normalBuffer.yBase > 0 { styleReclamationRetryBytes = 0 }
-        keepKittyPlacementsOnText(in: normalBuffer, reflowingTo: nil) {
+        keepKittyPlacementsOnText(in: normalBuffer) { _ in
             normalBuffer.clearScrollback ()
         }
         refresh (startRow: 0, endRow: self.rows - 1)
@@ -9523,7 +9523,7 @@ open class Terminal {
     {
         // Only the normal buffer has scrollback, the alt buffer should never have scrollback.
         let previousLineCount = normalBuffer.lines.count
-        keepKittyPlacementsOnText(in: normalBuffer, reflowingTo: nil) {
+        keepKittyPlacementsOnText(in: normalBuffer) { _ in
             normalBuffer.changeHistorySize(newScrollback)
         }
         if normalBuffer.lines.count < previousLineCount { styleReclamationRetryBytes = 0 }

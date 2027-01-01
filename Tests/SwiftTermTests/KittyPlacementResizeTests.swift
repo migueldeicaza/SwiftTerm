@@ -210,5 +210,104 @@ final class KittyPlacementResizeTests {
         #expect(child?.geometry.row == 6 - t.buffer.yDisp)
         #expect(child?.geometry.column == 2)
     }
+
+    // MARK: Cells that reflow moves
+
+    /// The image is to the right of the text, on a cell that the narrow screen does not have.
+    @Test func imageRightOfTextComesBack() {
+        let h = makeTerminal(cols: 40)
+        let t = h.terminal!
+        t.feed(text: "abcdefghijkl\u{1b}[31G")
+        feedImage(t)
+        t.feed(text: "\r\nnext\r\n")
+        for cols in [10, 7, 25, 40] {
+            t.resize(cols: cols, rows: 10)
+        }
+        #expect(placement(t).map { [$0.row, $0.col] } == [0, 30])
+    }
+
+    /// The image covers the rows of a wrapped line, and only its first rows leave the buffer.
+    @Test func tallImageOnWrappedLineLosesItsStart() {
+        let h = makeTerminal(scrollback: 20)
+        let t = h.terminal!
+        feedImage(t, rows: 4)
+        t.feed(text: String(repeating: "x", count: 75) + "\r\n")
+        for line in 0..<25 { t.feed(text: "\(line)\r\n") }
+        #expect(t.buffer.lines.count == 30)
+        #expect(t.buffer.lines[3].isWrapped)
+        t.changeScrollback(18)
+        #expect(placement(t)?.row == -2)
+    }
+
+    /// The same as above, but a change of only the height removes the rows.
+    @Test func tallImageOnWrappedLineInShorterScreen() {
+        let h = makeTerminal(scrollback: 20)
+        let t = h.terminal!
+        feedImage(t, rows: 4)
+        t.feed(text: String(repeating: "x", count: 75) + "\r\n")
+        for line in 0..<25 { t.feed(text: "\(line)\r\n") }
+        t.resize(cols: 20, rows: 8)
+        #expect(placement(t)?.row == -2)
+    }
+
+    /// The shorter screen removes the last row of a wrapped line, and the image on it. The
+    /// start of the line stays.
+    @Test func shorterRemovesEndOfWrappedLine() {
+        let h = makeTerminal()
+        let t = h.terminal!
+        t.feed(text: "\u{1b}[7;1H" + String(repeating: "x", count: 50))
+        t.feed(text: "\u{1b}[9;5H")
+        feedImage(t)
+        t.feed(text: "\u{1b}[1;1H")
+        #expect(placement(t)?.row == 8)
+        t.resize(cols: 25, rows: 7)
+        #expect(t.buffer.lines[6].getTrimmedLength() > 0)
+        #expect(placement(t) == nil)
+    }
+
+    /// Without scrollback, the narrower resize removes the first row of the image's line, but
+    /// not the row that it made for the rest of that line.
+    @Test func narrowerRemovesStartOfLineBelowCursor() {
+        let h = makeTerminal(rows: 4, scrollback: 0)
+        let t = h.terminal!
+        t.feed(text: "\u{1b}[3;1H" + String(repeating: "x", count: 15))
+        feedImage(t)
+        t.feed(text: "@zzz\u{1b}[4;1H" + String(repeating: "y", count: 15) + "\u{1b}[1;1H")
+        t.resize(cols: 10, rows: 4)
+        expectImageOnMark(t)
+    }
+
+    /// The placement row of a virtual parent follows its text when the full scrollback drops
+    /// rows, so a later resize does not remove its relative placements.
+    @Test func childOfVirtualPlacementInFullScrollback() {
+        let h = makeTerminal(scrollback: 20)
+        let t = h.terminal!
+        t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=1,q=2;/wAA\u{1b}\\")
+        for line in 0..<40 { t.feed(text: "\(line)\r\n") }
+        t.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=2,r=1,q=2\u{1b}\\")
+        t.feed(text: "\u{1b}_Ga=T,f=24,s=1,v=1,i=2,p=1,P=1,Q=1,H=2,c=1,r=1,C=1,q=2;/wAA\u{1b}\\")
+        t.feed(text: "@ image\r\n")
+        for line in 0..<5 { t.feed(text: "\(line)\r\n") }
+        expectImageOnMark(t)
+        t.feed(text: "\u{1b}[1;1H")
+        t.resize(cols: 20, rows: 7)
+        expectImageOnMark(t)
+        #expect(placement(t, image: 2) != nil)
+    }
+
+    /// The relative placements of a virtual placement go when its rows leave the scrollback.
+    /// The virtual placement stays, because a program can write its placeholders again.
+    @Test func virtualPlacementLeavesTheScrollback() {
+        let h = makeTerminal(scrollback: 5)
+        let t = h.terminal!
+        t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=1,q=2;/wAA\u{1b}\\")
+        t.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=2,r=1,q=2\u{1b}\\")
+        t.feed(text: "\u{1b}_Ga=T,f=24,s=1,v=1,i=2,p=1,P=1,Q=1,H=2,c=1,r=1,C=1,q=2;/wAA\u{1b}\\")
+        for line in 0..<14 { t.feed(text: "\(line)\r\n") }
+        #expect(placement(t, image: 2) != nil)
+        t.feed(text: "\r\n")
+        #expect(placement(t, image: 2) == nil)
+        #expect(placement(t) != nil)
+    }
 }
 #endif

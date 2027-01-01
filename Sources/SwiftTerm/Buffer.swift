@@ -1066,6 +1066,12 @@ public final class Buffer {
     
     public func resize (newCols : Int, newRows : Int)
     {
+        resize (newCols: newCols, newRows: newRows, tracker: nil)
+    }
+
+    /// Resizes the buffer. The cells of `tracker` stay with their text.
+    func resize (newCols: Int, newRows: Int, tracker: BufferCellTracker?)
+    {
         let defaultBlank = PackedCell()
         // A pending wrap counts as the column after the cursor. If the new
         // width has room for that column, the cursor goes there and the wrap
@@ -1193,7 +1199,7 @@ public final class Buffer {
         }
         
         if isReflowEnabled {
-            reflow (newCols, newRows)
+            reflow (newCols, newRows, tracker: tracker)
             // The cursor's line isn't reflowed (the program redraws it): if the
             // trim below cuts its end off, the end is kept, to be put back if
             // the terminal widens again before anything writes to that line.
@@ -1699,7 +1705,7 @@ public final class Buffer {
     }
 
     func getLinesToRemove (oldCols: Int, newCols: Int, bufferAbsoluteY: Int,
-                           nullCell: PackedCell) -> [Int]
+                           nullCell: PackedCell, tracker: BufferCellTracker? = nil) -> [Int]
     {
         // Gather all BufferLines that need to be removed from the Buffer here so that they can be
         // batched up and only committed once
@@ -1731,14 +1737,15 @@ public final class Buffer {
                 y += wrappedLines.count - 1
                 continue
             }
-            // Compute the new causes before the copy changes the rows.
+            // Compute the new causes and the tracked cells before the copy changes the rows.
             let softSeams = softSeamOffsets (of: wrappedLines, cols: oldCols)
-            Buffer.setReflowedWrapCauses (
-                wrappedLines,
-                lengths: softSeams.isEmpty
-                    ? [Int] (repeating: 0, count: wrappedLines.count)
-                    : getNewLineLengths (wrappedLines: wrappedLines, oldCols: oldCols, newCols: newCols),
-                softSeams: softSeams)
+            let trackedOffsets = tracker?.textOffsets (in: wrappedLines) {
+                getWrappedLineTrimmedLength (wrappedLines, $0, oldCols)
+            } ?? []
+            let newLengths = softSeams.isEmpty && trackedOffsets.isEmpty
+                ? [Int] (repeating: 0, count: wrappedLines.count)
+                : getNewLineLengths (wrappedLines: wrappedLines, oldCols: oldCols, newCols: newCols)
+            Buffer.setReflowedWrapCauses (wrappedLines, lengths: newLengths, softSeams: softSeams)
 
             // Copy buffer data to new locations
             var destLineIndex = 0
@@ -1802,6 +1809,10 @@ public final class Buffer {
                 toRemove.append (y + wrappedLines.count - countToRemove) // index
                 toRemove.append (countToRemove)
             }
+            if !trackedOffsets.isEmpty {
+                tracker?.move (trackedOffsets, to: wrappedLines.dropLast (countToRemove),
+                               lengths: newLengths)
+            }
 
             y += wrappedLines.count - 1
         }
@@ -1809,11 +1820,12 @@ public final class Buffer {
         return toRemove
     }
     
-    func reflowWider (_ oldCols: Int, _ oldRows: Int, _ newCols: Int, _ newRows: Int)
+    func reflowWider (_ oldCols: Int, _ oldRows: Int, _ newCols: Int, _ newRows: Int,
+                      tracker: BufferCellTracker? = nil)
     {
         let toRemove = getLinesToRemove(
             oldCols: oldCols, newCols: newCols, bufferAbsoluteY: yBase + y,
-            nullCell: PackedCell())
+            nullCell: PackedCell(), tracker: tracker)
         
         //print ("Lines to remove: \(toRemove) \(toRemove.count)")
         if toRemove.count > 0 {
@@ -1945,7 +1957,8 @@ public final class Buffer {
         public static func Null () -> InsertionSet { InsertionSet (lines: [], start: 0, isNull: true) }
     }
     
-    func reflowNarrower (_ oldCols: Int, _ oldRows: Int, _ newCols: Int, _ newRows: Int)
+    func reflowNarrower (_ oldCols: Int, _ oldRows: Int, _ newCols: Int, _ newRows: Int,
+                         tracker: BufferCellTracker? = nil)
     {
         // Gather all BufferLines that need to be inserted into the Buffer here so that they can be
         // batched up and only committed once
@@ -1993,6 +2006,9 @@ public final class Buffer {
             if destLineLengths.count == 0 {
                 continue
             }
+            let trackedOffsets = tracker?.textOffsets (in: wrappedLines) {
+                getWrappedLineTrimmedLength (wrappedLines, $0, oldCols)
+            } ?? []
             let linesToAdd = destLineLengths.count - wrappedLines.count
 
             var trimmedLines: Int
@@ -2069,6 +2085,9 @@ public final class Buffer {
                 }
             }
             Buffer.clearReflowedWrapsAfterGaps (wrappedLines, cols: newCols)
+            if !trackedOffsets.isEmpty {
+                tracker?.move (trackedOffsets, to: wrappedLines, lengths: destLineLengths)
+            }
 
             // Adjust viewport as needed
             var viewportAdjustments = linesToAdd - trimmedLines
@@ -2077,7 +2096,8 @@ public final class Buffer {
                 if yBase == 0 {
                     if self.y < newRows - 1 {
                         self.y += 1
-                        lines.pop ()
+                        let removed = lines.pop ()
+                        tracker?.lineRemovedAtBottom (removed)
                     } else if yBase < lines.maxLength - newRows {
                         yBase += 1
                         yDisp += 1
@@ -2157,7 +2177,7 @@ public final class Buffer {
         }
     }
     
-    func reflow (_ newCols: Int, _ newRows: Int)
+    func reflow (_ newCols: Int, _ newRows: Int, tracker: BufferCellTracker? = nil)
     {
         if cols == newCols {
             return
@@ -2165,9 +2185,9 @@ public final class Buffer {
         // iterate through rows, ignore the last one as it cannot be wrapped
 
         if newCols > cols {
-            reflowWider (cols, rows, newCols, newRows)
+            reflowWider (cols, rows, newCols, newRows, tracker: tracker)
         } else {
-            reflowNarrower (cols, rows, newCols, newRows)
+            reflowNarrower (cols, rows, newCols, newRows, tracker: tracker)
         }
         recalculateLinesWithImagesCount()
     }
