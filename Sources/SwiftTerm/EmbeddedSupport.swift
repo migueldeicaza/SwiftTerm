@@ -146,5 +146,11 @@ extension Terminal {
     func scrollKittyPlacementsInMargins(top: Int, bottom: Int, left: Int, right: Int, delta: Int) {}
     func trimKittyPlacementRows() {}
     func kittyPixelGeometryDidChange() {}
+    func resizeBufferPreservingKittyPlacements(_ targetBuffer: Buffer, isAlternateBuffer: Bool, newCols: Int, newRows: Int) {
+        targetBuffer.resize(newCols: newCols, newRows: newRows)
+    }
+    func withKittyPlacementAnchors(in targetBuffer: Buffer, isAlternateBuffer: Bool, _ body: () -> Void) {
+        body()
+    }
 }
 #endif

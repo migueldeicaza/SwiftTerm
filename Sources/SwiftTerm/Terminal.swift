@@ -1503,7 +1503,7 @@ open class Terminal {
 
         let oldCols = normalBuffer.cols
         let dy = normalBuffer.savedY - normalBuffer.y
-        normalBuffer.resize(newCols: cols, newRows: rows)
+        resizeBufferPreservingKittyPlacements(normalBuffer, isAlternateBuffer: false, newCols: cols, newRows: rows)
         normalBuffer.savedY = normalBuffer.y + dy
         normalBuffer.setupTabStops(index: oldCols, tabStopWidth: tabStopWidth)
     }
@@ -1519,10 +1519,10 @@ open class Terminal {
             // Correct the savedY cursor to follow changes to y. When the alternate buffer is
             // active, defer this potentially large normal-buffer reflow until it is visible.
             let dy = normalBuffer.savedY - normalBuffer.y
-            normalBuffer.resize(newCols: newColumns, newRows: newRows)
+            resizeBufferPreservingKittyPlacements(normalBuffer, isAlternateBuffer: false, newCols: newColumns, newRows: newRows)
             normalBuffer.savedY = normalBuffer.y + dy
         }
-        altBuffer.resize (newCols: newColumns, newRows: newRows)
+        resizeBufferPreservingKittyPlacements(altBuffer, isAlternateBuffer: true, newCols: newColumns, newRows: newRows)
     }
     public func setup (isReset: Bool = false)
     {
@@ -9505,7 +9505,9 @@ open class Terminal {
     {
         // Only the normal buffer has scrollback
         if normalBuffer.yBase > 0 { styleReclamationRetryBytes = 0 }
-        normalBuffer.clearScrollback ()
+        withKittyPlacementAnchors(in: normalBuffer, isAlternateBuffer: false) {
+            normalBuffer.clearScrollback ()
+        }
         refresh (startRow: 0, endRow: self.rows - 1)
     }
 
@@ -9513,7 +9515,9 @@ open class Terminal {
     {
         // Only the normal buffer has scrollback, the alt buffer should never have scrollback.
         let previousLineCount = normalBuffer.lines.count
-        normalBuffer.changeHistorySize(newScrollback)
+        withKittyPlacementAnchors(in: normalBuffer, isAlternateBuffer: false) {
+            normalBuffer.changeHistorySize(newScrollback)
+        }
         if normalBuffer.lines.count < previousLineCount { styleReclamationRetryBytes = 0 }
 
         // Update the options to reflect the new scrollback size.

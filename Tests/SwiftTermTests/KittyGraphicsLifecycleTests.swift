@@ -243,7 +243,8 @@ final class KittyGraphicsLifecycleTests {
         sendOneCellImage(terminal: t, id: 1)
         t.feed(text: "\u{1b}[1;1H")
         t.resize(cols: 10, rows: 5)
-        #expect(t.kittyGraphicsRenderSnapshot().placements.map(\.geometry.row) == [9])
+        #expect(t.kittyGraphicsState.placementsByKey.values.map(\.row) == [9])
+        #expect(t.kittyGraphicsRenderSnapshot().placements.map(\.geometry.row) == [4])
 
         t.feed(text: "\u{1b}[2J")
 

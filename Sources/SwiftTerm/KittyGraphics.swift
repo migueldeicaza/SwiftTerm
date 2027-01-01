@@ -360,12 +360,17 @@ extension Terminal {
     }
 
     private func nextKittyGeneration() -> UInt64 {
+        nextKittyGeneration(for: kittyGraphicsStore)
+    }
+
+    @discardableResult
+    private func nextKittyGeneration(for store: KittyGraphicsScreenState) -> UInt64 {
         let result = kittyGraphicsState.nextGeneration
         kittyGraphicsState.nextGeneration &+= 1
         if kittyGraphicsState.nextGeneration == 0 {
             kittyGraphicsState.nextGeneration = 1
         }
-        kittyGraphicsStore.generation = result
+        store.generation = result
         return result
     }
 
@@ -2834,6 +2839,350 @@ extension Terminal {
         } else if contentChanged {
             _ = nextKittyGeneration()
         }
+    }
+
+    private struct KittyLineAnchor {
+        let lineId: ObjectIdentifier
+        let startLineId: ObjectIdentifier
+        let col: Int
+        let logicalCellOffset: Int
+    }
+
+    private struct KittyPlacementResizeAnchor {
+        let key: KittyPlacementKey
+        let isVirtual: Bool
+        let rowSpan: Int
+        let topAnchor: KittyLineAnchor
+        let topRowDelta: Int
+        let bottomAnchor: KittyLineAnchor?
+        let bottomRowDelta: Int
+    }
+
+    private func makeKittyLineAnchor(
+        in targetBuffer: Buffer,
+        row: Int,
+        col: Int,
+        oldCols: Int
+    ) -> KittyLineAnchor {
+        var startRow = row
+        while startRow > 0 && targetBuffer.lines[startRow].isWrapped {
+            startRow -= 1
+        }
+        var offset = 0
+        if startRow < row {
+            for r in startRow..<row {
+                offset += targetBuffer.getWrappedLineTrimmedLength(targetBuffer.lines, r, oldCols)
+            }
+        }
+        offset += max(0, col)
+        return KittyLineAnchor(
+            lineId: ObjectIdentifier(targetBuffer.lines[row]),
+            startLineId: ObjectIdentifier(targetBuffer.lines[startRow]),
+            col: col,
+            logicalCellOffset: offset)
+    }
+
+    private func resolveKittyPlacementPosition(
+        for key: KittyPlacementKey,
+        in store: KittyGraphicsScreenState,
+        resolved: inout [KittyPlacementKey: (row: Int, col: Int)],
+        visiting: inout Set<KittyPlacementKey>
+    ) -> (row: Int, col: Int)? {
+        if let cached = resolved[key] {
+            return cached
+        }
+        guard let record = store.placementsByKey[key] else { return nil }
+        if visiting.contains(key) { return nil }
+        visiting.insert(key)
+
+        var base: (row: Int, col: Int)? = (row: record.row, col: record.col)
+        if let parentImageId = record.parentImageId,
+           let parentPlacementId = record.parentPlacementId {
+            let parentKey = KittyPlacementKey(
+                imageId: parentImageId,
+                placementId: parentPlacementId,
+                isAnonymous: record.parentPlacementIsAnonymous)
+            if let parentPos = resolveKittyPlacementPosition(
+                for: parentKey,
+                in: store,
+                resolved: &resolved,
+                visiting: &visiting) {
+                let rowAdd = parentPos.row.addingReportingOverflow(record.parentOffsetV)
+                let colAdd = parentPos.col.addingReportingOverflow(record.parentOffsetH)
+                if !rowAdd.overflow && !colAdd.overflow {
+                    base = (row: rowAdd.partialValue, col: colAdd.partialValue)
+                } else {
+                    base = nil
+                }
+            } else {
+                base = nil
+            }
+        }
+
+        visiting.remove(key)
+        if let base {
+            resolved[key] = base
+        }
+        return base
+    }
+
+    private func removeOrphanedKittyPlacements(in store: KittyGraphicsScreenState) -> Bool {
+        var removedAny = false
+        while true {
+            let placements = store.placementsByKey
+            var imagesWithClientPlacement = Set<UInt32>()
+            for (key, record) in placements where record.clientPlacementId > 0 {
+                imagesWithClientPlacement.insert(key.imageId)
+            }
+            var orphanKeys: [KittyPlacementKey] = []
+            for (key, record) in placements {
+                guard let parentImageId = record.parentImageId else { continue }
+                let parentPlacementId = record.parentPlacementId ?? 0
+                if parentPlacementId > 0 {
+                    let parent = KittyPlacementKey(
+                        imageId: parentImageId,
+                        placementId: parentPlacementId,
+                        isAnonymous: record.parentPlacementIsAnonymous)
+                    if placements[parent] == nil {
+                        orphanKeys.append(key)
+                    }
+                } else if !imagesWithClientPlacement.contains(parentImageId) {
+                    orphanKeys.append(key)
+                }
+            }
+            if orphanKeys.isEmpty { break }
+            for key in orphanKeys {
+                store.placementsByKey.removeValue(forKey: key)
+            }
+            removedAny = true
+        }
+        return removedAny
+    }
+
+    private func captureKittyPlacementAnchors(
+        in targetBuffer: Buffer,
+        store: KittyGraphicsScreenState
+    ) -> (anchors: [KittyPlacementResizeAnchor], minLineCountToKeep: Int) {
+        let lineCount = targetBuffer.lines.count
+        guard lineCount > 0, !store.placementsByKey.isEmpty else {
+            return ([], 0)
+        }
+        let oldCols = targetBuffer.cols
+        let cellSize = currentKittyCellSize()
+        var resolved: [KittyPlacementKey: (row: Int, col: Int)] = [:]
+        var maxProtectedRow = -1
+        var anchors: [KittyPlacementResizeAnchor] = []
+        anchors.reserveCapacity(store.placementsByKey.count)
+
+        for (key, record) in store.placementsByKey {
+            if record.isVirtual {
+                if record.row >= 0 && record.row < lineCount {
+                    maxProtectedRow = max(maxProtectedRow, record.row)
+                    if record.parentImageId == nil {
+                        let topAnchor = makeKittyLineAnchor(
+                            in: targetBuffer,
+                            row: record.row,
+                            col: record.col,
+                            oldCols: oldCols)
+                        anchors.append(KittyPlacementResizeAnchor(
+                            key: key,
+                            isVirtual: true,
+                            rowSpan: 1,
+                            topAnchor: topAnchor,
+                            topRowDelta: 0,
+                            bottomAnchor: nil,
+                            bottomRowDelta: 0))
+                    }
+                }
+                continue
+            }
+
+            let rowSpan = max(1, kittyPlacementMetrics(for: record, in: store, cellSize: cellSize).rows)
+            var visiting = Set<KittyPlacementKey>()
+            if let position = resolveKittyPlacementPosition(
+                for: key,
+                in: store,
+                resolved: &resolved,
+                visiting: &visiting) {
+                let resolvedBottom = saturatingSpanEnd(origin: position.row, length: rowSpan)
+                if resolvedBottom >= 0 && position.row < lineCount {
+                    maxProtectedRow = max(maxProtectedRow, min(lineCount - 1, resolvedBottom))
+                }
+            }
+
+            guard record.parentImageId == nil else { continue }
+            let bottomRow = saturatingSpanEnd(origin: record.row, length: rowSpan)
+            guard bottomRow >= 0 && record.row < lineCount else { continue }
+            let topVisibleRow = max(0, record.row)
+            let bottomVisibleRow = min(lineCount - 1, bottomRow)
+            let topAnchor = makeKittyLineAnchor(
+                in: targetBuffer,
+                row: topVisibleRow,
+                col: record.col,
+                oldCols: oldCols)
+            let bottomAnchor: KittyLineAnchor? = bottomVisibleRow > topVisibleRow
+                ? makeKittyLineAnchor(
+                    in: targetBuffer,
+                    row: bottomVisibleRow,
+                    col: record.col,
+                    oldCols: oldCols)
+                : nil
+            anchors.append(KittyPlacementResizeAnchor(
+                key: key,
+                isVirtual: false,
+                rowSpan: rowSpan,
+                topAnchor: topAnchor,
+                topRowDelta: record.row - topVisibleRow,
+                bottomAnchor: bottomAnchor,
+                bottomRowDelta: record.row - bottomVisibleRow))
+        }
+
+        let minLineCountToKeep = maxProtectedRow >= 0 ? maxProtectedRow + 1 : 0
+        return (anchors, minLineCountToKeep)
+    }
+
+    private func reconcileKittyPlacementAnchors(
+        _ anchors: [KittyPlacementResizeAnchor],
+        in targetBuffer: Buffer,
+        store: KittyGraphicsScreenState,
+        isAlternateBuffer: Bool,
+        reflowRan: Bool
+    ) {
+        guard !anchors.isEmpty else { return }
+
+        let newLineCount = targetBuffer.lines.count
+        let newCols = targetBuffer.cols
+        var lineIndexById: [ObjectIdentifier: Int] = [:]
+        lineIndexById.reserveCapacity(newLineCount)
+        for index in 0..<newLineCount {
+            lineIndexById[ObjectIdentifier(targetBuffer.lines[index])] = index
+        }
+
+        let cursorStartLineId: ObjectIdentifier?
+        let cursorRow = targetBuffer.yBase + targetBuffer.y
+        if reflowRan, cursorRow >= 0, cursorRow < newLineCount {
+            var r = cursorRow
+            while r > 0 && targetBuffer.lines[r].isWrapped {
+                r -= 1
+            }
+            cursorStartLineId = ObjectIdentifier(targetBuffer.lines[r])
+        } else {
+            cursorStartLineId = nil
+        }
+
+        func resolveAnchor(_ anchor: KittyLineAnchor) -> (row: Int, col: Int)? {
+            if !reflowRan || anchor.startLineId == cursorStartLineId {
+                guard let newRow = lineIndexById[anchor.lineId] else { return nil }
+                return (row: newRow, col: anchor.col)
+            }
+            guard let startRow = lineIndexById[anchor.startLineId] else { return nil }
+            var r = startRow
+            var remaining = anchor.logicalCellOffset
+            while r + 1 < newLineCount && targetBuffer.lines[r + 1].isWrapped {
+                let rowLen = targetBuffer.getWrappedLineTrimmedLength(targetBuffer.lines, r, newCols)
+                if remaining < rowLen {
+                    return (row: r, col: remaining)
+                }
+                remaining -= rowLen
+                r += 1
+            }
+            return (row: r, col: remaining)
+        }
+
+        var removals: [KittyPlacementKey] = []
+        var changed = false
+
+        for anchor in anchors {
+            if let pos = resolveAnchor(anchor.topAnchor) {
+                let newRow = pos.row + anchor.topRowDelta
+                if !anchor.isVirtual && newRow + anchor.rowSpan <= 0 {
+                    removals.append(anchor.key)
+                } else if var record = store.placementsByKey[anchor.key] {
+                    if record.row != newRow || record.col != pos.col {
+                        record.row = newRow
+                        record.col = pos.col
+                        store.placementsByKey[anchor.key] = record
+                        changed = true
+                    }
+                }
+            } else if let bottomAnchor = anchor.bottomAnchor,
+                      let bottomPos = resolveAnchor(bottomAnchor) {
+                let newRow = bottomPos.row + anchor.bottomRowDelta
+                if !anchor.isVirtual && newRow + anchor.rowSpan <= 0 {
+                    removals.append(anchor.key)
+                } else if var record = store.placementsByKey[anchor.key] {
+                    if record.row != newRow {
+                        record.row = newRow
+                        store.placementsByKey[anchor.key] = record
+                        changed = true
+                    }
+                }
+            } else if !anchor.isVirtual {
+                removals.append(anchor.key)
+            }
+        }
+
+        if !removals.isEmpty {
+            for key in removals {
+                store.placementsByKey.removeValue(forKey: key)
+            }
+            _ = removeOrphanedKittyPlacements(in: store)
+            updateHasKittyPlacements()
+            changed = true
+        }
+
+        if changed {
+            nextKittyGeneration(for: store)
+            if isAlternateBuffer == isCurrentBufferAlternate {
+                updateFullScreen()
+            }
+        }
+    }
+
+    func resizeBufferPreservingKittyPlacements(
+        _ targetBuffer: Buffer,
+        isAlternateBuffer: Bool,
+        newCols: Int,
+        newRows: Int
+    ) {
+        let store = isAlternateBuffer ? kittyGraphicsState.alternate : kittyGraphicsState.primary
+        guard hasKittyPlacements, !store.placementsByKey.isEmpty, !targetBuffer.lines.isEmpty else {
+            targetBuffer.resize(newCols: newCols, newRows: newRows)
+            return
+        }
+        let oldCols = targetBuffer.cols
+        let reflowRan = targetBuffer.isReflowEnabled && oldCols != newCols
+        let (anchors, minLineCountToKeep) = captureKittyPlacementAnchors(in: targetBuffer, store: store)
+        targetBuffer.resize(
+            newCols: newCols,
+            newRows: newRows,
+            minLineCountToKeep: targetBuffer.hasScrollback ? minLineCountToKeep : 0)
+        reconcileKittyPlacementAnchors(
+            anchors,
+            in: targetBuffer,
+            store: store,
+            isAlternateBuffer: isAlternateBuffer,
+            reflowRan: reflowRan)
+    }
+
+    func withKittyPlacementAnchors(
+        in targetBuffer: Buffer,
+        isAlternateBuffer: Bool,
+        _ body: () -> Void
+    ) {
+        let store = isAlternateBuffer ? kittyGraphicsState.alternate : kittyGraphicsState.primary
+        guard hasKittyPlacements, !store.placementsByKey.isEmpty, !targetBuffer.lines.isEmpty else {
+            body()
+            return
+        }
+        let (anchors, _) = captureKittyPlacementAnchors(in: targetBuffer, store: store)
+        body()
+        reconcileKittyPlacementAnchors(
+            anchors,
+            in: targetBuffer,
+            store: store,
+            isAlternateBuffer: isAlternateBuffer,
+            reflowRan: false)
     }
 
     /// Translate absolute row anchors when the bounded scrollback buffer

@@ -1066,7 +1066,13 @@ public final class Buffer {
     
     public func resize (newCols : Int, newRows : Int)
     {
+        resize (newCols: newCols, newRows: newRows, minLineCountToKeep: 0)
+    }
+
+    func resize (newCols : Int, newRows : Int, minLineCountToKeep: Int)
+    {
         let defaultBlank = PackedCell()
+        var protectedLineCount = min(max(0, minLineCountToKeep), lines.count)
         // A pending wrap counts as the column after the cursor. If the new
         // width has room for that column, the cursor goes there and the wrap
         // is cancelled; if not, the cursor stays on the last column and the
@@ -1147,11 +1153,11 @@ public final class Buffer {
             } else { // (this._rows >= newRows)
                 for _ in (newRows..<rows).reversed () {
                     if lines.count > newRows + yBase {
-                        if lines.count > yBase + self.y + 1 {
-                            // The line is a blank line below the cursor, remove it
+                        if lines.count > max (yBase + self.y + 1, protectedLineCount) {
+                            // The line is a blank line below the cursor and below any protected row, remove it
                             lines.pop ()
                         } else {
-                            // The line is the cursor, scroll down
+                            // The line is the cursor (or holds a protected placement), scroll down
                             yBase += 1
                             yDisp += 1
                         }
@@ -1169,6 +1175,7 @@ public final class Buffer {
                     yBase = max (yBase - amountToTrim, 0)
                     yDisp = max (yDisp - amountToTrim, 0)
                     savedY = max (savedY - amountToTrim, 0)
+                    protectedLineCount = max (protectedLineCount - amountToTrim, 0)
                 }
 
                 lines.maxLength = newMaxLength
@@ -1193,7 +1200,7 @@ public final class Buffer {
         }
         
         if isReflowEnabled {
-            reflow (newCols, newRows)
+            reflow (newCols, newRows, minLineCountToKeep: protectedLineCount)
             // The cursor's line isn't reflowed (the program redraws it): if the
             // trim below cuts its end off, the end is kept, to be put back if
             // the terminal widens again before anything writes to that line.
@@ -1945,7 +1952,7 @@ public final class Buffer {
         public static func Null () -> InsertionSet { InsertionSet (lines: [], start: 0, isNull: true) }
     }
     
-    func reflowNarrower (_ oldCols: Int, _ oldRows: Int, _ newCols: Int, _ newRows: Int)
+    func reflowNarrower (_ oldCols: Int, _ oldRows: Int, _ newCols: Int, _ newRows: Int, minLineCountToKeep: Int = 0)
     {
         // Gather all BufferLines that need to be inserted into the Buffer here so that they can be
         // batched up and only committed once
@@ -2075,7 +2082,7 @@ public final class Buffer {
             while viewportAdjustments > 0 {
                 viewportAdjustments -= 1
                 if yBase == 0 {
-                    if self.y < newRows - 1 {
+                    if self.y < newRows - 1 && lines.count > minLineCountToKeep {
                         self.y += 1
                         lines.pop ()
                     } else if yBase < lines.maxLength - newRows {
@@ -2157,7 +2164,7 @@ public final class Buffer {
         }
     }
     
-    func reflow (_ newCols: Int, _ newRows: Int)
+    func reflow (_ newCols: Int, _ newRows: Int, minLineCountToKeep: Int = 0)
     {
         if cols == newCols {
             return
@@ -2167,7 +2174,7 @@ public final class Buffer {
         if newCols > cols {
             reflowWider (cols, rows, newCols, newRows)
         } else {
-            reflowNarrower (cols, rows, newCols, newRows)
+            reflowNarrower (cols, rows, newCols, newRows, minLineCountToKeep: minLineCountToKeep)
         }
         recalculateLinesWithImagesCount()
     }
