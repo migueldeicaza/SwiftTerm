@@ -336,5 +336,23 @@ final class KittyPlacementResizeTests {
         let child = t.kittyGraphicsRenderSnapshot().placements.first { $0.imageId == 2 }
         #expect(child.map { $0.geometry.row + t.buffer.yDisp } == row.map { $0 - 4 })
     }
+
+    /// A program can add a relative placement when the virtual placement is already above the
+    /// buffer. It goes with the next dropped row, and does not change the generation after that.
+    @Test func childAddedAfterVirtualPlacementLeft() {
+        let h = makeTerminal(scrollback: 5)
+        let t = h.terminal!
+        t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=1,q=2;/wAA\u{1b}\\")
+        t.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=2,r=1,q=2\u{1b}\\")
+        for line in 0..<30 { t.feed(text: "\(line)\r\n") }
+        t.feed(text: "\u{1b}_Ga=T,f=24,s=1,v=1,i=2,p=1,P=1,Q=1,H=2,c=1,r=1,C=1,q=2;/wAA\u{1b}\\")
+        #expect(placement(t, image: 2) != nil)
+        t.feed(text: "\r\n")
+        #expect(placement(t, image: 2) == nil)
+        #expect(placement(t) != nil)
+        let generation = t.kittyGraphicsState.primary.generation
+        for line in 0..<5 { t.feed(text: "\(line)\r\n") }
+        #expect(t.kittyGraphicsState.primary.generation == generation)
+    }
 }
 #endif

@@ -2948,9 +2948,9 @@ extension Terminal {
                     isAnonymous: original.parentPlacementIsAnonymous)
                 guard let parent = store.placementsByKey[parentKey], parent.isVirtual else { continue }
                 moved = true
-                // The parent stays above the buffer, so find it only when it leaves.
+                // The parent itself stays, so a program can add a child after the parent left.
                 let rowSpan = kittyPlacementMetrics(for: parent, in: store, cellSize: cellSize).rows
-                if store.row(of: parent) + max(1, rowSpan) == 0 {
+                if store.row(of: parent) + max(1, rowSpan) <= 0 {
                     removals.insert(parentKey)
                 }
                 continue
