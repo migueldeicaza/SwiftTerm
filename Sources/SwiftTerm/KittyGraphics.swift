@@ -3884,21 +3884,150 @@ extension Terminal {
         advanceKittyAnimationsLocked(monotonicNanoseconds: now).nextDeadline
     }
 
+    private func classifyAnimatedKittyImages(
+        candidateImageIds: Set<UInt32>,
+        in store: KittyGraphicsScreenState,
+        isAlternate: Bool
+    ) -> (placed: Set<UInt32>, visible: Set<UInt32>) {
+        let activeBuffer = displayBuffer
+        let viewportTop = max(0, activeBuffer.yDisp)
+        let viewportEndAdd = activeBuffer.yDisp.addingReportingOverflow(max(0, rows))
+        let viewportBottomExclusive = min(
+            viewportEndAdd.overflow ? Int.max : viewportEndAdd.partialValue,
+            activeBuffer.lines.count)
+        let hasViewport = rows > 0 && cols > 0 && viewportTop < viewportBottomExclusive
+        let cellSize = hasViewport ? currentKittyCellSize() : nil
+
+        var placedImageIds = Set<UInt32>()
+        var visibleImageIds = Set<UInt32>()
+        var virtualCandidates: [UInt32: [(clientPlacementId: UInt32, cols: Int, rows: Int)]] = [:]
+        var resolved: [KittyPlacementKey: (row: Int, col: Int)] = [:]
+
+        for (key, record) in store.placementsByKey {
+            guard record.isAlternateBuffer == isAlternate,
+                  candidateImageIds.contains(record.imageId) else {
+                continue
+            }
+            placedImageIds.insert(record.imageId)
+            guard hasViewport, !visibleImageIds.contains(record.imageId) else {
+                continue
+            }
+            if record.isVirtual {
+                let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
+                virtualCandidates[record.imageId, default: []].append(
+                    (record.clientPlacementId, metrics.cols, metrics.rows))
+                continue
+            }
+            let position: (row: Int, col: Int)
+            if record.parentImageId != nil && record.parentPlacementId != nil {
+                var visiting = Set<KittyPlacementKey>()
+                guard let relativePosition = resolveKittyPlacementPosition(
+                    for: key,
+                    positions: [:],
+                    resolved: &resolved,
+                    visiting: &visiting) else {
+                    continue
+                }
+                position = relativePosition
+            } else {
+                position = (row: record.row, col: record.col)
+            }
+            let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
+            let top = position.row
+            let bottom = saturatingSpanEnd(origin: top, length: metrics.rows)
+            let left = position.col
+            let right = saturatingSpanEnd(origin: left, length: metrics.cols)
+            if top < viewportBottomExclusive && bottom >= viewportTop && left < cols && right >= 0 {
+                visibleImageIds.insert(record.imageId)
+                virtualCandidates.removeValue(forKey: record.imageId)
+            }
+        }
+
+        if !virtualCandidates.isEmpty && hasViewport {
+            for lineIndex in viewportTop..<viewportBottomExclusive {
+                let line = activeBuffer.lines[lineIndex]
+                var previous: KittyPlaceholderCell?
+                var previousAttribute: Attribute?
+                let maxCol = min(cols, line.count)
+                for col in 0..<maxCol {
+                    let cell = line.packedView(at: col)
+                    guard cell.code == Int32(KittyPlaceholder.baseScalar) else {
+                        previous = nil
+                        previousAttribute = nil
+                        continue
+                    }
+                    let attribute = cell.attribute
+                    let placeholder = KittyPlaceholderDecoder.decode(
+                        cell: cell,
+                        attribute: attribute,
+                        row: lineIndex,
+                        col: col,
+                        previous: previous,
+                        previousAttribute: previousAttribute)
+                    previous = placeholder
+                    previousAttribute = placeholder == nil ? nil : attribute
+                    guard let placeholder,
+                          let candidates = virtualCandidates[placeholder.imageId],
+                          candidates.contains(where: { candidate in
+                              (placeholder.placementId == 0 || candidate.clientPlacementId == placeholder.placementId) &&
+                              candidate.cols > placeholder.placeholderCol &&
+                              candidate.rows > placeholder.placeholderRow &&
+                              candidate.cols > 0 &&
+                              candidate.rows > 0
+                          }) else {
+                        continue
+                    }
+                    visibleImageIds.insert(placeholder.imageId)
+                    virtualCandidates.removeValue(forKey: placeholder.imageId)
+                    if virtualCandidates.isEmpty {
+                        return (placedImageIds, visibleImageIds)
+                    }
+                }
+            }
+        }
+
+        return (placedImageIds, visibleImageIds)
+    }
+
     private func advanceKittyAnimationsLocked(
         monotonicNanoseconds now: UInt64
     ) -> (nextDeadline: UInt64?, changed: Bool) {
-        kittyGraphicsState.activeIsAlternate = isCurrentBufferAlternate
+        let isAlternate = isCurrentBufferAlternate
+        kittyGraphicsState.activeIsAlternate = isAlternate
         let store = kittyGraphicsState.active
-        var nextDeadline: UInt64?
-        var changed = false
-        for imageId in Array(store.imagesById.keys) {
-            guard var image = store.imagesById[imageId],
-                  var animation = image.animation,
+        var candidateImageIds = Set<UInt32>()
+        for (imageId, image) in store.imagesById {
+            guard let animation = image.animation,
                   animation.playbackState != .stopped,
                   animation.frames.count > 1,
-                  store.placementsByKey.values.contains(where: { $0.imageId == imageId }),
                   animation.frames.contains(where: { $0.gapMilliseconds > 0 }),
                   animation.maxLoops == 0 || animation.currentLoop < animation.maxLoops else {
+                continue
+            }
+            candidateImageIds.insert(imageId)
+        }
+        guard !candidateImageIds.isEmpty, !store.placementsByKey.isEmpty else {
+            return (nil, false)
+        }
+
+        let (placedImageIds, visibleImageIds) = classifyAnimatedKittyImages(
+            candidateImageIds: candidateImageIds,
+            in: store,
+            isAlternate: isAlternate)
+        guard !placedImageIds.isEmpty else {
+            return (nil, false)
+        }
+
+        var nextDeadline: UInt64?
+        var hasHiddenAnimation = false
+        var changed = false
+        for imageId in placedImageIds {
+            guard visibleImageIds.contains(imageId) else {
+                hasHiddenAnimation = true
+                continue
+            }
+            guard var image = store.imagesById[imageId],
+                  var animation = image.animation else {
                 continue
             }
             var imageChanged = false
@@ -3949,6 +4078,11 @@ extension Terminal {
             image.animation = animation
             store.imagesById[imageId] = image
         }
+        if hasHiddenAnimation {
+            let poll = now &+ Self.kittyHiddenAnimationPollIntervalNanoseconds
+            let clampedPoll = poll < now ? UInt64.max : poll
+            nextDeadline = min(nextDeadline ?? clampedPoll, clampedPoll)
+        }
         if changed {
             updateFullScreen()
         }
@@ -3987,6 +4121,10 @@ extension Terminal {
     /// The shortest interval between two fires of the animation timer: one
     /// frame at 120 Hz. No display shows frames faster.
     static let kittyAnimationMinimumTimerIntervalNanoseconds: UInt64 = 8_000_000
+
+    /// How often the animation timer re-checks hidden animated images so they
+    /// resume shortly after scrolling into view or receiving new placeholders.
+    static let kittyHiddenAnimationPollIntervalNanoseconds: UInt64 = 250_000_000
 
     /// Returns the time to arm the animation timer for `nextDeadline`.
     ///
