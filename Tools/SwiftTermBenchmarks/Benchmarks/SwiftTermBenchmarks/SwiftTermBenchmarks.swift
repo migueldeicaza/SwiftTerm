@@ -177,6 +177,32 @@ private func snapshot(_ benchmark: Benchmark, imageSize: (width: Int, height: In
     benchmark.stopMeasurement()
 }
 
+/// Measures `kittyGraphicsRenderSnapshot()` when a virtual placement has a
+/// relative child and visible placeholder cells, exercising the per-frame
+/// placeholder origin scan.
+private func snapshotVirtualChild(_ benchmark: Benchmark) {
+    let headlessTerminal = HeadlessTerminal(queue: SwiftTermBenchmarks.queue) { _ in }
+    let terminal = headlessTerminal.terminal!
+    terminal.resize(cols: SwiftTermBenchmarks.columns, rows: SwiftTermBenchmarks.rows)
+    terminal.feed(byteArray: SwiftTermBenchmarks.reset)
+
+    let red = Data([255, 0, 0, 255]).base64EncodedString()
+    let blue = Data([0, 0, 255, 255]).base64EncodedString()
+    terminal.feed(byteArray: [UInt8]("\u{1b}_Ga=t,f=32,s=1,v=1,i=1,q=2;\(red)\u{1b}\\".utf8))
+    terminal.feed(byteArray: [UInt8]("\u{1b}_Ga=p,U=1,i=1,p=1,c=1,r=1,q=2\u{1b}\\".utf8))
+    terminal.feed(byteArray: [UInt8]("\u{1b}_Ga=T,f=32,s=1,v=1,i=2,p=1,P=1,Q=1,H=3,c=1,r=1,C=1,q=2;\(blue)\u{1b}\\".utf8))
+    terminal.feed(byteArray: [UInt8]("\u{1b}[6;5H\u{1b}[38;5;1m\u{10EEEE}\u{0305}\u{0305}\u{1b}[39m".utf8))
+    let initial = terminal.kittyGraphicsRenderSnapshot()
+    precondition(initial.placements.contains(where: { $0.imageId == 2 && $0.geometry.row == 5 && $0.geometry.column == 7 }),
+                 "virtual child did not resolve; the benchmark would measure nothing")
+
+    benchmark.startMeasurement()
+    for _ in benchmark.scaledIterations {
+        blackHole(terminal.kittyGraphicsRenderSnapshot())
+    }
+    benchmark.stopMeasurement()
+}
+
 let benchmarks: @Sendable () -> Void = {
     for workload in SwiftTermBenchmarks.workloads {
         Benchmark(
@@ -252,6 +278,13 @@ let benchmarks: @Sendable () -> Void = {
         configuration: .init(metrics: [.wallClock], scalingFactor: .kilo, maxDuration: .seconds(10))
     ) { benchmark in
         snapshot(benchmark, imageSize: (width: 1024, height: 768))
+    }
+
+    Benchmark(
+        "kitty_snapshot_virtual_child",
+        configuration: .init(metrics: [.wallClock], scalingFactor: .kilo, maxDuration: .seconds(10))
+    ) { benchmark in
+        snapshotVirtualChild(benchmark)
     }
 }
 #else

@@ -9167,6 +9167,9 @@ open class Terminal {
             // row into scrollback. Keep the splice path for that case.
             // Determine whether the buffer is going to be trimmed after insertion.
             let willBufferBeTrimmed = lines.isFull
+            if willBufferBeTrimmed && hasKittyPlacements && !lines.isEmpty {
+                noteKittyRowLeavingBuffer(lines[0])
+            }
 
             // Insert the line using the fastest method
             if bottomRow == lines.count - 1 {

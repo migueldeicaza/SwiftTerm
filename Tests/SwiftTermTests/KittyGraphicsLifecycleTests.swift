@@ -285,26 +285,33 @@ final class KittyGraphicsLifecycleTests {
         #expect(t.kittyGraphicsState.placementsByKey.values.map(\.imageId) == [1])
     }
 
-    /// ED 3 does not move the child of a virtual placement from scrollback to the screen.
+    /// ED 3 removes a virtual parent's child whose placeholder scrolled into scrollback
+    /// and is no longer on screen, while keeping the virtual parent itself.
     @Test func testEraseScrollbackRemovesChildOfVirtualPlacement() {
         let h = makeHeadlessTerminal()
         let t = h.terminal!
+        let placeholder = "\u{1b}[38;5;1m\u{10EEEE}\u{0305}\u{0305}\u{1b}[39m"
 
         sendVirtualParentAndChild(terminal: t)
+        t.feed(text: placeholder)
         feedLines(terminal: t, count: 20)
         t.feed(text: "\u{1b}[3J")
 
         #expect(t.kittyGraphicsState.placementsByKey.values.map(\.imageId) == [1])
+        #expect(t.kittyGraphicsRenderSnapshot().placements.filter { $0.imageId == 2 }.isEmpty)
     }
 
-    /// ED 3 keeps the child of a virtual placement at the same screen row.
+    /// ED 3 keeps the child of a virtual placement at the same screen row when its
+    /// placeholder cell is on the screen.
     @Test func testEraseScrollbackKeepsChildOfVirtualPlacementOnScreen() {
         let h = makeHeadlessTerminal()
         let t = h.terminal!
+        let placeholder = "\u{1b}[38;5;1m\u{10EEEE}\u{0305}\u{0305}\u{1b}[39m"
 
         feedLines(terminal: t, count: 20)
         t.feed(text: "\u{1b}[3;1H")
         sendVirtualParentAndChild(terminal: t)
+        t.feed(text: placeholder)
         t.feed(text: "\u{1b}[3J")
 
         let child = t.kittyGraphicsRenderSnapshot().placements.filter { $0.imageId == 2 }

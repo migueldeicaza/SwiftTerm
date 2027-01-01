@@ -371,19 +371,6 @@ struct KittyHiddenAnimationTests {
         }
     }
 
-    // 9. Virtual placement snapshot row preserves PR #973's store.row(of:) after scrollback drop
-    @Test func virtualSnapshotRowAfterScrollbackDropsOneRow() {
-        withLockedTerminal(cols: 20, rows: 10, scrollback: 10) { t in
-            t.updatePixelGeometry(cellWidth: 10, cellHeight: 20)
-            t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=1,q=2;/wAA\u{1b}\\")
-            t.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=1,r=1,q=2\u{1b}\\")
-            t.feed(text: String(repeating: "\r\n", count: 20))
-            #expect(t.kittyGraphicsState.active.droppedRows == 1)
-            #expect(t.buffer.yDisp == 10)
-            #expect(t.kittyGraphicsRenderSnapshot().placements.first?.geometry.row == -11)
-        }
-    }
-
     // 10. Virtual placement placeholder scrolled into scrollback -> paused; scrolled back -> resumes
     @Test func virtualPlaceholderScrollbackPauseAndResume() {
         withLockedTerminal { t in

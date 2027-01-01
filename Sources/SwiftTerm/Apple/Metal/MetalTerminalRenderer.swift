@@ -3015,16 +3015,8 @@ final class MetalTerminalRenderer {
 
         if !prepared.kittyPlaceholders.isEmpty {
             for placeholder in prepared.kittyPlaceholders {
-                guard let record = snapshot.kitty.renderSnapshot.placements.first(where: { record in
-                    guard record.isVirtual, record.imageId == placeholder.imageId else { return false }
-                    if placeholder.placementId != 0 && record.placementId != placeholder.placementId {
-                        return false
-                    }
-                    return record.geometry.columns > placeholder.placeholderCol &&
-                        record.geometry.rows > placeholder.placeholderRow &&
-                        record.geometry.columns > 0 &&
-                        record.geometry.rows > 0
-                }) else {
+                guard let record = placeholder.matchingVirtualPlacement(
+                    in: snapshot.kitty.renderSnapshot.placements) else {
                     continue
                 }
                 guard let image = snapshot.kitty.renderSnapshot.imagesById[placeholder.imageId],

@@ -19,6 +19,12 @@ struct KittyPlaceholderCell {
     let placeholderCol: Int
     let msb: Int
 
+    /// Returns true if a virtual placement with `placementId`, `columns`, and
+    /// `rows` covers this placeholder cell.
+    ///
+    /// Core callers must pass `KittyPlacementRecord.clientPlacementId`, not the
+    /// internal `placementId`: an anonymous placement has `clientPlacementId == 0`
+    /// and must not match an underline color specifying an explicit placement ID.
     func matchesVirtualPlacement(placementId: UInt32, columns: Int, rows: Int) -> Bool {
         (self.placementId == 0 || self.placementId == placementId)
             && columns > placeholderCol
@@ -44,6 +50,22 @@ struct KittyPlaceholderCellClip {
 }
 
 extension KittyPlaceholderCell {
+    /// Returns the first matching virtual placement in `placements`, which must
+    /// be ordered by `(zIndex, insertionOrder)` as returned by
+    /// `Terminal.kittyGraphicsRenderSnapshot()`.
+    func matchingVirtualPlacement(
+        in placements: [KittyGraphicsRenderPlacement]
+    ) -> KittyGraphicsRenderPlacement? {
+        placements.first { record in
+            record.isVirtual
+                && record.imageId == imageId
+                && matchesVirtualPlacement(
+                    placementId: record.placementId,
+                    columns: record.geometry.columns,
+                    rows: record.geometry.rows)
+        }
+    }
+
     /// Selects the first virtual placement in render order matching this
     /// placeholder cell's placement ID and grid bounds. Does not fall through
     /// to later placements if the winning placement clips to an empty margin.
@@ -104,6 +126,70 @@ extension KittyPlaceholderCell {
 }
 
 extension Terminal {
+    /// Visits decoded Kitty Unicode placeholder cells in a single `line` up to
+    /// `colLimit`, skipping blank leading and trailing spans via
+    /// `BufferLine.usedColumnRange`. Return `false` from `body` to stop early.
+    func forEachKittyPlaceholder(
+        in line: BufferLine,
+        row: Int,
+        colLimit: Int,
+        _ body: (_ placeholder: KittyPlaceholderCell) -> Bool
+    ) {
+        let colRange = line.usedColumnRange
+        let maxCol = min(colLimit, colRange.upperBound)
+        guard colRange.lowerBound < maxCol else { return }
+        var previous: KittyPlaceholderCell?
+        var previousAttribute: Attribute?
+        for col in colRange.lowerBound..<maxCol {
+            let cell = line.packedView(at: col)
+            guard cell.code == Int32(KittyPlaceholder.baseScalar) else {
+                previous = nil
+                previousAttribute = nil
+                continue
+            }
+            let attribute = cell.attribute
+            let placeholder = KittyPlaceholderDecoder.decode(
+                cell: cell,
+                attribute: attribute,
+                row: row,
+                col: col,
+                previous: previous,
+                previousAttribute: previousAttribute)
+            previous = placeholder
+            previousAttribute = placeholder == nil ? nil : attribute
+            if let placeholder, !body(placeholder) {
+                return
+            }
+        }
+    }
+
+    /// Visits decoded Kitty Unicode placeholder cells in `buffer` across
+    /// `rowRange`, skipping blank leading and trailing spans via
+    /// `BufferLine.usedColumnRange`. Return `false` from `body` to stop early.
+    func forEachKittyPlaceholder(
+        in buffer: Buffer,
+        rows rowRange: Range<Int>,
+        colLimit: Int? = nil,
+        _ body: (_ absoluteRow: Int, _ placeholder: KittyPlaceholderCell) -> Bool
+    ) {
+        let startRow = max(0, rowRange.lowerBound)
+        let endRow = min(buffer.lines.count, rowRange.upperBound)
+        let limit = colLimit ?? buffer.cols
+        guard startRow < endRow, limit > 0 else { return }
+        for lineIndex in startRow..<endRow {
+            var keepGoing = true
+            forEachKittyPlaceholder(
+                in: buffer.lines[lineIndex],
+                row: lineIndex,
+                colLimit: limit
+            ) { placeholder in
+                keepGoing = body(lineIndex, placeholder)
+                return keepGoing
+            }
+            if !keepGoing { return }
+        }
+    }
+
     /// Visits decoded Kitty Unicode placeholder cells in the active viewport
     /// (`displayBuffer.yDisp ..< displayBuffer.yDisp + rows`, `0 ..< cols`),
     /// skipping blank leading and trailing spans via `BufferLine.usedColumnRange`.
@@ -112,43 +198,19 @@ extension Terminal {
         _ body: (_ viewportRow: Int, _ placeholder: KittyPlaceholderCell) -> Bool
     ) {
         let display = displayBuffer
-        let lineCount = display.lines.count
         guard rows > 0, cols > 0 else { return }
         let viewportTop = max(0, display.yDisp)
         let viewportEndAdd = display.yDisp.addingReportingOverflow(rows)
         let viewportBottomExclusive = min(
             viewportEndAdd.overflow ? Int.max : viewportEndAdd.partialValue,
-            lineCount)
+            display.lines.count)
         guard viewportTop < viewportBottomExclusive else { return }
-        for lineIndex in viewportTop..<viewportBottomExclusive {
-            let viewportRow = lineIndex - display.yDisp
-            let line = display.lines[lineIndex]
-            let colRange = line.usedColumnRange
-            let maxCol = min(cols, colRange.upperBound)
-            guard colRange.lowerBound < maxCol else { continue }
-            var previous: KittyPlaceholderCell?
-            var previousAttribute: Attribute?
-            for col in colRange.lowerBound..<maxCol {
-                let cell = line.packedView(at: col)
-                guard cell.code == Int32(KittyPlaceholder.baseScalar) else {
-                    previous = nil
-                    previousAttribute = nil
-                    continue
-                }
-                let attribute = cell.attribute
-                let placeholder = KittyPlaceholderDecoder.decode(
-                    cell: cell,
-                    attribute: attribute,
-                    row: viewportRow,
-                    col: col,
-                    previous: previous,
-                    previousAttribute: previousAttribute)
-                previous = placeholder
-                previousAttribute = placeholder == nil ? nil : attribute
-                if let placeholder, !body(viewportRow, placeholder) {
-                    return
-                }
-            }
+        forEachKittyPlaceholder(
+            in: display,
+            rows: viewportTop..<viewportBottomExclusive,
+            colLimit: cols
+        ) { lineIndex, placeholder in
+            body(lineIndex - display.yDisp, placeholder)
         }
     }
 }
@@ -161,7 +223,7 @@ enum KittyPlaceholderDecoder {
                        col: Int,
                        previous: KittyPlaceholderCell?,
                        previousAttribute: Attribute?) -> KittyPlaceholderCell? {
-        decode(scalars: character.unicodeScalars.lazy.map(\.value), attribute: attribute,
+        decode(scalars: character.unicodeScalars.lazy.map { $0.value }, attribute: attribute,
                row: row, col: col, previous: previous, previousAttribute: previousAttribute)
     }
 
