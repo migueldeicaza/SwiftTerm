@@ -18,7 +18,141 @@ struct KittyPlaceholderCell {
     let placeholderRow: Int
     let placeholderCol: Int
     let msb: Int
+
+    func matchesVirtualPlacement(placementId: UInt32, columns: Int, rows: Int) -> Bool {
+        (self.placementId == 0 || self.placementId == placementId)
+            && columns > placeholderCol
+            && rows > placeholderRow
+            && columns > 0
+            && rows > 0
+    }
 }
+
+#if !SWIFTTERM_EMBEDDED
+struct KittyVirtualPlacementDescriptor {
+    let placementId: UInt32
+    let columns: Int
+    let rows: Int
+    let source: KittyGraphicsPixelRect
+    let pixelOffsetX: Int
+    let pixelOffsetY: Int
+}
+
+struct KittyPlaceholderCellClip {
+    let source: TerminalKittyPlaceholderRect
+    let destination: TerminalKittyPlaceholderRect
+}
+
+extension KittyPlaceholderCell {
+    /// Selects the first virtual placement in render order matching this
+    /// placeholder cell's placement ID and grid bounds. Does not fall through
+    /// to later placements if the winning placement clips to an empty margin.
+    func firstMatchingVirtualPlacement<C: Collection>(
+        in sortedPlacements: C,
+        descriptor: (C.Element) -> KittyVirtualPlacementDescriptor
+    ) -> C.Element? {
+        sortedPlacements.first { element in
+            let candidate = descriptor(element)
+            return matchesVirtualPlacement(
+                placementId: candidate.placementId,
+                columns: candidate.columns,
+                rows: candidate.rows)
+        }
+    }
+
+    /// Computes the aspect-fit source and destination pixel rectangles for this
+    /// placeholder cell in top-row-first coordinates, or `nil` when the cell
+    /// lies entirely inside the placement's empty aspect-fit margin.
+    func clippedRects(
+        viewportRow: Int,
+        placement: KittyVirtualPlacementDescriptor,
+        cellSize: (width: Int, height: Int)
+    ) -> KittyPlaceholderCellClip? {
+        guard placement.columns > 0, placement.rows > 0,
+              placement.source.width > 0, placement.source.height > 0,
+              cellSize.width > 0, cellSize.height > 0 else {
+            return nil
+        }
+        let cw = Double(cellSize.width)
+        let ch = Double(cellSize.height)
+        let width = Double(placement.columns) * cw
+        let height = Double(placement.rows) * ch
+        let scale = min(
+            width / Double(placement.source.width),
+            height / Double(placement.source.height))
+        guard scale > 0, scale.isFinite else { return nil }
+        let fitWidth = Double(placement.source.width) * scale
+        let fitHeight = Double(placement.source.height) * scale
+        let x = Double(col - placeholderCol) * cw
+            + Double(placement.pixelOffsetX) + (width - fitWidth) / 2
+        let y = Double(viewportRow - placeholderRow) * ch
+            + Double(placement.pixelOffsetY) + (height - fitHeight) / 2
+        let left = max(Double(col) * cw, x)
+        let top = max(Double(viewportRow) * ch, y)
+        let right = min(Double(col + 1) * cw, x + fitWidth)
+        let bottom = min(Double(viewportRow + 1) * ch, y + fitHeight)
+        guard right > left, bottom > top else { return nil }
+        return KittyPlaceholderCellClip(
+            source: TerminalKittyPlaceholderRect(
+                x: Double(placement.source.x) + (left - x) / scale,
+                y: Double(placement.source.y) + (top - y) / scale,
+                width: (right - left) / scale,
+                height: (bottom - top) / scale),
+            destination: TerminalKittyPlaceholderRect(
+                x: left, y: top, width: right - left, height: bottom - top))
+    }
+}
+
+extension Terminal {
+    /// Visits decoded Kitty Unicode placeholder cells in the active viewport
+    /// (`displayBuffer.yDisp ..< displayBuffer.yDisp + rows`, `0 ..< cols`),
+    /// skipping blank leading and trailing spans via `BufferLine.usedColumnRange`.
+    /// Return `false` from `body` to stop scanning early.
+    func forEachVisibleKittyPlaceholder(
+        _ body: (_ viewportRow: Int, _ placeholder: KittyPlaceholderCell) -> Bool
+    ) {
+        let display = displayBuffer
+        let lineCount = display.lines.count
+        guard rows > 0, cols > 0 else { return }
+        let viewportTop = max(0, display.yDisp)
+        let viewportEndAdd = display.yDisp.addingReportingOverflow(rows)
+        let viewportBottomExclusive = min(
+            viewportEndAdd.overflow ? Int.max : viewportEndAdd.partialValue,
+            lineCount)
+        guard viewportTop < viewportBottomExclusive else { return }
+        for lineIndex in viewportTop..<viewportBottomExclusive {
+            let viewportRow = lineIndex - display.yDisp
+            let line = display.lines[lineIndex]
+            let colRange = line.usedColumnRange
+            let maxCol = min(cols, colRange.upperBound)
+            guard colRange.lowerBound < maxCol else { continue }
+            var previous: KittyPlaceholderCell?
+            var previousAttribute: Attribute?
+            for col in colRange.lowerBound..<maxCol {
+                let cell = line.packedView(at: col)
+                guard cell.code == Int32(KittyPlaceholder.baseScalar) else {
+                    previous = nil
+                    previousAttribute = nil
+                    continue
+                }
+                let attribute = cell.attribute
+                let placeholder = KittyPlaceholderDecoder.decode(
+                    cell: cell,
+                    attribute: attribute,
+                    row: viewportRow,
+                    col: col,
+                    previous: previous,
+                    previousAttribute: previousAttribute)
+                previous = placeholder
+                previousAttribute = placeholder == nil ? nil : attribute
+                if let placeholder, !body(viewportRow, placeholder) {
+                    return
+                }
+            }
+        }
+    }
+}
+#endif
 
 enum KittyPlaceholderDecoder {
     static func decode(character: Character,

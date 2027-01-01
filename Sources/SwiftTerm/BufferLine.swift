@@ -193,6 +193,14 @@ public final class BufferLine: CustomDebugStringConvertible {
     /// cells that it wrote.
     private var usedStart: Int
 
+    /// Range of columns that may hold non-blank content.
+    var usedColumnRange: Range<Int> {
+        let count = storage.count
+        let start = max(0, min(usedStart, count))
+        let end = max(start, min(usedLength, count))
+        return start..<end
+    }
+
     /// The packed blank stored after ``usedLength``.
     /// This value is valid only when `usedLength < storage.count`.
     private var tailBlankCell = PackedCell()

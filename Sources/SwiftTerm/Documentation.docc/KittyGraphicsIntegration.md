@@ -189,7 +189,8 @@ more than one time in each 8 ms, also when a program sets shorter frame gaps.
 for deterministic tests and integrations that intentionally supply a monotonic
 clock. This method changes terminal state. Call it while you hold
 ``Terminal/terminalLock``. Use one clock epoch for all calls. The return value is
-the next deadline in that epoch, or `nil` when no animation needs a timer.
+the next frame or visibility-check deadline in that epoch, or `nil` when no
+animation needs a timer.
 
 ## Topics
 
