@@ -193,8 +193,11 @@ struct KittyGraphicsAnimation {
 
 struct KittyGraphicsPending {
     var control: KittyGraphicsControl
-    var base64Payload: [UInt8]
+    /// Decoded bytes of all chunks received so far.
+    var data = Data()
     var overflowed: Bool = false
+    /// Set when any chunk is invalid base64; the error reply is sent on the final chunk.
+    var invalidData: Bool = false
 }
 
 struct KittyVirtualPlacementEntry: Equatable {
@@ -455,14 +458,14 @@ extension Terminal {
         return overflow ? Int.max : encoded
     }
 
-    /// Returns the maximum base64 byte count for one chunked `m=1` transfer.
+    /// Returns the maximum decoded byte count for one chunked `m=1` transfer.
     /// Raw uncompressed transfers (`a != f`) use the smaller of the per-screen
     /// storage budget and the byte size that `s`, `v`, and `f` declare.
     /// Compressed streams (`o=z`) add headroom above that base cap, `a=f`
     /// frames use the storage cap, and `f=100` PNG transfers allow up to
     /// `2 * storageCap + 64 KiB` (for 16-bit PNGs and container headers),
     /// always bounded by `maximumImageBytes`.
-    func kittyMaxPendingBase64BytesLimit(for control: KittyGraphicsControl) -> Int {
+    func kittyMaxPendingRawBytesLimit(for control: KittyGraphicsControl) -> Int {
         let storageCap = min(kittyMaxImageBytesLimit, max(0, clampedKittyImageCacheLimitBytes()))
         guard storageCap > 0 else { return 0 }
 
@@ -471,10 +474,9 @@ extension Terminal {
             // plus container headers and color profiles on small budgets.
             let (doubleStorage, mulOverflow) = storageCap.multipliedReportingOverflow(by: 2)
             let (withHeaders, addOverflow) = doubleStorage.addingReportingOverflow(64 * 1024)
-            let pngCap = (mulOverflow || addOverflow)
+            return (mulOverflow || addOverflow)
                 ? kittyMaxImageBytesLimit
                 : min(kittyMaxImageBytesLimit, withHeaders)
-            return Self.kittyBase64ByteLimit(forRawBytes: pngCap)
         }
 
         if control.compression != nil {
@@ -487,18 +489,23 @@ extension Terminal {
             // Leave headroom above baseCap so weaker zlib encoders do not hit EFBIG.
             let headroom = (baseCap / 4) + 1024
             let (withHeadroom, overflow) = baseCap.addingReportingOverflow(headroom)
-            let compressedCap = overflow ? kittyMaxImageBytesLimit : min(kittyMaxImageBytesLimit, withHeadroom)
-            return Self.kittyBase64ByteLimit(forRawBytes: compressedCap)
+            return overflow ? kittyMaxImageBytesLimit : min(kittyMaxImageBytesLimit, withHeadroom)
         }
 
         if control.action == "f" {
-            return Self.kittyBase64ByteLimit(forRawBytes: storageCap)
+            return storageCap
         }
 
         guard let expected = kittyExpectedDataSize(control: control) else {
-            return Self.kittyBase64ByteLimit(forRawBytes: storageCap)
+            return storageCap
         }
-        return Self.kittyBase64ByteLimit(forRawBytes: min(storageCap, expected))
+        return min(storageCap, expected)
+    }
+
+    /// Returns the maximum base64 byte count corresponding to
+    /// `kittyMaxPendingRawBytesLimit(for:)`.
+    func kittyMaxPendingBase64BytesLimit(for control: KittyGraphicsControl) -> Int {
+        Self.kittyBase64ByteLimit(forRawBytes: kittyMaxPendingRawBytesLimit(for: control))
     }
 
     private var kittyMaxImageDimensionLimit: Int {
@@ -577,35 +584,19 @@ extension Terminal {
                    let imageId = control.imageId {
                     removeKittyImage(imageId: imageId)
                 }
-                let maxPendingBase64Bytes = kittyMaxPendingBase64BytesLimit(for: control)
-                if payload.count > maxPendingBase64Bytes {
-                    kittyGraphicsState.pending = KittyGraphicsPending(
-                        control: control,
-                        base64Payload: [],
-                        overflowed: true)
-                } else {
-                    kittyGraphicsState.pending = KittyGraphicsPending(
-                        control: control,
-                        base64Payload: Array(payload))
-                }
+                var pending = KittyGraphicsPending(control: control)
+                appendKittyChunk(payload, to: &pending)
+                kittyGraphicsState.pending = pending
             } else {
                 guard var pending = kittyGraphicsState.pending else {
                     return
                 }
-                // Transfer ownership before append so Array can grow in place.
+                // Transfer ownership before append so Data can grow in place.
                 kittyGraphicsState.pending = nil
                 if control.suppressResponses > pending.control.suppressResponses {
                     pending.control.suppressResponses = control.suppressResponses
                 }
-                let maxPendingBase64Bytes = kittyMaxPendingBase64BytesLimit(for: pending.control)
-                if pending.overflowed
-                    || pending.base64Payload.count > maxPendingBase64Bytes
-                    || payload.count > maxPendingBase64Bytes - pending.base64Payload.count {
-                    pending.base64Payload = []
-                    pending.overflowed = true
-                } else {
-                    pending.base64Payload.append(contentsOf: payload)
-                }
+                appendKittyChunk(payload, to: &pending)
                 kittyGraphicsState.pending = pending
             }
             return
@@ -616,19 +607,72 @@ extension Terminal {
             if control.suppressResponses > pending.control.suppressResponses {
                 pending.control.suppressResponses = control.suppressResponses
             }
-            let maxPendingBase64Bytes = kittyMaxPendingBase64BytesLimit(for: pending.control)
-            if pending.overflowed
-                || pending.base64Payload.count > maxPendingBase64Bytes
-                || payload.count > maxPendingBase64Bytes - pending.base64Payload.count {
+            appendKittyChunk(payload, to: &pending)
+            if pending.overflowed {
                 sendKittyError(control: pending.control, message: "EFBIG: payload too large")
                 return
             }
-            pending.base64Payload.append(contentsOf: payload)
-            processKittyGraphics(control: pending.control, base64Payload: pending.base64Payload)
+            processKittyGraphics(
+                control: pending.control,
+                payload: .decoded(pending.invalidData ? nil : pending.data))
             return
         }
 
-        processKittyGraphics(control: control, base64Payload: Array(payload))
+        processKittyGraphics(control: control, payload: .base64(payload))
+    }
+
+    /// Returns the exact decoded byte count for a valid base64 slice, or `nil`
+    /// if its length or trailing padding cannot be valid base64.
+    private static func kittyDecodedBase64ByteCount(_ payload: ArraySlice<UInt8>) -> Int? {
+        let count = payload.count
+        guard count > 0 else { return 0 }
+        let remainder = count % 4
+        if remainder == 1 {
+            return nil
+        }
+        if remainder != 0 {
+            if payload[payload.index(before: payload.endIndex)] == UInt8(ascii: "=") {
+                return nil
+            }
+            return (count / 4) * 3 + (remainder - 1)
+        }
+        let lastIndex = payload.index(before: payload.endIndex)
+        let secondLastIndex = payload.index(before: lastIndex)
+        let lastIsPad = payload[lastIndex] == UInt8(ascii: "=")
+        let padding = lastIsPad ? (payload[secondLastIndex] == UInt8(ascii: "=") ? 2 : 1) : 0
+        return (count / 4) * 3 - padding
+    }
+
+    /// Decodes one chunk and appends its bytes to `pending`.
+    ///
+    /// Kitty and Ghostty decode each chunk independently as it arrives, so
+    /// clients may pad (or omit padding on) individual chunks without corrupting
+    /// the combined stream or counting per-chunk padding against the size limit.
+    private func appendKittyChunk(_ payload: ArraySlice<UInt8>, to pending: inout KittyGraphicsPending) {
+        guard !pending.overflowed, !pending.invalidData else { return }
+        guard let expectedDecodedBytes = Self.kittyDecodedBase64ByteCount(payload) else {
+            pending.data = Data()
+            pending.invalidData = true
+            return
+        }
+        let maxPendingRawBytes = kittyMaxPendingRawBytesLimit(for: pending.control)
+        guard pending.data.count <= maxPendingRawBytes,
+              expectedDecodedBytes <= maxPendingRawBytes - pending.data.count else {
+            pending.data = Data()
+            pending.overflowed = true
+            return
+        }
+        guard let chunk = decodeKittyBase64Payload(payload) else {
+            pending.data = Data()
+            pending.invalidData = true
+            return
+        }
+        guard chunk.count <= maxPendingRawBytes - pending.data.count else {
+            pending.data = Data()
+            pending.overflowed = true
+            return
+        }
+        pending.data.append(chunk)
     }
 
     func parseKittyGraphicsControl(_ data: ArraySlice<UInt8>) -> (KittyGraphicsControl, ArraySlice<UInt8>) {
@@ -799,22 +843,27 @@ extension Terminal {
         return (control, payload)
     }
 
-    private func processKittyGraphics(control: KittyGraphicsControl, base64Payload: [UInt8]) {
+    private enum KittyGraphicsPayloadInput {
+        case base64(ArraySlice<UInt8>)
+        case decoded(Data?)
+    }
+
+    private func processKittyGraphics(control: KittyGraphicsControl, payload: KittyGraphicsPayloadInput) {
         if control.imageId != nil && control.imageNumber != nil {
             sendKittyError(control: control, message: "EINVAL: image ID and number are mutually exclusive")
             return
         }
         switch control.action {
         case "q":
-            handleKittyQuery(control: control, base64Payload: base64Payload)
+            handleKittyQuery(control: control, payload: payload)
         case "t", "T":
-            handleKittyTransmit(control: control, base64Payload: base64Payload, display: control.action == "T")
+            handleKittyTransmit(control: control, payload: payload, display: control.action == "T")
         case "p":
             handleKittyPut(control: control)
         case "d", "D":
             handleKittyDelete(control: control)
         case "f":
-            handleKittyAnimationFrame(control: control, base64Payload: base64Payload)
+            handleKittyAnimationFrame(control: control, payload: payload)
         case "a":
             handleKittyAnimationControl(control: control)
         case "c":
@@ -838,12 +887,12 @@ extension Terminal {
     ///
     /// A query loads the image without storing it. Temporary files and shared
     /// memory must still be removed after reading, as required by `t=`.
-    private func handleKittyQuery(control: KittyGraphicsControl, base64Payload: [UInt8]) {
+    private func handleKittyQuery(control: KittyGraphicsControl, payload: KittyGraphicsPayloadInput) {
         guard control.imageId != nil else {
             sendKittyError(control: control, message: "EINVAL: image ID required")
             return
         }
-        let result = loadKittyPayload(control: control, base64Payload: base64Payload)
+        let result = loadKittyPayload(control: control, payload: payload)
         guard result.payload != nil else {
             sendKittyError(control: control, message: result.errorMessage ?? "EINVAL: invalid data")
             return
@@ -924,7 +973,7 @@ extension Terminal {
         return nil
     }
 
-    private func handleKittyAnimationFrame(control: KittyGraphicsControl, base64Payload: [UInt8]) {
+    private func handleKittyAnimationFrame(control: KittyGraphicsControl, payload: KittyGraphicsPayloadInput) {
         // Phase 1: validate and reserve storage before detaching or mutating store state.
         guard let imageId = resolveExistingKittyImageId(control: control) else {
             sendKittyError(control: control, message: control.imageId == nil && control.imageNumber == nil
@@ -932,7 +981,7 @@ extension Terminal {
                 : "ENOENT: image not found")
             return
         }
-        let loaded = loadKittyPayload(control: control, base64Payload: base64Payload)
+        let loaded = loadKittyPayload(control: control, payload: payload)
         guard let payload = loaded.payload else {
             sendKittyError(control: control, message: loaded.errorMessage ?? "EINVAL: invalid data")
             return
@@ -1304,11 +1353,11 @@ extension Terminal {
         return nil
     }
 
-    private func handleKittyTransmit(control: KittyGraphicsControl, base64Payload: [UInt8], display: Bool) {
+    private func handleKittyTransmit(control: KittyGraphicsControl, payload: KittyGraphicsPayloadInput, display: Bool) {
         if let imageId = control.imageId {
             removeKittyImage(imageId: imageId)
         }
-        let payloadResult = loadKittyPayload(control: control, base64Payload: base64Payload)
+        let payloadResult = loadKittyPayload(control: control, payload: payload)
         if let errorMessage = payloadResult.errorMessage {
             sendKittyError(control: control, message: errorMessage)
             return
@@ -1508,19 +1557,33 @@ extension Terminal {
         return (nil, nil, nil, control.suppressResponses == 0)
     }
 
-    private func decodeKittyPayload(control: KittyGraphicsControl, base64Payload: [UInt8]) -> KittyGraphicsPayload? {
+    private func decodeKittyPayload(control: KittyGraphicsControl, payload: KittyGraphicsPayloadInput) -> KittyGraphicsPayload? {
         decodeKittyPayloadDetailed(
-            control: control, base64Payload: base64Payload).payload
+            control: control, payload: payload).payload
     }
 
     private func decodeKittyPayloadDetailed(
         control: KittyGraphicsControl,
-        base64Payload: [UInt8]
+        payload: KittyGraphicsPayloadInput
     ) -> (payload: KittyGraphicsPayload?, errorMessage: String?) {
-        guard !base64Payload.isEmpty,
-              let decoded = decodeKittyBase64Payload(base64Payload),
-              decoded.count <= kittyMaxImageBytesLimit else {
-            return (nil, "EINVAL: invalid data")
+        let decoded: Data
+        switch payload {
+        case .decoded(let data):
+            guard let data, !data.isEmpty,
+                  data.count <= kittyMaxImageBytesLimit else {
+                return (nil, "EINVAL: invalid data")
+            }
+            decoded = data
+        case .base64(let bytes):
+            guard !bytes.isEmpty,
+                  let expectedDecoded = Self.kittyDecodedBase64ByteCount(bytes),
+                  expectedDecoded <= kittyMaxImageBytesLimit,
+                  let data = decodeKittyBase64Payload(bytes),
+                  !data.isEmpty,
+                  data.count <= kittyMaxImageBytesLimit else {
+                return (nil, "EINVAL: invalid data")
+            }
+            decoded = data
         }
         if control.format != 0 && control.format != 24 &&
             control.format != 32 && control.format != 100 {
@@ -1822,27 +1885,27 @@ extension Terminal {
         #endif
     }
 
-    private func loadKittyPayload(control: KittyGraphicsControl, base64Payload: [UInt8]) -> (payload: KittyGraphicsPayload?, errorMessage: String?) {
+    private func loadKittyPayload(control: KittyGraphicsControl, payload: KittyGraphicsPayloadInput) -> (payload: KittyGraphicsPayload?, errorMessage: String?) {
         switch control.transmission {
         case "d":
             return decodeKittyPayloadDetailed(
-                control: control, base64Payload: base64Payload)
+                control: control, payload: payload)
         case "f":
             guard options.kittyGraphics.localMediaPolicy.contains(.regularFiles) else {
                 return (nil, "EINVAL: unsupported medium")
             }
-            return loadKittyFilePayload(control: control, base64Payload: base64Payload, temporary: false)
+            return loadKittyFilePayload(control: control, payload: payload, temporary: false)
         case "t":
             guard options.kittyGraphics.localMediaPolicy.contains(.temporaryFiles),
                   options.kittyGraphics.trustedTemporaryDirectory != nil else {
                 return (nil, "EINVAL: unsupported medium")
             }
-            return loadKittyFilePayload(control: control, base64Payload: base64Payload, temporary: true)
+            return loadKittyFilePayload(control: control, payload: payload, temporary: true)
         case "s":
             guard options.kittyGraphics.localMediaPolicy.contains(.sharedMemory) else {
                 return (nil, "EINVAL: unsupported medium")
             }
-            return loadKittySharedMemoryPayload(control: control, base64Payload: base64Payload)
+            return loadKittySharedMemoryPayload(control: control, payload: payload)
         default:
             return (nil, "EINVAL: unsupported medium")
         }
@@ -1897,16 +1960,40 @@ extension Terminal {
         }
     }
 
-    private func decodeKittyBase64Payload(_ payload: [UInt8]) -> Data? {
-        guard !payload.isEmpty,
-              payload.allSatisfy({ byte in
-                  (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z")) ||
+    /// Decodes the base64 payload of a single Kitty graphics sequence.
+    /// An empty payload decodes to empty `Data`. Trailing `=` padding may be
+    /// omitted (as `kitten icat` does with Go's `base64.RawStdEncoding`), while
+    /// malformed lengths (`4n + 1`) and misplaced or partial padding are rejected.
+    private func decodeKittyBase64Payload(_ payload: ArraySlice<UInt8>) -> Data? {
+        guard !payload.isEmpty else { return Data() }
+        let remainder = payload.count % 4
+        guard remainder != 1 else { return nil }
+        var paddingCount = 0
+        for byte in payload {
+            if byte == UInt8(ascii: "=") {
+                paddingCount += 1
+                if paddingCount > 2 {
+                    return nil
+                }
+                continue
+            }
+            if paddingCount > 0 {
+                return nil
+            }
+            guard (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z")) ||
                   (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z")) ||
                   (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9")) ||
-                  byte == UInt8(ascii: "+") || byte == UInt8(ascii: "/") ||
-                  byte == UInt8(ascii: "=")
-              }) else {
-            return nil
+                  byte == UInt8(ascii: "+") || byte == UInt8(ascii: "/") else {
+                return nil
+            }
+        }
+        if remainder != 0 {
+            guard paddingCount == 0 else { return nil }
+            var padded = Data()
+            padded.reserveCapacity(payload.count + (4 - remainder))
+            padded.append(contentsOf: payload)
+            padded.append(contentsOf: repeatElement(UInt8(ascii: "="), count: 4 - remainder))
+            return Data(base64Encoded: padded, options: [])
         }
         return Data(base64Encoded: Data(payload), options: [])
     }
@@ -2014,26 +2101,30 @@ extension Terminal {
     #endif
 
     #if !os(Windows) && !os(WASI)
-    // kitten icat omits the trailing Base64 padding on local names.
-    private func decodeKittyLocalName(_ payload: [UInt8]) -> String? {
-        guard payload.count <= Self.kittyBase64ByteLimit(forRawBytes: Int(PATH_MAX) - 1) else { return nil }
-        var encoded = payload
-        let remainder = encoded.count % 4
-        if remainder != 0 {
-            guard remainder != 1, !encoded.contains(UInt8(ascii: "=")) else { return nil }
-            encoded += repeatElement(UInt8(ascii: "="), count: 4 - remainder)
+    private func decodeKittyLocalName(_ payload: KittyGraphicsPayloadInput) -> String? {
+        let bytes: Data
+        switch payload {
+        case .base64(let encoded):
+            guard encoded.count <= Self.kittyBase64ByteLimit(forRawBytes: Int(PATH_MAX) - 1),
+                  let decoded = decodeKittyBase64Payload(encoded) else {
+                return nil
+            }
+            bytes = decoded
+        case .decoded(let decoded):
+            guard let decoded else { return nil }
+            bytes = decoded
         }
-        guard let bytes = decodeKittyBase64Payload(encoded), !bytes.isEmpty,
+        guard !bytes.isEmpty, bytes.count < Int(PATH_MAX),
               !bytes.contains(0) else { return nil }
         return String(data: bytes, encoding: .utf8)
     }
     #endif
 
-    private func loadKittyFilePayload(control: KittyGraphicsControl, base64Payload: [UInt8], temporary: Bool) -> (payload: KittyGraphicsPayload?, errorMessage: String?) {
+    private func loadKittyFilePayload(control: KittyGraphicsControl, payload: KittyGraphicsPayloadInput, temporary: Bool) -> (payload: KittyGraphicsPayload?, errorMessage: String?) {
         #if os(Windows) || os(WASI)
         return (nil, "ENOTSUP: unsupported transmission")
         #else
-        guard let path = decodeKittyLocalName(base64Payload),
+        guard let path = decodeKittyLocalName(payload),
               let resolved = resolveKittyRealPath(path), isKittySafePath(resolved),
               let data = readKittyFileData(path: resolved, temporary: temporary,
                                            offset: control.dataOffset,
@@ -2044,11 +2135,11 @@ extension Terminal {
         #endif
     }
 
-    private func loadKittySharedMemoryPayload(control: KittyGraphicsControl, base64Payload: [UInt8]) -> (payload: KittyGraphicsPayload?, errorMessage: String?) {
+    private func loadKittySharedMemoryPayload(control: KittyGraphicsControl, payload: KittyGraphicsPayloadInput) -> (payload: KittyGraphicsPayload?, errorMessage: String?) {
         #if os(Windows) || os(WASI) || os(Android)
         return (nil, "ENOTSUP: unsupported transmission")
         #else
-        guard let name = decodeKittyLocalName(base64Payload),
+        guard let name = decodeKittyLocalName(payload),
               Terminal.isPlausibleSharedMemoryName(name) else {
             return (nil, "EINVAL: bad payload")
         }
