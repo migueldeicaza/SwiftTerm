@@ -27,6 +27,12 @@ private enum PipelineDescriptorTestError: Error {
 // below are written to hold even on a fully loaded machine.
 @Suite(.serialized)
 final class TerminalIOPipelineTests {
+    /// How long a wait may last before it counts as a hang. A wait ends as
+    /// soon as its condition holds, so this costs a passing test nothing. Keep
+    /// it far above the slowest healthy run: under Thread Sanitizer a CI
+    /// machine can stop a thread for seconds.
+    private static let hangLimit: TimeInterval = 60
+
     @Test func controllerHasCheckedSendableConformance() {
         func requireSendable<T: Sendable>(_: T.Type) {}
         requireSendable(TerminalIOPipeline.self)
@@ -37,6 +43,9 @@ final class TerminalIOPipelineTests {
         let path = try Self.writeTemporaryPayload(payload)
         defer { try? FileManager.default.removeItem(atPath: path) }
 
+        // By default LocalProcess drops output that the delegate has not taken
+        // 0.5 s after the child exits. A preempted parse thread can exceed
+        // that, so the tests that expect all the output raise `drainTimeout`.
         let queue = DispatchQueue(label: "swiftterm-localprocess-direct-delivery-test")
         let capture = BorrowedLocalProcessCapture()
         let process = LocalProcess(
@@ -44,10 +53,11 @@ final class TerminalIOPipelineTests {
             dispatchQueue: queue,
             directDelivery: true)
 
+        process.drainTimeout = Self.hangLimit
         process.startProcess(executable: "/bin/cat", args: [path])
 
-        let received = capture.waitForBytes(payload.count, timeout: 10)
-        #expect(received)
+        let received = capture.waitForBytes(payload.count, timeout: Self.hangLimit)
+        #expect(received, "received \(capture.receivedData().count) of \(payload.count) bytes, terminated: \(capture.didTerminate)")
         guard received else {
             process.terminate()
             return
@@ -56,7 +66,7 @@ final class TerminalIOPipelineTests {
         #expect(capture.deliveryCount > 0)
         #expect(capture.borrowedDeliveryCount > 0)
         #expect(capture.allDeliveriesOffMain)
-        #expect(capture.waitForTermination(timeout: 5))
+        #expect(capture.waitForTermination(timeout: Self.hangLimit))
         queue.sync {}
     }
 
@@ -74,10 +84,11 @@ final class TerminalIOPipelineTests {
             delegate: capture,
             dispatchQueue: queue)
 
+        process.drainTimeout = Self.hangLimit
         process.startProcess(executable: "/bin/cat", args: [path])
 
-        let received = capture.waitForBytes(payload.count, timeout: 10)
-        #expect(received)
+        let received = capture.waitForBytes(payload.count, timeout: Self.hangLimit)
+        #expect(received, "received \(capture.receivedData().count) of \(payload.count) bytes, terminated: \(capture.didTerminate)")
         guard received else {
             process.terminate()
             return
@@ -85,7 +96,7 @@ final class TerminalIOPipelineTests {
         #expect(capture.receivedData() == payload)
         #expect(capture.deliveryCount > 0)
         #expect(capture.allDeliveriesOnExpectedQueue)
-        #expect(capture.waitForTermination(timeout: 5))
+        #expect(capture.waitForTermination(timeout: Self.hangLimit))
         queue.sync {}
     }
 
@@ -107,10 +118,11 @@ final class TerminalIOPipelineTests {
             delegate: capture,
             directDelivery: true)
         process.setHostLogging(directory: logDirectory.path)
+        process.drainTimeout = Self.hangLimit
         process.startProcess(executable: "/bin/cat", args: [path])
 
-        #expect(capture.waitForBytes(payload.count, timeout: 10))
-        #expect(capture.waitForTermination(timeout: 5))
+        #expect(capture.waitForBytes(payload.count, timeout: Self.hangLimit))
+        #expect(capture.waitForTermination(timeout: Self.hangLimit))
         #expect(capture.borrowedDeliveryCount > 0)
 
         let logFiles = try FileManager.default.contentsOfDirectory(
@@ -139,10 +151,11 @@ final class TerminalIOPipelineTests {
         process.dispatchQueue.setSpecific(key: key, value: "expected")
 
         #expect(process.dispatchQueue !== DispatchQueue.main)
+        process.drainTimeout = Self.hangLimit
         process.startProcess(executable: "/bin/cat", args: [path])
 
-        let received = capture.waitForBytes(payload.count, timeout: 10)
-        #expect(received)
+        let received = capture.waitForBytes(payload.count, timeout: Self.hangLimit)
+        #expect(received, "received \(capture.receivedData().count) of \(payload.count) bytes, terminated: \(capture.didTerminate)")
         guard received else {
             process.terminate()
             return
@@ -151,7 +164,7 @@ final class TerminalIOPipelineTests {
         #expect(capture.deliveryCount > 0)
         #expect(capture.allDeliveriesOffMain)
         #expect(capture.allDeliveriesOnExpectedQueue)
-        #expect(capture.waitForTermination(timeout: 5))
+        #expect(capture.waitForTermination(timeout: Self.hangLimit))
         process.dispatchQueue.sync {}
     }
 
@@ -167,8 +180,8 @@ final class TerminalIOPipelineTests {
 
         process.startProcess(executable: "/bin/cat", args: [path])
 
-        #expect(capture.waitForCallbackReturn(timeout: 5))
-        #expect(capture.waitForTermination(timeout: 5))
+        #expect(capture.waitForCallbackReturn(timeout: Self.hangLimit))
+        #expect(capture.waitForTermination(timeout: Self.hangLimit))
         #expect(!process.running)
     }
 
@@ -182,11 +195,11 @@ final class TerminalIOPipelineTests {
         let writer = PtyWriter(fd: pty.slave, payload: payload, chunkSizes: Self.randomChunkSizes(count: 1024))
         writer.start()
 
-        #expect(capture.waitForEOF(timeout: 20))
-        #expect(writer.waitUntilDone(timeout: 1))
+        #expect(capture.waitForEOF(timeout: Self.hangLimit))
+        #expect(writer.waitUntilDone(timeout: Self.hangLimit))
         #expect(capture.receivedBytes == payload.count)
         #expect(capture.receivedData() == payload)
-        #expect(pipeline.waitUntilStopped(timeout: 1))
+        #expect(pipeline.waitUntilStopped(timeout: Self.hangLimit))
     }
 
     @Test func integrityAndLastPartialBatch() throws {
@@ -202,12 +215,12 @@ final class TerminalIOPipelineTests {
             chunkSizes: Self.randomChunkSizes(count: 128))
         writer.start()
 
-        #expect(capture.waitForEOF(timeout: 10))
-        #expect(writer.waitUntilDone(timeout: 1))
+        #expect(capture.waitForEOF(timeout: Self.hangLimit))
+        #expect(writer.waitUntilDone(timeout: Self.hangLimit))
         #expect(capture.receivedBytes == payload.count)
         #expect(capture.receivedData() == payload)
         #expect(capture.deliveryCount > 0)
-        #expect(pipeline.waitUntilStopped(timeout: 1))
+        #expect(pipeline.waitUntilStopped(timeout: Self.hangLimit))
     }
 
     @Test func eofAfterLastBatch() throws {
@@ -220,10 +233,10 @@ final class TerminalIOPipelineTests {
         let writer = PtyWriter(fd: pty.slave, payload: payload, chunkSizes: [payload.count])
         writer.start()
 
-        #expect(capture.waitForEOF(timeout: 3))
+        #expect(capture.waitForEOF(timeout: Self.hangLimit))
         #expect(capture.receivedData() == payload)
-        #expect(writer.waitUntilDone(timeout: 1))
-        #expect(pipeline.waitUntilStopped(timeout: 1))
+        #expect(writer.waitUntilDone(timeout: Self.hangLimit))
+        #expect(pipeline.waitUntilStopped(timeout: Self.hangLimit))
     }
 
     @Test func delegateBackpressureStallsProducerWithoutLoss() throws {
@@ -241,12 +254,12 @@ final class TerminalIOPipelineTests {
         let start = ContinuousClock.now
         writer.start()
 
-        #expect(capture.waitForEOF(timeout: 60))
+        #expect(capture.waitForEOF(timeout: Self.hangLimit))
         let elapsed = start.duration(to: .now)
-        #expect(writer.waitUntilDone(timeout: 1))
+        #expect(writer.waitUntilDone(timeout: Self.hangLimit))
         #expect(capture.receivedData() == payload)
         #expect(elapsed > .milliseconds(200))
-        #expect(pipeline.waitUntilStopped(timeout: 1))
+        #expect(pipeline.waitUntilStopped(timeout: Self.hangLimit))
     }
 
     @Test func shutdownWakesIdlePipeline() throws {
@@ -259,12 +272,12 @@ final class TerminalIOPipelineTests {
         let start = ContinuousClock.now
         pipeline.shutdown()
 
-        #expect(pipeline.waitUntilStopped(timeout: 1))
+        #expect(pipeline.waitUntilStopped(timeout: Self.hangLimit))
         // Shutdown is permanent, synchronous, and idempotent.
         pipeline.shutdown()
         #expect(pipeline.waitUntilStopped(timeout: 0.01))
         let elapsed = start.duration(to: .now)
-        #expect(elapsed < .milliseconds(200))
+        #expect(elapsed < .seconds(5))
         #expect(!capture.didReachEOF)
         close(pty.slave)
     }
@@ -278,12 +291,12 @@ final class TerminalIOPipelineTests {
 
         let writer = PtyWriter(fd: pty.slave, payload: payload, chunkSizes: [65_536])
         writer.start()
-        #expect(capture.waitForBytes(1, timeout: 5))
+        #expect(capture.waitForBytes(1, timeout: Self.hangLimit))
 
         pipeline.shutdown()
 
-        #expect(pipeline.waitUntilStopped(timeout: 1))
-        #expect(writer.waitUntilDone(timeout: 5))
+        #expect(pipeline.waitUntilStopped(timeout: Self.hangLimit))
+        #expect(writer.waitUntilDone(timeout: Self.hangLimit))
         #expect(capture.deliveryCount > 0)
         #expect(!capture.didReachEOF)
     }
@@ -301,13 +314,13 @@ final class TerminalIOPipelineTests {
             chunkSizes: [65_536],
             closeWhenDone: false)
         writer.start()
-        #expect(writer.waitUntilDone(timeout: 10))
+        #expect(writer.waitUntilDone(timeout: Self.hangLimit))
 
-        #expect(pipeline.drainAvailableAndShutdown(timeout: 2))
+        #expect(pipeline.drainAvailableAndShutdown(timeout: Self.hangLimit))
 
         #expect(capture.receivedData() == payload)
         #expect(!capture.didReachEOF)
-        #expect(pipeline.waitUntilStopped(timeout: 1))
+        #expect(pipeline.waitUntilStopped(timeout: Self.hangLimit))
         writer.closeFd()
     }
 
@@ -322,7 +335,7 @@ final class TerminalIOPipelineTests {
             write(pty.slave, bytes.baseAddress, bytes.count)
         }
         #expect(written == payload.count)
-        #expect(capture.waitUntilEntered(timeout: 1))
+        #expect(capture.waitUntilEntered(timeout: Self.hangLimit))
 
         let drainResult = Locked<Bool?>(nil)
         let drainReturned = DispatchSemaphore(value: 0)
@@ -334,10 +347,10 @@ final class TerminalIOPipelineTests {
         drainThread.name = "swiftterm-test-bounded-drain"
         drainThread.start()
 
-        #expect(drainReturned.wait(timeout: .now() + 1) == .success)
+        #expect(drainReturned.wait(timeout: .now() + Self.hangLimit) == .success)
         #expect(drainResult.withLock { $0 } == false)
         capture.release()
-        #expect(pipeline.waitUntilStopped(timeout: 1))
+        #expect(pipeline.waitUntilStopped(timeout: Self.hangLimit))
         close(pty.slave)
     }
 
@@ -354,16 +367,17 @@ final class TerminalIOPipelineTests {
             chunkSizes: [payload.count])
         writer.start()
 
-        #expect(capture.waitForEOF(timeout: 3))
-        #expect(writer.waitUntilDone(timeout: 1))
+        #expect(capture.waitForEOF(timeout: Self.hangLimit))
+        #expect(writer.waitUntilDone(timeout: Self.hangLimit))
         #expect(capture.receivedData() == payload)
 
         let start = ContinuousClock.now
-        #expect(pipeline.drainAvailableAndShutdown(timeout: 2))
+        #expect(pipeline.drainAvailableAndShutdown(timeout: Self.hangLimit))
         let elapsed = start.duration(to: .now)
 
-        #expect(elapsed < .milliseconds(200))
-        #expect(pipeline.waitUntilStopped(timeout: 1))
+        // A drain that missed the end of the stream would use its whole timeout.
+        #expect(elapsed < .seconds(Self.hangLimit / 2))
+        #expect(pipeline.waitUntilStopped(timeout: Self.hangLimit))
     }
 
     @Test func releasingOwnerStopsIdleWorkers() throws {
@@ -406,10 +420,10 @@ final class TerminalIOPipelineTests {
         defer {
             capture.releaseEOF()
             if let startDone {
-                _ = startDone.wait(timeout: 2)
+                _ = startDone.wait(timeout: Self.hangLimit)
             }
             if let shutdownDone {
-                _ = shutdownDone.wait(timeout: 2)
+                _ = shutdownDone.wait(timeout: Self.hangLimit)
             }
             if reserved >= 0 {
                 close(reserved)
@@ -434,7 +448,7 @@ final class TerminalIOPipelineTests {
             startThread.name = "swiftterm-test-startup-failure-start"
             startThread.start()
 
-            let eofEntered = capture.waitForEOFEntry(timeout: 5)
+            let eofEntered = capture.waitForEOFEntry(timeout: Self.hangLimit)
             #expect(eofEntered)
             let primaryValidWhilePaused = descriptorRefersToSameOpenFile(
                 pty.master,
@@ -464,16 +478,16 @@ final class TerminalIOPipelineTests {
             #expect(eofCountAfterShutdownStarted == 1)
 
             capture.releaseEOF()
-            let startFinished = startCompletion.wait(timeout: 2)
-            let shutdownFinished = stopCompletion.wait(timeout: 2)
+            let startFinished = startCompletion.wait(timeout: Self.hangLimit)
+            let shutdownFinished = stopCompletion.wait(timeout: Self.hangLimit)
             #expect(startFinished)
             #expect(shutdownFinished)
 
             let finalEOFCount = capture.eofCount
             #expect(finalEOFCount == 1)
-            let callbackReturned = capture.waitForEOFCallbackReturn(timeout: 2)
+            let callbackReturned = capture.waitForEOFCallbackReturn(timeout: Self.hangLimit)
             #expect(callbackReturned)
-            let stopped = pipeline.waitUntilStopped(timeout: 1)
+            let stopped = pipeline.waitUntilStopped(timeout: Self.hangLimit)
             #expect(stopped)
             let primaryClosed = !descriptorRefersToSameOpenFile(
                 pty.master,
@@ -490,7 +504,7 @@ final class TerminalIOPipelineTests {
             let drained = pipeline.drainAvailableAndShutdown(timeout: 0.2)
             #expect(drained)
             pipeline.shutdown()
-            let stoppedAgain = pipeline.waitUntilStopped(timeout: 1)
+            let stoppedAgain = pipeline.waitUntilStopped(timeout: Self.hangLimit)
             #expect(stoppedAgain)
             let reservationSurvived = try descriptorIdentity(reserved) == currentReservation
             #expect(reservationSurvived)
@@ -521,10 +535,10 @@ final class TerminalIOPipelineTests {
         startThread.name = "swiftterm-test-startup-failure-shutdown-in-eof"
         startThread.start()
 
-        let returned = startDone.wait(timeout: 5)
+        let returned = startDone.wait(timeout: Self.hangLimit)
         #expect(returned)
         #expect(capture.eofCount == 1)
-        #expect(pipeline.waitUntilStopped(timeout: 1))
+        #expect(pipeline.waitUntilStopped(timeout: Self.hangLimit))
     }
 
     @Test func shutdownBeforeStartClosesOwnedPrimaryOnlyOnce() throws {
@@ -563,7 +577,7 @@ final class TerminalIOPipelineTests {
             let drained = pipeline.drainAvailableAndShutdown(timeout: 0.2)
             #expect(drained)
             pipeline.shutdown()
-            let stopped = pipeline.waitUntilStopped(timeout: 1)
+            let stopped = pipeline.waitUntilStopped(timeout: Self.hangLimit)
             #expect(stopped)
             let reservationSurvived = try descriptorIdentity(reserved) == currentReservation
             #expect(reservationSurvived)
@@ -610,7 +624,7 @@ final class TerminalIOPipelineTests {
             let secondDrain = pipeline.drainAvailableAndShutdown(timeout: 0.2)
             #expect(secondDrain)
             pipeline.shutdown()
-            let stopped = pipeline.waitUntilStopped(timeout: 1)
+            let stopped = pipeline.waitUntilStopped(timeout: Self.hangLimit)
             #expect(stopped)
             let reservationSurvived = try descriptorIdentity(reserved) == currentReservation
             #expect(reservationSurvived)
@@ -622,7 +636,10 @@ final class TerminalIOPipelineTests {
         #expect(!didReachEOF)
     }
 
-    @Test func interactiveTrickleIsDeliveredImmediately() throws {
+    /// The 3 ms delay lets the gather thread find the pty empty and wait for
+    /// less than `idleGapNs`, but for longer than `warmupNs`.
+    @Test(arguments: [0, 0.003])
+    func interactiveTrickleIsDeliveredImmediately(writeDelay: TimeInterval) throws {
         // The property: a tiny write is delivered on its own, without the
         // pipeline waiting for more input or for EOF. The slave stays open, so
         // if the trickle fast path were broken this would time out rather than
@@ -634,18 +651,19 @@ final class TerminalIOPipelineTests {
         pipeline.start()
 
         let writer = PtyWriter(fd: pty.slave, payload: payload, chunkSizes: [payload.count], closeWhenDone: false)
+        Thread.sleep(forTimeInterval: writeDelay)
         writer.start()
 
-        #expect(capture.waitForBytes(payload.count, timeout: 5))
+        #expect(capture.waitForBytes(payload.count, timeout: Self.hangLimit))
         #expect(!capture.didReachEOF)
         #expect(capture.receivedData() == payload)
         // The first read after idle never waits to coalesce with more.
         #expect(pipeline.coalescingNaps == 0)
 
         writer.closeFd()
-        #expect(capture.waitForEOF(timeout: 5))
-        #expect(writer.waitUntilDone(timeout: 1))
-        #expect(pipeline.waitUntilStopped(timeout: 1))
+        #expect(capture.waitForEOF(timeout: Self.hangLimit))
+        #expect(writer.waitUntilDone(timeout: Self.hangLimit))
+        #expect(pipeline.waitUntilStopped(timeout: Self.hangLimit))
     }
 
     @Test func saturatedStreamBridgesIntoLargeBatches() throws {
@@ -658,8 +676,8 @@ final class TerminalIOPipelineTests {
         let writer = PtyWriter(fd: pty.slave, payload: payload, chunkSizes: [65_536])
         writer.start()
 
-        #expect(capture.waitForEOF(timeout: 30))
-        #expect(writer.waitUntilDone(timeout: 1))
+        #expect(capture.waitForEOF(timeout: Self.hangLimit))
+        #expect(writer.waitUntilDone(timeout: Self.hangLimit))
         #expect(capture.receivedData() == payload)
         // Bridging is what carries a batch past the ~1 KiB-per-read kernel tty
         // cap (the inner gather loop alone stops at the first EAGAIN). Assert
@@ -673,7 +691,7 @@ final class TerminalIOPipelineTests {
 #else
         #expect(largest > 2_048)
 #endif
-        #expect(pipeline.waitUntilStopped(timeout: 1))
+        #expect(pipeline.waitUntilStopped(timeout: Self.hangLimit))
     }
 
     /// A line-buffered program: thousands of tiny writes back to back. Each
@@ -690,14 +708,14 @@ final class TerminalIOPipelineTests {
         let writer = PtyWriter(fd: pty.slave, payload: payload, chunkSizes: [chunk])
         writer.start()
 
-        #expect(capture.waitForEOF(timeout: 30))
-        #expect(writer.waitUntilDone(timeout: 1))
+        #expect(capture.waitForEOF(timeout: Self.hangLimit))
+        #expect(writer.waitUntilDone(timeout: Self.hangLimit))
         #expect(capture.receivedData() == payload)
         // How much coalescing gathers depends on scheduling, so the count is
         // reported rather than asserted; that it happened at all is not.
         print("tiny writes: \(capture.deliveryCount) batches for \(writes) writes, mean \(Int(capture.meanBatchSize)) bytes, \(pipeline.coalescingNaps) naps")
         #expect(pipeline.coalescingNaps > 0)
-        #expect(pipeline.waitUntilStopped(timeout: 1))
+        #expect(pipeline.waitUntilStopped(timeout: Self.hangLimit))
     }
 
     // MARK: When the gather thread naps
@@ -712,6 +730,7 @@ final class TerminalIOPipelineTests {
         coalescer.beginBatch(at: now, afterIdle: .max)
         while now - streamStart < duration {
             now += 10_000
+            coalescer.published(bridged: false)
             coalescer.beginBatch(at: now, afterIdle: 2_000)
         }
         return (coalescer, now)
@@ -728,6 +747,22 @@ final class TerminalIOPipelineTests {
         coalescer.beginBatch(at: now, afterIdle: 50_000_000)
         let heldAfterIdle = coalescer.shouldNap(total: 5, now: now + 5_000)
         #expect(!heldAfterIdle)
+    }
+
+    /// The gather thread reads before it waits, so the first batch can be
+    /// empty. The wait that follows belongs to no stream, however short it is.
+    @Test func waitingForTheFirstInputDoesNotWarmAStream() {
+        var coalescer = TerminalIOCoalescer()
+        coalescer.beginBatch(at: Self.streamStart, afterIdle: .max)
+        let heldEmpty = coalescer.shouldNap(total: 0, now: Self.streamStart + 5_000)
+        #expect(!heldEmpty)
+
+        let wait: UInt64 = 3_000_000
+        #expect(wait >= TerminalIOCoalescer.warmupNs && wait < TerminalIOCoalescer.idleGapNs)
+        let now = Self.streamStart + wait
+        coalescer.beginBatch(at: now, afterIdle: wait)
+        let heldFirst = coalescer.shouldNap(total: 5, now: now + 5_000)
+        #expect(!heldFirst)
     }
 
     /// An echo, or any burst shorter than the warm-up, goes out as before.
@@ -884,6 +919,7 @@ final class TerminalIOPipelineTests {
 
         now += 2_000_000
         coalescer.beginBatch(at: now, afterIdle: TerminalIOCoalescer.idleGapNs)
+        coalescer.published(bridged: false)
         now += TerminalIOCoalescer.warmupNs
         coalescer.beginBatch(at: now, afterIdle: 2_000)
         let held = coalescer.shouldNap(total: 100, now: now + 5_000)
@@ -926,10 +962,16 @@ final class TerminalIOPipelineTests {
     }
 
     private static func countingPattern(byteCount: Int) -> [UInt8] {
-        var result = [UInt8](repeating: 0, count: byteCount)
-        for index in result.indices {
-            result[index] = UInt8(truncatingIfNeeded: index)
+        // The period is prime, so blocks swapped at a read or slot boundary
+        // (a power of two) do not match. Appending whole periods keeps large
+        // payloads cheap in a debug build under Thread Sanitizer.
+        let period = Array(0..<UInt8(251))
+        var result: [UInt8] = []
+        result.reserveCapacity(byteCount + period.count)
+        while result.count < byteCount {
+            result.append(contentsOf: period)
         }
+        result.removeLast(result.count - byteCount)
         return result
     }
 
@@ -1030,10 +1072,18 @@ private class LocalProcessCapture: LocalProcessDelegate {
         return copy
     }
 
+    var didTerminate: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return terminated
+    }
+
+    /// Termination follows the last delivery, so a short count is final then.
     func waitForBytes(_ count: Int, timeout: TimeInterval) -> Bool {
-        wait(timeout: timeout) {
-            self.received.count >= count
+        _ = wait(timeout: timeout) {
+            self.received.count >= count || self.terminated
         }
+        return receivedData().count >= count
     }
 
     func waitForTermination(timeout: TimeInterval) -> Bool {
@@ -1191,8 +1241,9 @@ private final class PipelineCapture: TerminalIOPipelineDelegate {
     }
 
     func pipeline(_ pipeline: TerminalIOPipeline, received data: Span<UInt8>) {
-        let copy = data.copiedBytes()
-        record(copy)
+        // Not copiedBytes(): its loop over each byte dominates the large
+        // transfers in a debug build under Thread Sanitizer.
+        record(data.withUnsafeBufferPointer { Array($0) })
     }
 
     private func record(_ data: [UInt8]) {

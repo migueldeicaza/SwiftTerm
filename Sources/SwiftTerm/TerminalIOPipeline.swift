@@ -182,9 +182,9 @@ private func uptimeDeadline(after timeout: TimeInterval) -> UInt64 {
 /// such as `cat` or a TUI repainting in full, a small read is the tail of
 /// one write, and holding it back joins it to the next.
 ///
-/// A stream is input that never left the gather thread waiting for more: an
-/// idle wait of `idleGapNs` or longer ends it. Owned by the gather thread;
-/// times are uptime nanoseconds.
+/// A stream starts with the first input after an idle terminal and never
+/// leaves the gather thread waiting for more: an idle wait of `idleGapNs` or
+/// longer ends it. Owned by the gather thread; times are uptime nanoseconds.
 struct TerminalIOCoalescer {
     /// Darwin's pty holds about 1.2 KB, which `seq` refills in well under
     /// 100 µs: a nap long enough to fill it blocks the writer, and that is
@@ -211,6 +211,10 @@ struct TerminalIOCoalescer {
     static let backoffNs: UInt64 = 10_000_000
 
     private var streamStartNs: UInt64 = 0
+    /// False until the stream publishes its first batch. The gather thread
+    /// reads before it waits, so a stream can begin with an empty batch; time
+    /// spent waiting for the first input must not warm it up.
+    private var streamHasInput = false
     private var batchStartNs: UInt64 = 0
     private var bytesBeforeNap = 0
     private var saturatingNaps = 0
@@ -229,8 +233,9 @@ struct TerminalIOCoalescer {
     /// Starts a batch at `now`, after the gather thread waited `idleNs` for
     /// input since the last one.
     mutating func beginBatch(at now: UInt64, afterIdle idleNs: UInt64) {
-        if idleNs >= Self.idleGapNs {
+        if idleNs >= Self.idleGapNs || !streamHasInput {
             streamStartNs = now
+            streamHasInput = false
             saturatingNaps = 0
             napAllowedNs = 0
         }
@@ -258,6 +263,7 @@ struct TerminalIOCoalescer {
     /// the bridge threshold without napping, as a large write's reads do.
     mutating func published(bridged: Bool) {
         previousBatchBridged = bridged
+        streamHasInput = true
     }
 
     /// Ends a batch gathered by napping that reached the bridge threshold
