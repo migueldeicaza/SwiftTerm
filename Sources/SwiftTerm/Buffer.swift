@@ -1063,6 +1063,13 @@ public final class Buffer {
     public var isReflowEnabled: Bool {
         return hasScrollback
     }
+
+    /// True for a normal screen buffer configured with scrollback history, where
+    /// shrinking discards only trailing unused rows and preserves occupied rows
+    /// (text and Kitty image placements) while keeping cursor priority.
+    var preservesOccupiedRowsOnResize: Bool {
+        hasScrollback && (scrollback ?? 0) > 0
+    }
     
     public func resize (newCols : Int, newRows : Int)
     {
@@ -1111,82 +1118,95 @@ public final class Buffer {
             lines.maxLength = newMaxLength
         }
         if lines.count > 0 {
-            // Deal with columns increasing (reducing needs to happen after reflow)
-            
-            if cols < newCols {
-                // Widen every line the ring holds, not only the counted ones:
-                // a row below `lines.count` that a program wrote to was created
-                // at the width of that time and is not counted, and a later
-                // print into it at the new width ran past its cells (a trap in
-                // insertAsciiRun). Empty slots stay empty (touching them through
-                // the subscript would create a BufferLine per slot, making
-                // resize O(scrollback capacity)); they are created on demand at
-                // the buffer's current cols.
-                lines.forEachHeldLine { line in
-                    line.resize(cols: newCols, fill: defaultBlank)
+            if preservesOccupiedRowsOnResize {
+                resizePreservingOccupiedRows(
+                    newCols: newCols,
+                    newRows: newRows,
+                    newMaxLength: newMaxLength,
+                    defaultBlank: defaultBlank,
+                    cursorColumns: &cursorColumns,
+                    savedColumns: &savedColumns,
+                    savedOnCursorLine: savedOnCursorLine,
+                    restorable: restorable,
+                    restoresSaved: restoresSaved,
+                    tracker: tracker)
+            } else {
+                // Deal with columns increasing (reducing needs to happen after reflow)
+                if cols < newCols {
+                    // Widen every line the ring holds, not only the counted ones:
+                    // a row below `lines.count` that a program wrote to was created
+                    // at the width of that time and is not counted, and a later
+                    // print into it at the new width ran past its cells (a trap in
+                    // insertAsciiRun). Empty slots stay empty (touching them through
+                    // the subscript would create a BufferLine per slot, making
+                    // resize O(scrollback capacity)); they are created on demand at
+                    // the buffer's current cols.
+                    lines.forEachHeldLine { line in
+                        line.resize(cols: newCols, fill: defaultBlank)
+                    }
                 }
 
-            }
-
-            // Resize rows in both directions as needed
-            var addToY = 0
-            if rows < newRows {
-                for _ in rows..<newRows {
-                    if lines.count < newRows + yBase {
-                        if yBase > 0 && lines.count <= yBase + self.y + addToY + 1 {
-                            // There is room above the buffer and there are no empty elements below the line,
-                            // scroll up
-                            yBase -= 1
-                            addToY += 1
-                            if yDisp > 0 {
-                                // Viewport is at the top of the buffer, must increase downwards
-                                yDisp -= 1
+                // Resize rows in both directions as needed
+                var addToY = 0
+                if rows < newRows {
+                    for _ in rows..<newRows {
+                        if lines.count < newRows + yBase {
+                            if yBase > 0 && lines.count <= yBase + self.y + addToY + 1 {
+                                // There is room above the buffer and there are no empty elements below the line,
+                                // scroll up
+                                yBase -= 1
+                                addToY += 1
+                                if yDisp > 0 {
+                                    // Viewport is at the top of the buffer, must increase downwards
+                                    yDisp -= 1
+                                }
+                            } else {
+                                // Add a blank line if there is no buffer left at the top to scroll to, or if there
+                                // are blank lines after the cursor
+                                lines.push(makeBlankLine(cols: newCols,
+                                                         packedBlank: defaultBlank))
                             }
-                        } else {
-                            // Add a blank line if there is no buffer left at the top to scroll to, or if there
-                            // are blank lines after the cursor
-                            lines.push(makeBlankLine(cols: newCols,
-                                                     packedBlank: defaultBlank))
+                        }
+                    }
+                } else { // (this._rows >= newRows)
+                    for _ in (newRows..<rows).reversed () {
+                        if lines.count > newRows + yBase {
+                            if lines.count > yBase + self.y + 1 {
+                                // The line is a blank line below the cursor, remove it
+                                let removed = lines.pop ()
+                                tracker?.lineRemovedAtBottom (removed)
+                            } else {
+                                // The line is the cursor, scroll down
+                                yBase += 1
+                                yDisp += 1
+                            }
                         }
                     }
                 }
-            } else { // (this._rows >= newRows)
-                for _ in (newRows..<rows).reversed () {
-                    if lines.count > newRows + yBase {
-                        if lines.count > yBase + self.y + 1 {
-                            // The line is a blank line below the cursor, remove it
-                            lines.pop ()
-                        } else {
-                            // The line is the cursor, scroll down
-                            yBase += 1
-                            yDisp += 1
-                        }
+
+                // Reduce max length if needed after adjustments, this is done after as it
+                // would otherwise cut data from the bottom of the buffer.
+                if newMaxLength < lines.maxLength {
+                    // Trim from the top of the buffer and adjust ybase and ydisp.
+                    let amountToTrim = lines.count - newMaxLength
+                    if amountToTrim > 0 {
+                        lines.trimStart(count: amountToTrim)
+                        yBase = max (yBase - amountToTrim, 0)
+                        yDisp = max (yDisp - amountToTrim, 0)
+                        savedY = max (savedY - amountToTrim, 0)
                     }
-                }
-            }
 
-            // Reduce max length if needed after adjustments, this is done after as it
-            // would otherwise cut data from the bottom of the buffer.
-            if newMaxLength < lines.maxLength {
-                // Trim from the top of the buffer and adjust ybase and ydisp.
-                let amountToTrim = lines.count - newMaxLength
-                if amountToTrim > 0 {
-                    lines.trimStart(count: amountToTrim)
-                    yBase = max (yBase - amountToTrim, 0)
-                    yDisp = max (yDisp - amountToTrim, 0)
-                    savedY = max (savedY - amountToTrim, 0)
+                    lines.maxLength = newMaxLength
                 }
 
-                lines.maxLength = newMaxLength
-            }
+                // Make sure that the cursor stays on screen
+                y = min (y, newRows - 1)
+                if addToY != 0 {
+                    y += addToY
+                }
 
-            // Make sure that the cursor stays on screen
-            y = min (y, newRows - 1)
-            if addToY != 0 {
-                y += addToY
+                scrollTop = 0
             }
-
-            scrollTop = 0
         }
         scrollBottom = newRows - 1
         if tabStops.count > newCols {
@@ -1198,7 +1218,7 @@ public final class Buffer {
             }
         }
         
-        if isReflowEnabled {
+        if isReflowEnabled && !(preservesOccupiedRowsOnResize && lines.count > 0) {
             reflow (newCols, newRows, tracker: tracker)
             // The cursor's line isn't reflowed (the program redraws it): if the
             // trim below cuts its end off, the end is kept, to be put back if
@@ -1265,6 +1285,188 @@ public final class Buffer {
         }
     }
     
+    /// Finds `target` in `lines`, scanning backward from the bottom because the
+    /// live screen (cursor and viewport top) sits near the end of the ring.
+    private func findLineIndex (_ target: BufferLine) -> Int?
+    {
+        for row in stride (from: lines.count - 1, through: 0, by: -1) {
+            if lines [row] === target {
+                return row
+            }
+        }
+        return nil
+    }
+
+    /// Resizes a normal buffer with scrollback using post-reflow rows, trimming
+    /// only trailing unused rows from the bottom while protecting the cursor,
+    /// text, inline images, and Kitty placement coverage, with cursor priority
+    /// when the cursor and lowest occupied row cannot fit together.
+    private func resizePreservingOccupiedRows (
+        newCols: Int,
+        newRows: Int,
+        newMaxLength: Int,
+        defaultBlank: PackedCell,
+        cursorColumns: inout Int,
+        savedColumns: inout Int,
+        savedOnCursorLine: Bool,
+        restorable: CutCursorLine?,
+        restoresSaved: Bool,
+        tracker: BufferCellTracker?
+    ) {
+        let wasAtBottom = (yDisp == yBase)
+        let cursorRowBefore = min (max (yBase + y, 0), lines.count - 1)
+        let cursorLine = lines [cursorRowBefore]
+        let oldYBase = min (max (yBase, 0), cursorRowBefore)
+        let oldYDisp = min (max (yDisp, 0), oldYBase)
+        let screenTopLine = lines [oldYBase]
+        let scrolledTopLine: BufferLine? = wasAtBottom ? nil : lines [oldYDisp]
+
+        if cols < newCols {
+            lines.forEachHeldLine { line in
+                line.resize (cols: newCols, fill: defaultBlank)
+            }
+        }
+
+        var screenTop = oldYBase
+        var scrolledTopAbsRow: Int? = wasAtBottom ? nil : oldYDisp
+
+        if cols != newCols {
+            if newCols > cols {
+                let removed = reflowWider (cols, rows, newCols, newRows,
+                                           tracker: tracker, adjustViewport: false)
+                screenTop = max (0, oldYBase - Buffer.countRemoved (in: removed, before: oldYBase))
+                if !wasAtBottom {
+                    scrolledTopAbsRow = max (0, oldYDisp - Buffer.countRemoved (in: removed, before: oldYDisp))
+                }
+            } else {
+                reflowNarrower (cols, rows, newCols, newRows,
+                                tracker: tracker, adjustViewport: false)
+                screenTop = findLineIndex (screenTopLine) ?? 0
+                if let scrolledTopLine {
+                    scrolledTopAbsRow = findLineIndex (scrolledTopLine) ?? 0
+                }
+            }
+            recalculateLinesWithImagesCount ()
+        }
+
+        let foundCursorRow = findLineIndex (cursorLine)
+        var cursorAbsRow = foundCursorRow ?? 0
+
+        if cols > newCols {
+            if let foundCursorRow {
+                keepCursorLineTail (at: foundCursorRow, newCols: newCols, cursorColumns: cursorColumns,
+                                    savedColumns: savedOnCursorLine ? savedColumns : nil)
+            }
+            for i in 0..<lines.count {
+                lines [i].resize (cols: newCols, fill: defaultBlank)
+            }
+            if let line = cutCursorLine?.line {
+                cutCursorLine?.generation = line.generation
+            }
+        } else if cols < newCols, let cut = restorable {
+            cursorColumns = restoreCursorLineTail (cut, newCols: newCols)
+            if restoresSaved, let saved = cut.savedColumns {
+                savedColumns = saved
+            }
+        }
+
+        screenTop = min (max (screenTop, 0), cursorAbsRow)
+
+        // Identify the lowest occupied row at or below the cursor: cursor row,
+        // text/inline-image rows, or rows covered by Kitty placements.
+        var lastOccupiedRow = cursorAbsRow
+        if lines.count - 1 > cursorAbsRow {
+            for row in stride (from: lines.count - 1, through: cursorAbsRow + 1, by: -1) {
+                let line = lines [row]
+                if line.getTrimmedLength () > 0 || line.images != nil {
+                    lastOccupiedRow = row
+                    break
+                }
+            }
+        }
+        if lastOccupiedRow < lines.count - 1,
+           let imageRow = tracker?.maxProtectedRow (in: self, minRow: lastOccupiedRow + 1) {
+            lastOccupiedRow = max (lastOccupiedRow, min (imageRow, lines.count - 1))
+        }
+
+        let currentScreenRows = lines.count - screenTop
+        if currentScreenRows > newRows {
+            let excess = currentScreenRows - newRows
+            let trailingUnused = max (0, (lines.count - 1) - lastOccupiedRow)
+            let popUnused = min (excess, trailingUnused)
+            for _ in 0..<popUnused {
+                let removed = lines.pop ()
+                tracker?.lineRemovedAtBottom (removed)
+            }
+            var remaining = excess - popUnused
+
+            // Cursor priority: move at most the rows above the cursor into history
+            // so the cursor remains on its original buffer line.
+            let pushToHistory = min (remaining, cursorAbsRow - screenTop)
+            screenTop += pushToHistory
+            remaining -= pushToHistory
+
+            // If the cursor and lowest occupied row cannot fit together, discard
+            // any remaining excess from the bottom of the screen.
+            for _ in 0..<remaining {
+                let removed = lines.pop ()
+                tracker?.lineRemovedAtBottom (removed)
+            }
+        } else if currentScreenRows < newRows {
+            var deficit = newRows - currentScreenRows
+            let trailingUnused = max (0, (lines.count - 1) - lastOccupiedRow)
+            if trailingUnused == 0 && screenTop > 0 {
+                let recover = min (deficit, screenTop)
+                screenTop -= recover
+                deficit -= recover
+            }
+            for _ in 0..<deficit {
+                lines.push (makeBlankLine (cols: newCols, packedBlank: defaultBlank))
+            }
+        }
+
+        if lines.count > newMaxLength {
+            let amountToTrim = lines.count - newMaxLength
+            lines.trimStart (count: amountToTrim)
+            screenTop = max (screenTop - amountToTrim, 0)
+            cursorAbsRow = max (cursorAbsRow - amountToTrim, 0)
+            if let top = scrolledTopAbsRow {
+                scrolledTopAbsRow = max (top - amountToTrim, 0)
+            }
+        }
+        if lines.maxLength != newMaxLength {
+            lines.maxLength = newMaxLength
+        }
+
+        yBase = screenTop
+        y = min (max (cursorAbsRow - screenTop, 0), newRows - 1)
+        savedY = min (max (savedY, 0), newRows - 1)
+        if wasAtBottom {
+            yDisp = yBase
+        } else {
+            yDisp = min (max (scrolledTopAbsRow ?? 0, 0), yBase)
+        }
+        scrollTop = 0
+    }
+
+    /// Counts how many row indices strictly less than `index` appear in a
+    /// `(start, count)` removal list returned by `getLinesToRemove`.
+    private static func countRemoved (in toRemove: [Int], before index: Int) -> Int
+    {
+        var total = 0
+        var k = 0
+        while k + 1 < toRemove.count {
+            let start = toRemove [k]
+            let count = toRemove [k + 1]
+            if start >= index {
+                break
+            }
+            total += min (count, index - start)
+            k += 2
+        }
+        return total
+    }
+
     /// The end of the cursor's line that a narrowing cut off, kept to put
     /// back if the terminal widens again before anything writes to the line.
     ///
@@ -1368,14 +1570,14 @@ public final class Buffer {
     /// A program that redraws its line after the resize writes to it, and
     /// the copy is then dropped. Narrower again with nothing written since:
     /// the copy already kept still holds the whole line.
-    private func keepCursorLineTail (newCols: Int, cursorColumns: Int, savedColumns: Int?)
+    private func keepCursorLineTail (at index: Int? = nil, newCols: Int, cursorColumns: Int, savedColumns: Int?)
     {
         if let cut = cutCursorLine {
             cutCursorLine?.width = min (cut.width, newCols)
             cutCursorLine?.copied = min (cut.copied, newCols)
             return
         }
-        let index = yBase + y
+        let index = index ?? (yBase + y)
         guard index >= 0, index < lines.count else {
             return
         }
@@ -1829,8 +2031,9 @@ public final class Buffer {
         return toRemove
     }
     
+    @discardableResult
     func reflowWider (_ oldCols: Int, _ oldRows: Int, _ newCols: Int, _ newRows: Int,
-                      tracker: BufferCellTracker? = nil)
+                      tracker: BufferCellTracker? = nil, adjustViewport: Bool = true) -> [Int]
     {
         let toRemove = getLinesToRemove(
             oldCols: oldCols, newCols: newCols, bufferAbsoluteY: yBase + y,
@@ -1880,29 +2083,32 @@ public final class Buffer {
             }
             lines.count = layout.count
             
-            // adjust viewport
-            var viewportAdjustments = countRemovedSoFar
-            while viewportAdjustments > 0 {
-                viewportAdjustments -= 1
-                if yBase == 0 {
-                    if y > 0 {
-                        y -= 1
+            if adjustViewport {
+                // adjust viewport
+                var viewportAdjustments = countRemovedSoFar
+                while viewportAdjustments > 0 {
+                    viewportAdjustments -= 1
+                    if yBase == 0 {
+                        if y > 0 {
+                            y -= 1
+                        }
+        
+                        if lines.count < newRows {
+                            // Add an extra row at the bottom of the viewport
+                            lines.push(makeBlankLine(cols: newCols,
+                                                     packedBlank: PackedCell()))
+                        }
+                    } else {
+                        if yDisp == yBase {
+                            yDisp -= 1
+                        }
+                        yBase -= 1
                     }
-    
-                    if lines.count < newRows {
-                        // Add an extra row at the bottom of the viewport
-                        lines.push(makeBlankLine(cols: newCols,
-                                                 packedBlank: PackedCell()))
-                    }
-                } else {
-                    if yDisp == yBase {
-                        yDisp -= 1
-                    }
-                    yBase -= 1
                 }
+                savedY = max (savedY - countRemovedSoFar, 0)
             }
-            savedY = max (savedY - countRemovedSoFar, 0)
         }
+        return toRemove
     }
     
     // Gets the new line lengths for a given wrapped line. The purpose of this function it to pre-
@@ -1967,7 +2173,7 @@ public final class Buffer {
     }
     
     func reflowNarrower (_ oldCols: Int, _ oldRows: Int, _ newCols: Int, _ newRows: Int,
-                         tracker: BufferCellTracker? = nil)
+                         tracker: BufferCellTracker? = nil, adjustViewport: Bool = true)
     {
         // Gather all BufferLines that need to be inserted into the Buffer here so that they can be
         // batched up and only committed once
@@ -2098,34 +2304,45 @@ public final class Buffer {
                 tracker?.move (trackedOffsets, to: wrappedLines, lengths: destLineLengths)
             }
 
-            // Adjust viewport as needed
-            var viewportAdjustments = linesToAdd - trimmedLines
-            while viewportAdjustments > 0 {
-                viewportAdjustments -= 1
-                if yBase == 0 {
-                    if self.y < newRows - 1 {
-                        self.y += 1
-                        let removed = lines.pop ()
-                        tracker?.lineRemovedAtBottom (removed)
-                    } else if yBase < lines.maxLength - newRows {
-                        yBase += 1
-                        yDisp += 1
-                    }
-                } else {
-                    // Ensure ybase does not exceed its maximum value
-                    if yBase < min (lines.maxLength, lines.count + countToInsert) - newRows {
-                        if yBase == yDisp {
+            if adjustViewport {
+                // Adjust viewport as needed
+                var viewportAdjustments = linesToAdd - trimmedLines
+                while viewportAdjustments > 0 {
+                    viewportAdjustments -= 1
+                    if yBase == 0 {
+                        if self.y < newRows - 1 {
+                            self.y += 1
+                            let removed = lines.pop ()
+                            tracker?.lineRemovedAtBottom (removed)
+                        } else if yBase < lines.maxLength - newRows {
+                            yBase += 1
                             yDisp += 1
                         }
+                    } else {
+                        // Ensure ybase does not exceed its maximum value
+                        if yBase < min (lines.maxLength, lines.count + countToInsert) - newRows {
+                            if yBase == yDisp {
+                                yDisp += 1
+                            }
 
-                        yBase += 1
+                            yBase += 1
+                        }
                     }
                 }
-            }
 
-            savedY = min (savedY + linesToAdd, yBase + newRows - 1)
+                savedY = min (savedY + linesToAdd, yBase + newRows - 1)
+            }
         }
 
+        if !adjustViewport && countToInsert > 0 {
+            // Keep all reflowed rows intact until `resizePreservingOccupiedRows` pops
+            // trailing unused rows and applies cursor-priority bottom trimming before
+            // enforcing the final scrollback limit.
+            let needed = lines.count + countToInsert
+            if needed > lines.maxLength {
+                lines.maxLength = needed
+            }
+        }
         rearrange (toInsert, countToInsert)
     }
 
