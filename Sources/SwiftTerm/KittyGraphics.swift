@@ -3568,15 +3568,60 @@ extension Terminal {
                 relativeCount + min(Self.kittyHiddenVirtualChildPruneBatch, remainingHeadroom))
             return
         }
+        var parentOf: [KittyPlacementKey: KittyPlacementKey] = [:]
+        var childCount: [KittyPlacementKey: Int] = [:]
+        for (key, record) in store.placementsByKey {
+            guard !record.isVirtual,
+                  record.isAlternateBuffer == isAlternate,
+                  let parentImageId = record.parentImageId,
+                  let parentPlacementId = record.parentPlacementId else { continue }
+            let parentKey = KittyPlacementKey(
+                imageId: parentImageId,
+                placementId: parentPlacementId,
+                isAnonymous: record.parentPlacementIsAnonymous)
+            parentOf[key] = parentKey
+            childCount[parentKey, default: 0] += 1
+        }
+
+        // Protect the newly inserted placement and every ancestor on its chain.
+        var protectedKeys: Set<KittyPlacementKey> = [newlyInsertedKey]
+        var walkKey = newlyInsertedKey
+        var walkDepth = 0
+        while walkDepth < 16, let parentKey = parentOf[walkKey] {
+            if !protectedKeys.insert(parentKey).inserted { break }
+            walkKey = parentKey
+            walkDepth += 1
+        }
+
         hiddenChildren.sort { $0.order < $1.order }
         let target = max(0, limit - Self.kittyHiddenVirtualChildPruneBatch)
         let excess = hiddenChildren.count - target
+        var orderIndexByKey: [KittyPlacementKey: Int] = [:]
+        orderIndexByKey.reserveCapacity(hiddenChildren.count)
+        for (index, entry) in hiddenChildren.enumerated() {
+            orderIndexByKey[entry.key] = index
+        }
+        // Evict only leaves (placements with no remaining descendants), oldest
+        // first, so evicting one child never cascades through its subtree.
         var toRemove = Set<KittyPlacementKey>()
         toRemove.reserveCapacity(excess)
-        for entry in hiddenChildren {
-            guard toRemove.count < excess else { break }
-            if entry.key == newlyInsertedKey { continue }
-            toRemove.insert(entry.key)
+        var scanIndex = 0
+        while toRemove.count < excess && scanIndex < hiddenChildren.count {
+            let key = hiddenChildren[scanIndex].key
+            if toRemove.contains(key) || protectedKeys.contains(key) || (childCount[key] ?? 0) > 0 {
+                scanIndex += 1
+                continue
+            }
+            toRemove.insert(key)
+            if let parentKey = parentOf[key] {
+                let remaining = max(0, (childCount[parentKey] ?? 0) - 1)
+                childCount[parentKey] = remaining
+                if remaining == 0, let parentIndex = orderIndexByKey[parentKey], parentIndex < scanIndex {
+                    scanIndex = parentIndex
+                    continue
+                }
+            }
+            scanIndex += 1
         }
         if !toRemove.isEmpty {
             _ = removePlacementRecords { toRemove.contains($0.key) }
@@ -3660,7 +3705,11 @@ extension Terminal {
             let store = kittyGraphicsState.active
             let key = KittyPlacementKey(imageId: imageId, placementId: placementId, isAnonymous: false)
             guard let removed = store.removePlacement(for: key) else { return }
-            store.nextHiddenVirtualChildPruneAt = 0
+            if store.nextHiddenVirtualChildPruneAt > 0 {
+                store.nextHiddenVirtualChildPruneAt = min(
+                    store.nextHiddenVirtualChildPruneAt,
+                    store.relativePlacementCount + Self.kittyHiddenVirtualChildPruneBatch)
+            }
             updateHasKittyPlacements()
             if removed.isAlternateBuffer == isCurrentBufferAlternate {
                 updateFullScreen()
@@ -3984,7 +4033,11 @@ extension Terminal {
         }
         store.removePlacements(for: removed)
         if !removed.isEmpty {
-            store.nextHiddenVirtualChildPruneAt = 0
+            if store.nextHiddenVirtualChildPruneAt > 0 {
+                store.nextHiddenVirtualChildPruneAt = min(
+                    store.nextHiddenVirtualChildPruneAt,
+                    store.relativePlacementCount + Self.kittyHiddenVirtualChildPruneBatch)
+            }
             updateHasKittyPlacements()
         }
         if needsFullRedraw {

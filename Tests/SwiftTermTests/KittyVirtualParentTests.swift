@@ -814,5 +814,82 @@ final class KittyVirtualParentTests {
         // Visible child (image 2) was not evicted.
         #expect(placementPosition(t, imageId: 2) == [0, 3])
     }
+
+    /// Evicting excess hidden children must only remove leaves (no remaining descendants)
+    /// and never evict an ancestor of the newly inserted child, so a parent with many
+    /// grandchildren cannot wipe out its whole group.
+    @Test func hiddenVirtualChildCapEvictsLeavesOnlyAndKeepsAncestors() {
+        let h = makeTerminal(cols: 20, rows: 10, scrollback: 20)
+        let t = h.terminal!
+        // Image 1 is virtual parent (no placeholder); image 2 (p=1) is its direct child.
+        // Attach 400 grandchildren (image 3, p=1...400) relative to image 2 (p=1).
+        t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=3,q=2;AP8A\u{1b}\\")
+        let limit = Terminal.kittyMaxHiddenVirtualChildren
+        let totalGrandchildren = 400
+        for pid in 1...totalGrandchildren {
+            t.feed(text: "\u{1b}_Ga=p,i=3,p=\(pid),P=2,Q=1,H=1,c=1,r=1,C=1,q=2\u{1b}\\")
+        }
+
+        let store = t.kittyGraphicsState.primary
+        let nonVirtual = store.placementsByKey.values.filter { !$0.isVirtual }
+        let grandchildIds = Set(nonVirtual.filter { $0.imageId == 3 }.map(\.clientPlacementId))
+        // The parent child (image 2, p=1) and newest grandchild survive; oldest grandchild was evicted.
+        #expect(nonVirtual.contains { $0.imageId == 2 && $0.clientPlacementId == 1 })
+        #expect(grandchildIds.contains(UInt32(totalGrandchildren)))
+        #expect(!grandchildIds.contains(1))
+        #expect(nonVirtual.count <= limit)
+        #expect(nonVirtual.count >= limit - 64)
+
+        // Writing the virtual parent's placeholder shows both image 2 and the newest grandchild.
+        t.feed(text: "\u{1b}[3;2H" + placeholder)
+        let snapshot = t.kittyGraphicsRenderSnapshot().placements
+        let parentPos = snapshot.first { $0.imageId == 2 && $0.placementId == 1 }
+            .map { [$0.geometry.row, $0.geometry.column] }
+        let newestPos = snapshot.first { $0.imageId == 3 && $0.placementId == UInt32(totalGrandchildren) }
+            .map { [$0.geometry.row, $0.geometry.column] }
+        #expect(parentPos == [2, 4])
+        #expect(newestPos == [2, 5])
+    }
+
+    /// Replacing or moving a visible child when more than `kittyMaxHiddenVirtualChildren`
+    /// visible children exist must keep `nextHiddenVirtualChildPruneAt` above the current
+    /// count instead of resetting it to 0 and forcing a full scrollback scan on every move.
+    @Test func movingVisibleChildrenAboveCapPreservesPruneThreshold() {
+        let h = makeTerminal(cols: 20, rows: 10, scrollback: 200)
+        let t = h.terminal!
+        t.feed(text: "\u{1b}[1;1H" + placeholder)
+        t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=3,q=2;AP8A\u{1b}\\")
+
+        let visibleCount = Terminal.kittyMaxHiddenVirtualChildren + 50
+        for pid in 1...visibleCount {
+            t.feed(text: "\u{1b}_Ga=p,i=3,p=\(pid),P=1,Q=1,H=1,c=1,r=1,C=1,q=2\u{1b}\\")
+        }
+
+        let store = t.kittyGraphicsState.primary
+        let initialThreshold = store.nextHiddenVirtualChildPruneAt
+        #expect(initialThreshold > store.relativePlacementCount)
+
+        // Repeatedly move placement p=1 via a=p (hits removeKittyPlacement) and delete/re-add
+        // p=2 via a=d,d=i (hits removePlacementRecords). Neither should reset the threshold to 0.
+        for step in 1...20 {
+            let hOffset = (step % 5) + 1
+            t.feed(text: "\u{1b}_Ga=p,i=3,p=1,P=1,Q=1,H=\(hOffset),c=1,r=1,C=1,q=2\u{1b}\\")
+            #expect(store.nextHiddenVirtualChildPruneAt == initialThreshold)
+        }
+        t.feed(text: "\u{1b}_Ga=d,d=i,i=3,p=2,q=2\u{1b}\\")
+        #expect(store.nextHiddenVirtualChildPruneAt == initialThreshold)
+        t.feed(text: "\u{1b}_Ga=p,i=3,p=2,P=1,Q=1,H=4,c=1,r=1,C=1,q=2\u{1b}\\")
+        #expect(store.nextHiddenVirtualChildPruneAt == initialThreshold)
+
+        // Verify p=1 moved to its last offset (20 % 5 + 1 = 1) and all visible children remain.
+        let p1 = t.kittyGraphicsRenderSnapshot().placements.first { $0.imageId == 3 && $0.placementId == 1 }
+        #expect(p1?.geometry.column == 1)
+        #expect(store.placementsByKey.values.filter { $0.imageId == 3 }.count == visibleCount)
+
+        // Deleting all visible placements clamps the threshold back down so subsequent hidden
+        // children are still capped at `kittyMaxHiddenVirtualChildren`.
+        t.feed(text: "\u{1b}_Ga=d,d=a,q=2\u{1b}\\")
+        #expect(store.nextHiddenVirtualChildPruneAt <= Terminal.kittyMaxHiddenVirtualChildren)
+    }
 }
 #endif
