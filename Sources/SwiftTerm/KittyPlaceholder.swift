@@ -127,16 +127,17 @@ extension KittyPlaceholderCell {
 
 extension Terminal {
     /// Visits decoded Kitty Unicode placeholder cells in a single `line` up to
-    /// `colLimit`, skipping blank leading and trailing spans via
-    /// `BufferLine.usedColumnRange`. Return `false` from `body` to stop early.
+    /// `colLimit` (or the full stored line when `colLimit` is `nil`), skipping
+    /// blank leading and trailing spans via `BufferLine.usedColumnRange`.
+    /// Return `false` from `body` to stop early.
     func forEachKittyPlaceholder(
         in line: BufferLine,
         row: Int,
-        colLimit: Int,
+        colLimit: Int? = nil,
         _ body: (_ placeholder: KittyPlaceholderCell) -> Bool
     ) {
         let colRange = line.usedColumnRange
-        let maxCol = min(colLimit, colRange.upperBound)
+        let maxCol = colLimit.map { min($0, colRange.upperBound) } ?? colRange.upperBound
         guard colRange.lowerBound < maxCol else { return }
         var previous: KittyPlaceholderCell?
         var previousAttribute: Attribute?

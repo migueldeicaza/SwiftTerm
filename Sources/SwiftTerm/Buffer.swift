@@ -1341,6 +1341,15 @@ public final class Buffer {
         return cut
     }
 
+    /// The uncut copy of the cursor line kept by a narrowing resize, while it is
+    /// still untouched and eligible to be restored on a later widening.
+    var restorableCursorLine: BufferLine? {
+        guard let cut = cutCursorLine, isUntouched (cut) else {
+            return nil
+        }
+        return cut.full
+    }
+
     /// The columns of `line` up to its last cell that is not the default
     /// blank: text, and also blank cells with a colour.
     private static func paintedLength (_ line: BufferLine) -> Int

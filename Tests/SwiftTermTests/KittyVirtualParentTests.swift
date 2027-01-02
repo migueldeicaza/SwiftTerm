@@ -670,5 +670,149 @@ final class KittyVirtualParentTests {
         // Stop the animation so that no 60 s timer stays queued.
         t.feed(text: "\u{1b}_Ga=a,i=2,s=1,q=2\u{1b}\\")
     }
+
+    // MARK: - ED 3, narrow/widen resize, no-scrollback buffers, and hidden-child cap
+
+    /// ED 3 (`CSI 3 J`) must keep a child whose placeholder has not been written yet (matching
+    /// `clearScrollback()`), while still removing a child whose only placeholder was in the
+    /// erased scrollback.
+    @Test func eraseScrollbackKeepsUnwrittenPlaceholderChildAndRemovesTrimmedPlaceholderChild() {
+        // Unwritten placeholder: build scrollback first, then send virtual parent + child,
+        // then CSI 3 J, then write the placeholder.
+        do {
+            let h = HeadlessTerminal(queue: SwiftTermTestSupport.queue,
+                                     options: TerminalOptions(cols: 20, rows: 5, scrollback: 50)) { _ in }
+            let t = h.terminal!
+            for line in 0..<10 { t.feed(text: "line \(line)\r\n") }
+            #expect(t.buffer.yBase > 0)
+            t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=1,q=2;/wAA\u{1b}\\")
+            t.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=1,r=1,q=2\u{1b}\\")
+            t.feed(text: "\u{1b}_Ga=T,f=24,s=1,v=1,i=2,p=1,P=1,Q=1,H=3,c=1,r=1,C=1,q=2;AAD/\u{1b}\\")
+
+            t.feed(text: "\u{1b}[3J")
+            #expect(placedImages(t) == [1, 2])
+            t.feed(text: "\u{1b}[2;2H" + placeholder)
+            #expect(placementPosition(t, imageId: 2) == [1, 4])
+        }
+
+        // Placeholder only in erased scrollback -> removed; second parent's placeholder on screen -> kept.
+        do {
+            let h = makeTerminal(rows: 5, scrollback: 50)
+            let t = h.terminal!
+            addSecondParent(t)
+            t.feed(text: placeholder + "\r\n")
+            for line in 0..<10 { t.feed(text: "line \(line)\r\n") }
+            t.feed(text: "\u{1b}[2;1H" + secondPlaceholder)
+            #expect(t.buffer.yBase > 0)
+
+            t.feed(text: "\u{1b}[3J")
+            #expect(placedImages(t) == [1, 5, 6])
+            #expect(placementPosition(t, imageId: 6) == [1, 4])
+        }
+    }
+
+    /// Narrowing the window below a placeholder column and widening back keeps the child
+    /// on both the alternate screen (full stored line width) and the normal screen's cursor
+    /// line (restorable cut tail).
+    @Test func narrowAndWidenKeepsChildPastNarrowWidth() {
+        // Alternate screen: placeholder at column 15 (1-based col 16).
+        do {
+            let h = HeadlessTerminal(queue: SwiftTermTestSupport.queue,
+                                     options: TerminalOptions(cols: 20, rows: 10, scrollback: 50)) { _ in }
+            let t = h.terminal!
+            t.feed(text: "\u{1b}[?1049h")
+            t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=1,q=2;/wAA\u{1b}\\")
+            t.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=1,r=1,q=2\u{1b}\\")
+            t.feed(text: "\u{1b}_Ga=T,f=24,s=1,v=1,i=2,p=1,P=1,Q=1,H=3,c=1,r=1,C=1,q=2;AAD/\u{1b}\\")
+            t.feed(text: "\u{1b}[3;16H" + placeholder)
+            #expect(placementPosition(t) == [2, 18])
+
+            t.resize(cols: 12, rows: 10)
+            #expect(placementPosition(t) == nil)
+            #expect(t.kittyGraphicsState.alternate.placementsByKey.values.map(\.imageId).sorted() == [1, 2])
+
+            t.resize(cols: 20, rows: 10)
+            #expect(placementPosition(t) == [2, 18])
+        }
+
+        // Normal screen cursor line: placeholder at column 15 cut off into the restorable tail.
+        do {
+            let h = makeTerminal(cols: 20, rows: 10, scrollback: 50)
+            let t = h.terminal!
+            t.feed(text: "\u{1b}[1;16H" + placeholder)
+            #expect(placementPosition(t) == [0, 18])
+
+            t.resize(cols: 12, rows: 10)
+            #expect(placementPosition(t) == nil)
+            #expect(placedImages(t) == [1, 2])
+
+            // Narrow further without writing to the cursor line -> cut tail still protects the child.
+            t.resize(cols: 10, rows: 10)
+            #expect(placedImages(t) == [1, 2])
+
+            t.resize(cols: 20, rows: 10)
+            #expect(placementPosition(t) == [0, 18])
+        }
+    }
+
+    /// Buffers without scrollback (the alternate screen, or a normal buffer with `scrollback: 0`)
+    /// must not prune virtual-parent children on full-screen line feeds or shorter resizes;
+    /// they stay hidden and reappear when the placeholder is written again.
+    @Test(arguments: [true, false])
+    func bufferWithoutScrollbackKeepsChildHiddenAcrossLineFeedAndShorterResize(alternate: Bool) {
+        let h = HeadlessTerminal(queue: SwiftTermTestSupport.queue,
+                                 options: TerminalOptions(cols: 20, rows: 5, scrollback: alternate ? 50 : 0)) { _ in }
+        let t = h.terminal!
+        if alternate { t.feed(text: "\u{1b}[?1049h") }
+        t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=1,q=2;/wAA\u{1b}\\")
+        t.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=1,r=1,q=2\u{1b}\\")
+        t.feed(text: "\u{1b}_Ga=T,f=24,s=1,v=1,i=2,p=1,P=1,Q=1,H=3,c=1,r=1,C=1,q=2;AAD/\u{1b}\\")
+
+        // Place placeholder on row 1, then send a line feed on the last row.
+        t.feed(text: "\u{1b}[1;1H" + placeholder + "\u{1b}[5;1H\n")
+        #expect(placementPosition(t) == nil)
+        // Rewriting the placeholder brings the child back.
+        t.feed(text: "\u{1b}[4;1H" + placeholder)
+        #expect(placementPosition(t) == [3, 3])
+
+        // Resizing shorter drops row 4; the child stays hidden and returns with a new placeholder.
+        t.feed(text: "\u{1b}[1;1H")
+        t.resize(cols: 20, rows: 2)
+        #expect(placementPosition(t) == nil)
+        t.feed(text: "\u{1b}[2;1H" + placeholder)
+        #expect(placementPosition(t) == [1, 3])
+    }
+
+    /// Hidden children of virtual parents (no placeholder in the buffer) are bounded by
+    /// `Terminal.kittyMaxHiddenVirtualChildren`, evicting the oldest hidden children while
+    /// preserving visible children and the most recently added hidden children.
+    @Test func hiddenVirtualChildrenAreCappedEvictingOldestFirst() {
+        let h = makeTerminal(cols: 20, rows: 10, scrollback: 20)
+        let t = h.terminal!
+        // Make image 2 (child of virtual parent 1) visible on screen.
+        t.feed(text: "\u{1b}[1;1H" + placeholder)
+        #expect(placementPosition(t, imageId: 2) == [0, 3])
+
+        // Create a second virtual parent (image 10) with NO placeholder, and attach more than
+        // `kittyMaxHiddenVirtualChildren` hidden children (placement IDs 1...totalHidden).
+        t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=10,q=2;/wAA\u{1b}\\")
+        t.feed(text: "\u{1b}_Ga=p,U=1,i=10,p=1,c=1,r=1,q=2\u{1b}\\")
+        t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=11,q=2;AAD/\u{1b}\\")
+
+        let limit = Terminal.kittyMaxHiddenVirtualChildren
+        let totalHidden = limit + 100
+        for pid in 1...totalHidden {
+            t.feed(text: "\u{1b}_Ga=p,i=11,p=\(pid),P=10,Q=1,H=2,c=1,r=1,C=1,q=2\u{1b}\\")
+        }
+
+        let hiddenPlacementIds = t.kittyGraphicsState.primary.placementsByKey.values
+            .filter { $0.imageId == 11 }
+            .map(\.clientPlacementId)
+        #expect(hiddenPlacementIds.count <= limit)
+        #expect(!hiddenPlacementIds.contains(1))
+        #expect(hiddenPlacementIds.contains(UInt32(totalHidden)))
+        // Visible child (image 2) was not evicted.
+        #expect(placementPosition(t, imageId: 2) == [0, 3])
+    }
 }
 #endif
