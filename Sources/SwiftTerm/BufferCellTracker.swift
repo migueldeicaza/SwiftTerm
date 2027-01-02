@@ -30,22 +30,195 @@ final class BufferCellTracker {
         let col: Int
     }
 
+    private enum ProtectedAnchor {
+        case object(Int)
+        case cell(Int)
+    }
+
+    /// A vertical row span anchored to a tracked placement or virtual-parent placeholder
+    /// cell. Used while shrinking a scrollback buffer so rows covered by images are not
+    /// discarded as unused.
+    private struct ProtectedSpan {
+        let anchor: ProtectedAnchor
+        let startOffset: Int
+        let endOffset: Int
+    }
+
     private var objects: [Object] = []
     private var cells: [Cell] = []
     private var cellsOfLine: [ObjectIdentifier: [Int]] = [:]
+    private var protectedSpans: [ProtectedSpan] = []
+    /// Maximum number of rows below an anchor cell that any protected span can reach.
+    /// Bounds how far above `minRow` `maxProtectedRow` needs to inspect `buffer.lines`.
+    private var maxProtectedUpwardReach: Int = 0
 
     /// Adds an object that covers `rowCount` rows from the absolute row `row`. The buffer must
-    /// have lines.
-    func addObject (row: Int, col: Int, rowCount: Int, in buffer: Buffer)
+    /// have lines. Returns the index of the added object.
+    @discardableResult
+    func addObject (row: Int, col: Int, rowCount: Int, in buffer: Buffer) -> Int
     {
         let bufferEnd = buffer.lines.count - 1
         let firstRow = min (max (row, 0), bufferEnd)
-        let end = row.addingReportingOverflow (max (rowCount, 1) - 1)
+        let span = max (rowCount, 1)
+        let end = row.addingReportingOverflow (span - 1)
         let lastRow = min (max (end.overflow ? Int.max : end.partialValue, firstRow), bufferEnd)
         let firstCell = addCell (line: buffer.lines [firstRow], col: row == firstRow ? col : 0)
         let lastCell = addCell (line: buffer.lines [lastRow], col: 0)
-        objects.append (Object (firstCell: firstCell, rowOffset: row - firstRow,
-                                lastCell: lastCell, rowsAboveLast: lastRow - row, col: col))
+        let rowOffsetSub = row.subtractingReportingOverflow (firstRow)
+        let rowOffset = rowOffsetSub.overflow ? Int.min : rowOffsetSub.partialValue
+        let aboveSub = lastRow.subtractingReportingOverflow (row)
+        let rowsAboveLast = aboveSub.overflow ? Int.max : aboveSub.partialValue
+        let objectIndex = objects.count
+        objects.append (Object (firstCell: firstCell, rowOffset: rowOffset,
+                                lastCell: lastCell, rowsAboveLast: rowsAboveLast, col: col))
+        return objectIndex
+    }
+
+    /// Tracks a single buffer cell (such as a virtual placement's placeholder origin) so
+    /// protected spans anchored to it follow reflow.
+    func addAnchorCell (row: Int, col: Int, in buffer: Buffer) -> Int
+    {
+        let bufferEnd = buffer.lines.count - 1
+        let clampedRow = min (max (row, 0), bufferEnd)
+        return addCell (line: buffer.lines [clampedRow], col: col)
+    }
+
+    /// Protects the vertical span `[offsetV, offsetV + rowCount)` relative to `objectIndex`.
+    func protectSpan (forObject objectIndex: Int, offsetV: Int = 0, rowCount: Int)
+    {
+        let span = max (rowCount, 1)
+        let endAdd = offsetV.addingReportingOverflow (span - 1)
+        let endOffset = endAdd.overflow ? (offsetV >= 0 ? Int.max : Int.min) : endAdd.partialValue
+        protectedSpans.append (ProtectedSpan (anchor: .object (objectIndex),
+                                              startOffset: offsetV,
+                                              endOffset: endOffset))
+        let object = objects [objectIndex]
+        let firstReachAdd = object.rowOffset.addingReportingOverflow (endOffset)
+        let firstReach = firstReachAdd.overflow
+            ? (endOffset >= 0 ? Int.max : 0)
+            : max (0, firstReachAdd.partialValue)
+        let lastReachSub = endOffset.subtractingReportingOverflow (object.rowsAboveLast)
+        let lastReach = lastReachSub.overflow
+            ? (endOffset >= 0 ? Int.max : 0)
+            : max (0, lastReachSub.partialValue)
+        maxProtectedUpwardReach = max (maxProtectedUpwardReach, max (firstReach, lastReach))
+    }
+
+    /// Protects the vertical span `[offsetV, offsetV + rowCount)` relative to `cellIndex`.
+    func protectSpan (forCell cellIndex: Int, offsetV: Int, rowCount: Int)
+    {
+        let span = max (rowCount, 1)
+        let endAdd = offsetV.addingReportingOverflow (span - 1)
+        let endOffset = endAdd.overflow ? (offsetV >= 0 ? Int.max : Int.min) : endAdd.partialValue
+        protectedSpans.append (ProtectedSpan (anchor: .cell (cellIndex),
+                                              startOffset: offsetV,
+                                              endOffset: endOffset))
+        if endOffset > maxProtectedUpwardReach {
+            maxProtectedUpwardReach = endOffset
+        }
+    }
+
+    /// Returns the highest row index in `minRow ..< buffer.lines.count` covered by any
+    /// protected span, or `nil` if no protected span reaches `minRow`.
+    ///
+    /// Scans only the rows that can possibly anchor a span reaching `minRow`, avoiding a
+    /// full scrollback scan per placement.
+    func maxProtectedRow (in buffer: Buffer, minRow: Int) -> Int?
+    {
+        guard !protectedSpans.isEmpty, buffer.lines.count > 0, minRow < buffer.lines.count else {
+            return nil
+        }
+        let upperBound = buffer.lines.count - 1
+        let clampedMinRow = max (0, minRow)
+        let scanStart: Int
+        if maxProtectedUpwardReach >= clampedMinRow {
+            scanStart = 0
+        } else {
+            scanStart = clampedMinRow - maxProtectedUpwardReach
+        }
+
+        // Collect only the line identities referenced by protected spans so `rowOfLine`
+        // stays O(placements) even when a placement has a large vertical offset.
+        var targetLines = Set<ObjectIdentifier> ()
+        targetLines.reserveCapacity (protectedSpans.count)
+        for span in protectedSpans {
+            switch span.anchor {
+            case .object (let objectIndex):
+                let object = objects [objectIndex]
+                let first = cells [object.firstCell]
+                if !first.isRemovedAtBottom {
+                    targetLines.insert (ObjectIdentifier (first.line))
+                    if object.rowsAboveLast > 0 {
+                        targetLines.insert (ObjectIdentifier (cells [object.lastCell].line))
+                    }
+                }
+            case .cell (let cellIndex):
+                let cell = cells [cellIndex]
+                if !cell.isRemovedAtBottom {
+                    targetLines.insert (ObjectIdentifier (cell.line))
+                }
+            }
+        }
+        guard !targetLines.isEmpty else { return nil }
+
+        var rowOfLine: [ObjectIdentifier: Int] = [:]
+        rowOfLine.reserveCapacity (targetLines.count)
+        for row in stride (from: upperBound, through: scanStart, by: -1) {
+            let id = ObjectIdentifier (buffer.lines [row])
+            if targetLines.contains (id) {
+                rowOfLine [id] = row
+                if rowOfLine.count == targetLines.count {
+                    break
+                }
+            }
+        }
+        guard !rowOfLine.isEmpty else { return nil }
+
+        var highest: Int? = nil
+        for span in protectedSpans {
+            let anchorRow: Int
+            switch span.anchor {
+            case .object (let objectIndex):
+                let object = objects [objectIndex]
+                let first = cells [object.firstCell]
+                if !first.isRemovedAtBottom, let row = rowOfLine [ObjectIdentifier (first.line)] {
+                    let added = row.addingReportingOverflow (object.rowOffset)
+                    anchorRow = added.overflow ? (object.rowOffset >= 0 ? Int.max : Int.min) : added.partialValue
+                } else if !first.isRemovedAtBottom, object.rowsAboveLast > 0,
+                          let lastRow = rowOfLine [ObjectIdentifier (cells [object.lastCell].line)] {
+                    let sub = lastRow.subtractingReportingOverflow (object.rowsAboveLast)
+                    anchorRow = min (sub.overflow ? Int.min : sub.partialValue, -1)
+                } else {
+                    continue
+                }
+            case .cell (let cellIndex):
+                let cell = cells [cellIndex]
+                guard !cell.isRemovedAtBottom, let row = rowOfLine [ObjectIdentifier (cell.line)] else {
+                    continue
+                }
+                anchorRow = row
+            }
+
+            let startAdd = anchorRow.addingReportingOverflow (span.startOffset)
+            let startRow = startAdd.overflow ? (span.startOffset >= 0 ? Int.max : Int.min) : startAdd.partialValue
+            if startRow > upperBound {
+                continue
+            }
+            let endAdd = anchorRow.addingReportingOverflow (span.endOffset)
+            let endRow = endAdd.overflow ? (span.endOffset >= 0 ? Int.max : Int.min) : endAdd.partialValue
+            if endRow < clampedMinRow {
+                continue
+            }
+            let clampedEnd = min (endRow, upperBound)
+            if let existing = highest {
+                if clampedEnd > existing {
+                    highest = clampedEnd
+                }
+            } else {
+                highest = clampedEnd
+            }
+        }
+        return highest
     }
 
     private func addCell (line: BufferLine, col: Int) -> Int

@@ -2818,12 +2818,12 @@ extension Terminal {
             colLimit: fullLineWidth ? Int.max : nil,
             handlePlaceholder)
         if includeCutCursorLine,
-           !(stopWhenAllFound && result.count == virtualParents.count),
            let cutLine = buffer.restorableCursorLine {
             let cutRow = buffer.yBase + buffer.y
             if rowRange.contains(cutRow) {
                 forEachKittyPlaceholder(in: cutLine, row: cutRow, colLimit: nil) { placeholder in
-                    handlePlaceholder(cutRow, placeholder)
+                    _ = handlePlaceholder(cutRow, placeholder)
+                    return true
                 }
             }
         }
@@ -3413,9 +3413,9 @@ extension Terminal {
         let virtualParents = canPruneVirtualChildren
             ? kittyVirtualParentsWithChildren(in: store, isAlternate: isAlternate)
             : nil
-        let presentBefore: Set<KittyPlacementKey>
+        let originsBefore: [KittyPlacementKey: KittyPlaceholderOrigin]
         if let virtualParents {
-            presentBefore = Set(kittyPlaceholderOrigins(
+            originsBefore = kittyPlaceholderOrigins(
                 in: buffer,
                 rows: 0..<buffer.lines.count,
                 store: store,
@@ -3424,22 +3424,60 @@ extension Terminal {
                 stopWhenAllFound: true,
                 fullLineWidth: true,
                 includeCutCursorLine: true,
-                cellSize: cellSize).keys)
+                cellSize: cellSize)
         } else {
-            presentBefore = []
+            originsBefore = [:]
+        }
+        let presentBefore = Set(originsBefore.keys)
+
+        let protectRows = buffer.preservesOccupiedRowsOnResize
+        var keys: [KittyPlacementKey] = []
+        var rootObjectIndices: [KittyPlacementKey: Int] = [:]
+        var tracker: BufferCellTracker?
+        let ensureTracker: () -> BufferCellTracker = {
+            if let existing = tracker { return existing }
+            let created = BufferCellTracker()
+            tracker = created
+            return created
         }
 
-        var keys: [KittyPlacementKey] = []
-        var tracker: BufferCellTracker?
         for (key, record) in store.placementsByKey where !record.isVirtual && record.parentImageId == nil {
             let rowSpan = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize).rows
-            let activeTracker = tracker ?? {
-                let created = BufferCellTracker()
-                tracker = created
-                return created
-            }()
-            activeTracker.addObject(row: record.row, col: record.col, rowCount: rowSpan, in: buffer)
+            let activeTracker = ensureTracker()
+            let objectIndex = activeTracker.addObject(row: record.row, col: record.col, rowCount: rowSpan, in: buffer)
             keys.append(key)
+            if protectRows {
+                rootObjectIndices[key] = objectIndex
+                activeTracker.protectSpan(forObject: objectIndex, offsetV: 0, rowCount: rowSpan)
+            }
+        }
+
+        if protectRows && store.relativePlacementCount > 0 {
+            var virtualAnchorCells: [KittyPlacementKey: Int] = [:]
+            for (_, record) in store.placementsByKey where !record.isVirtual && record.parentImageId != nil {
+                guard let rootAnchor = kittyPlacementRootAnchor(
+                    for: record,
+                    in: store,
+                    isAlternate: isAlternate,
+                    placeholderOrigins: originsBefore) else {
+                    continue
+                }
+                let rowSpan = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize).rows
+                switch rootAnchor {
+                case .normalRoot(let rootKey, let offsetV):
+                    if let objectIndex = rootObjectIndices[rootKey] {
+                        ensureTracker().protectSpan(forObject: objectIndex, offsetV: offsetV, rowCount: rowSpan)
+                    }
+                case .virtualRoot(let rootKey, let origin, let offsetV):
+                    let activeTracker = ensureTracker()
+                    let cellIndex = virtualAnchorCells[rootKey] ?? {
+                        let created = activeTracker.addAnchorCell(row: origin.row, col: origin.col, in: buffer)
+                        virtualAnchorCells[rootKey] = created
+                        return created
+                    }()
+                    activeTracker.protectSpan(forCell: cellIndex, offsetV: offsetV, rowCount: rowSpan)
+                }
+            }
         }
 
         change(tracker)
@@ -3492,6 +3530,58 @@ extension Terminal {
         if !lostVirtualParents.isEmpty {
             removeChildrenOfVirtualParents(lostVirtualParents)
         }
+    }
+
+    private enum KittyPlacementRootAnchor {
+        case normalRoot(KittyPlacementKey, offsetV: Int)
+        case virtualRoot(KittyPlacementKey, KittyPlaceholderOrigin, offsetV: Int)
+    }
+
+    /// Walks a relative placement's parent chain in `store` and returns its root
+    /// anchor and cumulative vertical offset, or `nil` if the chain is broken,
+    /// cyclic, overflows, or rooted at a virtual placement with no visible
+    /// placeholder origin.
+    private func kittyPlacementRootAnchor(
+        for record: KittyPlacementRecord,
+        in store: KittyGraphicsScreenState,
+        isAlternate: Bool,
+        placeholderOrigins: [KittyPlacementKey: KittyPlaceholderOrigin]
+    ) -> KittyPlacementRootAnchor? {
+        guard record.isAlternateBuffer == isAlternate,
+              let firstParentImageId = record.parentImageId,
+              let firstParentPlacementId = record.parentPlacementId else {
+            return nil
+        }
+        var totalOffsetV = record.parentOffsetV
+        var currentKey = KittyPlacementKey(
+            imageId: firstParentImageId,
+            placementId: firstParentPlacementId,
+            isAnonymous: record.parentPlacementIsAnonymous)
+        var visited: Set<KittyPlacementKey> = [record.key]
+        var depth = 0
+        while depth < 16, let current = store.placementsByKey[currentKey],
+              current.isAlternateBuffer == isAlternate {
+            if !visited.insert(currentKey).inserted {
+                return nil
+            }
+            if current.isVirtual {
+                guard let origin = placeholderOrigins[currentKey] else { return nil }
+                return .virtualRoot(currentKey, origin, offsetV: totalOffsetV)
+            }
+            guard let nextImageId = current.parentImageId,
+                  let nextPlacementId = current.parentPlacementId else {
+                return .normalRoot(currentKey, offsetV: totalOffsetV)
+            }
+            let sum = totalOffsetV.addingReportingOverflow(current.parentOffsetV)
+            if sum.overflow { return nil }
+            totalOffsetV = sum.partialValue
+            currentKey = KittyPlacementKey(
+                imageId: nextImageId,
+                placementId: nextPlacementId,
+                isAnonymous: current.parentPlacementIsAnonymous)
+            depth += 1
+        }
+        return nil
     }
 
     /// Removes the placements `keys`, whose rows left the buffer, and their relative placements.
