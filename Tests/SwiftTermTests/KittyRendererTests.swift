@@ -1059,5 +1059,115 @@ struct KittyRendererTests {
             r > 200 && g < 50 && b < 50
         } != nil)
     }
+
+    /// Moving a virtual parent's placeholder moves its relative child across rows whose text
+    /// did not change (`V=-2`). Metal must invalidate its row cache so the old child row has
+    /// no stale pixels and the new child row shows the child.
+    @Test func metalMovedVirtualParentChildClearsOldUnchangedRow() throws {
+        guard let harness = try SingleRendererHarness() else {
+            return
+        }
+        let view = harness.view
+        let placeholder = "\u{1b}[38;5;1m\u{10EEEE}\u{0305}\u{0305}\u{1b}[39m"
+        // Hide cursor explicitly so the cursor block cannot obscure any cell pixels.
+        view.feed(text: "\u{1b}[?25l")
+        send(view, control: "a=t,f=32,s=1,v=1,i=1,q=2", payload: [255, 0, 0, 255])
+        view.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=1,r=1,q=2\u{1b}\\")
+        send(view, control: "a=T,f=32,s=1,v=1,i=2,p=1,P=1,Q=1,V=-2,c=1,r=1,C=1,q=2",
+             payload: [0, 0, 255, 255])
+
+        // Frame 1: placeholder on row 3 -> blue child on row 1 (rows 0 and 1 have no text edits).
+        view.feed(text: "\u{1b}[4;1H" + placeholder)
+        let scale = harness.target.renderContentsScale
+        let cellH = Int((view.cellDimension.height * scale).rounded())
+        let cellW = Int((view.cellDimension.width * scale).rounded())
+
+        let frame1 = try harness.renderFrame()
+        let blue1 = try #require(colorRowBounds(
+            in: frame1.bytes, width: frame1.width, height: frame1.height, maxX: cellW
+        ) { r, g, b in r < 50 && g < 50 && b > 200 })
+        #expect(blue1.first >= cellH - 1 && blue1.last <= cellH * 2 + 1)
+
+        // Frame 2: move placeholder to row 2 -> text changes on rows 2-3 only; child moves to row 0.
+        view.feed(text: "\u{1b}[4;1H \u{1b}[3;1H" + placeholder)
+        let frame2 = try harness.renderFrame()
+        let blue2 = try #require(colorRowBounds(
+            in: frame2.bytes, width: frame2.width, height: frame2.height, maxX: cellW
+        ) { r, g, b in r < 50 && g < 50 && b > 200 })
+        #expect(blue2.first == 0)
+        #expect(blue2.last < cellH + 1)
+    }
+
+    /// Moving a virtual parent's placeholder across rows whose text did not change (`V=-2`)
+    /// must invalidate Core Graphics across both the old and new child rows and repaint them.
+    @Test func coreGraphicsMovedVirtualParentChildRepaintsUnchangedRows() throws {
+        let view = makeView()
+        view.frameDriver.invalidate()
+        view.nativeBackgroundColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        view.feed(text: "\u{1b}[?25l")
+        let placeholder = "\u{1b}[38;5;1m\u{10EEEE}\u{0305}\u{0305}\u{1b}[39m"
+        send(view, control: "a=t,f=32,s=1,v=1,i=1,q=2", payload: [255, 0, 0, 255])
+        view.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=1,r=1,q=2\u{1b}\\")
+        send(view, control: "a=T,f=32,s=1,v=1,i=2,p=1,P=1,Q=1,V=-2,c=1,r=1,C=1,q=2",
+             payload: [0, 0, 255, 255])
+
+        // Frame 1: placeholder on row 3 -> blue child on row 1.
+        view.feed(text: "\u{1b}[4;1H" + placeholder)
+        let viewState1 = try #require(view.captureFrameViewState())
+        let prepared1 = try #require(view.prepareFrame(viewState: viewState1))
+        let region1 = try #require(prepared1.region)
+        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        func drawIntoBitmap(_ dirtyRect: NSRect) throws {
+            let context = try #require(NSGraphicsContext(bitmapImageRep: bitmap))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = context
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            context.cgContext.saveGState()
+            context.cgContext.clip(to: dirtyRect)
+            view.draw(dirtyRect)
+            context.cgContext.restoreGState()
+        }
+        try drawIntoBitmap(region1)
+
+        func blueRows(in rep: NSBitmapImageRep) -> (first: Int, last: Int)? {
+            let maxX = max(1, Int((CGFloat(rep.pixelsWide) / 10.0).rounded()))
+            var first: Int?
+            var last: Int?
+            for y in 0..<rep.pixelsHigh {
+                for x in 0..<min(maxX, rep.pixelsWide) {
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                    if c.redComponent < 0.2 && c.greenComponent < 0.2 && c.blueComponent > 0.8 {
+                        if first == nil { first = y }
+                        last = y
+                        break
+                    }
+                }
+            }
+            guard let first, let last else { return nil }
+            return (first, last)
+        }
+
+        let cgScale = CGFloat(bitmap.pixelsHigh) / view.bounds.height
+        let cellH = Int((view.cellDimension.height * cgScale).rounded())
+        let blue1 = try #require(blueRows(in: bitmap))
+        #expect(blue1.first >= cellH - 1 && blue1.last <= cellH * 2 + 1)
+
+        // Frame 2: move placeholder to row 2 -> child moves from row 1 to row 0 (neither row had text edits).
+        view.feed(text: "\u{1b}[4;1H \u{1b}[3;1H" + placeholder)
+        let viewState2 = try #require(view.captureFrameViewState())
+        let prepared2 = try #require(view.prepareFrame(viewState: viewState2))
+        let region2 = try #require(prepared2.region)
+        // Dirty region must cover both row 0 (top) and row 1 (second from top) in macOS coordinates.
+        let row1Bottom = view.bounds.height - view.cellDimension.height * 2
+        let row0Top = view.bounds.height
+        #expect(region2.minY <= row1Bottom + 1)
+        #expect(region2.maxY >= row0Top - 1)
+
+        // Repaint ONLY `region2` onto the same backing bitmap to verify old row 1 is cleared.
+        try drawIntoBitmap(region2)
+        let blue2 = try #require(blueRows(in: bitmap))
+        #expect(blue2.first <= 1)
+        #expect(blue2.last < cellH + 1)
+    }
 }
 #endif

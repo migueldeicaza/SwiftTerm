@@ -39,8 +39,7 @@ final class KittyPlacementResizeTests {
             }
         }
         #expect(mark != nil, sourceLocation: sourceLocation)
-        let store = t.kittyGraphicsState.primary
-        #expect(placement(t).map { [store.row(of: $0), $0.col] } == mark, sourceLocation: sourceLocation)
+        #expect(placement(t).map { [$0.row, $0.col] } == mark, sourceLocation: sourceLocation)
     }
 
     @Test func narrower() {
@@ -196,17 +195,17 @@ final class KittyPlacementResizeTests {
         expectImageOnMark(t)
     }
 
-    /// A relative placement gets its position from the cell of its virtual parent.
+    /// A relative placement gets its position from the visible placeholder cell of its virtual parent.
     @Test func childOfVirtualPlacement() {
         let h = makeTerminal()
         let t = h.terminal!
+        let placeholder = "\u{1b}[38;5;1m\u{10EEEE}\u{0305}\u{0305}\u{1b}[39m"
         t.feed(text: String(repeating: "x", count: 60) + "\r\n")
         t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=1,q=2;/wAA\u{1b}\\")
         t.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=2,r=1,q=2\u{1b}\\")
         t.feed(text: "\u{1b}_Ga=T,f=24,s=1,v=1,i=2,p=1,P=1,Q=1,H=2,c=1,r=1,C=1,q=2;/wAA\u{1b}\\")
-        t.feed(text: "@ image\r\n")
+        t.feed(text: placeholder + "@ image\r\n")
         t.resize(cols: 10, rows: 10)
-        expectImageOnMark(t)
         let child = t.kittyGraphicsRenderSnapshot().placements.first { $0.imageId == 2 }
         #expect(child?.geometry.row == 6 - t.buffer.yDisp)
         #expect(child?.geometry.column == 2)
@@ -278,32 +277,38 @@ final class KittyPlacementResizeTests {
         expectImageOnMark(t)
     }
 
-    /// The placement row of a virtual parent follows its text when the full scrollback drops
-    /// rows, so a later resize does not remove its relative placements.
+    /// A child of a virtual placement follows its visible placeholder in full scrollback
+    /// and stays at the placeholder's row when the screen becomes shorter.
     @Test func childOfVirtualPlacementInFullScrollback() {
         let h = makeTerminal(scrollback: 20)
         let t = h.terminal!
+        let placeholder = "\u{1b}[38;5;1m\u{10EEEE}\u{0305}\u{0305}\u{1b}[39m"
         t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=1,q=2;/wAA\u{1b}\\")
         for line in 0..<40 { t.feed(text: "\(line)\r\n") }
         t.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=2,r=1,q=2\u{1b}\\")
         t.feed(text: "\u{1b}_Ga=T,f=24,s=1,v=1,i=2,p=1,P=1,Q=1,H=2,c=1,r=1,C=1,q=2;/wAA\u{1b}\\")
-        t.feed(text: "@ image\r\n")
+        t.feed(text: placeholder + "@ image\r\n")
         for line in 0..<5 { t.feed(text: "\(line)\r\n") }
-        expectImageOnMark(t)
+        let before = t.kittyGraphicsRenderSnapshot().placements.first { $0.imageId == 2 }
+        #expect(before?.geometry.row == 3)
+        #expect(before?.geometry.column == 2)
         t.feed(text: "\u{1b}[1;1H")
         t.resize(cols: 20, rows: 7)
-        expectImageOnMark(t)
-        #expect(placement(t, image: 2) != nil)
+        let after = t.kittyGraphicsRenderSnapshot().placements.first { $0.imageId == 2 }
+        #expect(after?.geometry.row == 3)
+        #expect(after?.geometry.column == 2)
     }
 
-    /// The relative placements of a virtual placement go when its rows leave the scrollback.
-    /// The virtual placement stays, because a program can write its placeholders again.
+    /// When a virtual parent's last placeholder leaves the full scrollback, its relative child
+    /// is pruned so hidden children do not accumulate without limit. The virtual parent stays.
     @Test func virtualPlacementLeavesTheScrollback() {
         let h = makeTerminal(scrollback: 5)
         let t = h.terminal!
+        let placeholder = "\u{1b}[38;5;1m\u{10EEEE}\u{0305}\u{0305}\u{1b}[39m"
         t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=1,q=2;/wAA\u{1b}\\")
         t.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=2,r=1,q=2\u{1b}\\")
         t.feed(text: "\u{1b}_Ga=T,f=24,s=1,v=1,i=2,p=1,P=1,Q=1,H=2,c=1,r=1,C=1,q=2;/wAA\u{1b}\\")
+        t.feed(text: placeholder)
         for line in 0..<14 { t.feed(text: "\(line)\r\n") }
         #expect(placement(t, image: 2) != nil)
         t.feed(text: "\r\n")
@@ -312,7 +317,7 @@ final class KittyPlacementResizeTests {
     }
 
     /// Programs can leave many virtual placements behind. A line that the full scrollback drops
-    /// must not change their records, or the generation that clears the caches of the renderer.
+    /// must not change their records or the generation that clears the caches of the renderer.
     @Test func droppedRowsDoNotChangeVirtualPlacements() {
         let h = makeTerminal(scrollback: 5)
         let t = h.terminal!
@@ -320,39 +325,32 @@ final class KittyPlacementResizeTests {
         for line in 0..<30 { t.feed(text: "\(line)\r\n") }
         t.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=2,r=1,q=2\u{1b}\\")
         let store = t.kittyGraphicsState.primary
-        let row = placement(t).map { store.row(of: $0) }
         let recordRow = placement(t)?.row
         let generation = store.generation
         for line in 0..<3 { t.feed(text: "\(line)\r\n") }
-        #expect(placement(t).map { store.row(of: $0) } == row.map { $0 - 3 })
         #expect(placement(t)?.row == recordRow)
         #expect(store.generation == generation)
-
-        // A relative placement gets its position from the virtual placement, so it does move.
-        t.feed(text: "\u{1b}_Ga=T,f=24,s=1,v=1,i=2,p=1,P=1,Q=1,H=2,c=1,r=1,C=1,q=2;/wAA\u{1b}\\")
-        let withChild = store.generation
-        t.feed(text: "\r\n")
-        #expect(store.generation != withChild)
-        let child = t.kittyGraphicsRenderSnapshot().placements.first { $0.imageId == 2 }
-        #expect(child.map { $0.geometry.row + t.buffer.yDisp } == row.map { $0 - 4 })
     }
 
-    /// A program can add a relative placement when the virtual placement is already above the
-    /// buffer. It goes with the next dropped row, and does not change the generation after that.
+    /// A child added after its virtual parent's creation cell left the scrollback stays stored
+    /// without bumping generation on subsequent dropped rows, and appears when a placeholder is written.
     @Test func childAddedAfterVirtualPlacementLeft() {
         let h = makeTerminal(scrollback: 5)
         let t = h.terminal!
+        let placeholder = "\u{1b}[38;5;1m\u{10EEEE}\u{0305}\u{0305}\u{1b}[39m"
         t.feed(text: "\u{1b}_Ga=t,f=24,s=1,v=1,i=1,q=2;/wAA\u{1b}\\")
         t.feed(text: "\u{1b}_Ga=p,U=1,i=1,p=1,c=2,r=1,q=2\u{1b}\\")
         for line in 0..<30 { t.feed(text: "\(line)\r\n") }
         t.feed(text: "\u{1b}_Ga=T,f=24,s=1,v=1,i=2,p=1,P=1,Q=1,H=2,c=1,r=1,C=1,q=2;/wAA\u{1b}\\")
         #expect(placement(t, image: 2) != nil)
-        t.feed(text: "\r\n")
-        #expect(placement(t, image: 2) == nil)
-        #expect(placement(t) != nil)
         let generation = t.kittyGraphicsState.primary.generation
         for line in 0..<5 { t.feed(text: "\(line)\r\n") }
+        #expect(placement(t, image: 2) != nil)
         #expect(t.kittyGraphicsState.primary.generation == generation)
+        t.feed(text: "\u{1b}[2;1H" + placeholder)
+        let child = t.kittyGraphicsRenderSnapshot().placements.first { $0.imageId == 2 }
+        #expect(child?.geometry.row == 1)
+        #expect(child?.geometry.column == 2)
     }
 }
 #endif

@@ -85,8 +85,6 @@ struct KittyPlacementRecord {
     var pixelOffsetX: Int
     var pixelOffsetY: Int
     var col: Int
-    /// The absolute buffer row. For a virtual placement this does not include the rows that the
-    /// scrollback dropped: read it with `KittyGraphicsScreenState.row(of:)`.
     var row: Int
     var cols: Int
     var rows: Int
@@ -211,6 +209,11 @@ struct KittyVirtualPlacementEntry: Equatable {
     }
 }
 
+struct KittyPlaceholderOrigin: Equatable {
+    let row: Int
+    let col: Int
+}
+
 final class KittyGraphicsScreenState {
     var imagesById: [UInt32: KittyGraphicsImage] = [:]
     var imageNumbers: [UInt32: UInt32] = [:]
@@ -222,14 +225,21 @@ final class KittyGraphicsScreenState {
     /// animation visibility checks and `p=` replacements avoid O(N) copies.
     var virtualPlacementsByImage: [UInt32: [KittyVirtualPlacementEntry]] = [:]
     var nonVirtualPlacementCount: Int = 0
+    /// Number of non-virtual root placements (`!isVirtual && parentImageId == nil`),
+    /// maintained in place so scroll and trim paths skip `placementsByKey` in O(1)
+    /// when only virtual placements or relative children are present.
+    var rootNonVirtualPlacementCount: Int = 0
+    var relativePlacementCount: Int {
+        max(0, nonVirtualPlacementCount - rootNonVirtualPlacementCount)
+    }
+    /// Relative placement count threshold at which `pruneHiddenVirtualChildrenIfNeeded`
+    /// runs its next buffer scan (`0` means the default `kittyMaxHiddenVirtualChildren + 1`).
+    var nextHiddenVirtualChildPruneAt: Int = 0
     var totalImageBytes: Int = 0
     var nextImageAccessTick: UInt64 = 1
     var generation: UInt64 = 0
     var nextToken: UInt64 = 1
     var nextInsertionOrder: UInt64 = 1
-    /// The number of rows that the full scrollback dropped. A program can leave many virtual
-    /// placements behind, so a dropped row changes this count and not each of their records.
-    var droppedRows = 0
     /// Animated image IDs that were visible on the most recent non-synchronized
     /// visibility pass. Preserved across synchronized output (`?2026h`..`?2026l`)
     /// and used to grant one short retry when an image first becomes hidden.
@@ -243,16 +253,13 @@ final class KittyGraphicsScreenState {
     /// Earlier pending hidden-animation check deadline, preserved across
     /// commands so repeated `a=p` calls cannot keep pushing the check later.
     var pendingHiddenPollDeadline: UInt64? = nil
-
-    /// The absolute buffer row of a placement that is not relative.
-    func row(of record: KittyPlacementRecord) -> Int {
-        record.isVirtual ? record.row - droppedRows : record.row
-    }
-
-    /// The value of `KittyPlacementRecord.row` for a placement at the absolute buffer row `row`.
-    func recordRow(_ row: Int, isVirtual: Bool) -> Int {
-        isVirtual ? row + droppedRows : row
-    }
+    /// Screen-relative placeholder origins (`row - yDisp`, `col`) of virtual parents
+    /// seen on the last snapshot, used to bump `generation` and invalidate views when
+    /// a virtual parent's placeholder cells move.
+    var lastPlaceholderOrigins: [KittyPlacementKey: KittyPlaceholderOrigin] = [:]
+    /// Virtual parents whose placeholder cell appeared on the scrollback row about to
+    /// be recycled in `Terminal.scroll`, inspected in `trimKittyPlacementRows()`.
+    var pendingEvictedVirtualParents: Set<KittyPlacementKey> = []
 
     private static func lowerBound(
         in list: [KittyVirtualPlacementEntry],
@@ -308,6 +315,9 @@ final class KittyGraphicsScreenState {
             Self.insertEntry(entry, into: &virtualPlacementsByImage[record.imageId, default: []])
         } else {
             nonVirtualPlacementCount += 1
+            if record.parentImageId == nil {
+                rootNonVirtualPlacementCount += 1
+            }
         }
     }
 
@@ -331,6 +341,9 @@ final class KittyGraphicsScreenState {
                 affectedVirtualImages.insert(removed.imageId)
             } else {
                 nonVirtualPlacementCount = max(0, nonVirtualPlacementCount - 1)
+                if removed.parentImageId == nil {
+                    rootNonVirtualPlacementCount = max(0, rootNonVirtualPlacementCount - 1)
+                }
             }
         }
         for imageId in affectedVirtualImages {
@@ -357,6 +370,9 @@ final class KittyGraphicsScreenState {
             }
         } else {
             nonVirtualPlacementCount = max(0, nonVirtualPlacementCount - 1)
+            if record.parentImageId == nil {
+                rootNonVirtualPlacementCount = max(0, rootNonVirtualPlacementCount - 1)
+            }
         }
     }
 
@@ -364,6 +380,8 @@ final class KittyGraphicsScreenState {
         placementsByKey.removeAll()
         virtualPlacementsByImage.removeAll()
         nonVirtualPlacementCount = 0
+        rootNonVirtualPlacementCount = 0
+        nextHiddenVirtualChildPruneAt = 0
     }
 }
 
@@ -427,6 +445,13 @@ final class KittyGraphicsState {
 
 extension Terminal {
     static let kittyMaxApcBytes = 65 * 1024 * 1024
+    /// Maximum number of hidden relative children of virtual placements (whose
+    /// virtual root currently has no placeholder cell in the buffer) retained
+    /// per screen before evicting the oldest ones.
+    static let kittyMaxHiddenVirtualChildren = 256
+    /// Headroom pruned when `kittyMaxHiddenVirtualChildren` is exceeded so
+    /// creating many hidden children amortizes buffer scans.
+    private static let kittyHiddenVirtualChildPruneBatch = 64
 
     /// Complete set of ImageIO raster type identifiers that SwiftTerm decodes.
     /// SwiftTerm rejects every other container type, including SVG, PDF, EPS,
@@ -1419,10 +1444,13 @@ extension Terminal {
         case "a":
             let cellSize = currentKittyCellSize()
             let store = kittyGraphicsStore
-            selectedImageIds = imageIdsForPlacements {
-                !$0.isVirtual && recordIntersectsScreen($0, in: store, cellSize: cellSize)
+            selectedImageIds = deletePlacementsByPosition(
+                cellSize: cellSize,
+                includeScrollbackPlaceholders: true,
+                deleteWhenUnresolved: true
+            ) { record, position in
+                recordIntersectsScreen(record, at: position, in: store, cellSize: cellSize)
             }
-            deletePlacementsVisibleOnScreen(cellSize: cellSize)
         case "i":
             guard let imageId = control.imageId else { return }
             selectedImageIds.insert(imageId)
@@ -1434,38 +1462,57 @@ extension Terminal {
             }
             deletePlacementsByImageNumber(imageNumber: imageNumber, placementId: control.placementId)
         case "c":
+            let rowAdd = buffer.y.addingReportingOverflow(buffer.yBase)
+            guard !rowAdd.overflow else { return }
             let cellSize = currentKittyCellSize()
-            selectedImageIds = imageIdsAtCell(col: buffer.x + 1, row: buffer.y + 1, zIndex: nil, cellSize: cellSize)
-            deletePlacementsAtCell(col: buffer.x + 1, row: buffer.y + 1, zIndex: nil, cellSize: cellSize)
+            let store = kittyGraphicsStore
+            let colIndex = buffer.x
+            let rowIndex = rowAdd.partialValue
+            selectedImageIds = deletePlacementsByPosition(cellSize: cellSize) { record, position in
+                recordIntersectsCell(record, at: position, col: colIndex, row: rowIndex, in: store, cellSize: cellSize)
+            }
         case "p":
             guard control.cropX > 0, control.cropY > 0 else { return }
+            let rowAdd = (control.cropY - 1).addingReportingOverflow(buffer.yBase)
+            guard !rowAdd.overflow else { return }
             let cellSize = currentKittyCellSize()
-            selectedImageIds = imageIdsAtCell(col: control.cropX, row: control.cropY, zIndex: nil, cellSize: cellSize)
-            deletePlacementsAtCell(col: control.cropX, row: control.cropY, zIndex: nil, cellSize: cellSize)
+            let store = kittyGraphicsStore
+            let colIndex = control.cropX - 1
+            let rowIndex = rowAdd.partialValue
+            selectedImageIds = deletePlacementsByPosition(cellSize: cellSize) { record, position in
+                recordIntersectsCell(record, at: position, col: colIndex, row: rowIndex, in: store, cellSize: cellSize)
+            }
         case "q":
             guard control.cropX > 0, control.cropY > 0 else { return }
+            let rowAdd = (control.cropY - 1).addingReportingOverflow(buffer.yBase)
+            guard !rowAdd.overflow else { return }
             let cellSize = currentKittyCellSize()
-            selectedImageIds = imageIdsAtCell(col: control.cropX, row: control.cropY, zIndex: control.zIndex, cellSize: cellSize)
-            deletePlacementsAtCell(col: control.cropX, row: control.cropY, zIndex: control.zIndex, cellSize: cellSize)
+            let store = kittyGraphicsStore
+            let colIndex = control.cropX - 1
+            let rowIndex = rowAdd.partialValue
+            let zIndex = control.zIndex
+            selectedImageIds = deletePlacementsByPosition(cellSize: cellSize) { record, position in
+                record.zIndex == zIndex &&
+                    recordIntersectsCell(record, at: position, col: colIndex, row: rowIndex, in: store, cellSize: cellSize)
+            }
         case "x":
             guard control.cropX > 0 else { return }
             let cellSize = currentKittyCellSize()
             let store = kittyGraphicsStore
-            selectedImageIds = imageIdsForPlacements {
-                !$0.isVirtual && recordIntersectsColumn($0, col: control.cropX - 1, in: store, cellSize: cellSize)
+            let colIndex = control.cropX - 1
+            selectedImageIds = deletePlacementsByPosition(cellSize: cellSize) { record, position in
+                recordIntersectsColumn(record, at: position, col: colIndex, in: store, cellSize: cellSize)
             }
-            deletePlacementsInColumn(control.cropX, cellSize: cellSize)
         case "y":
             guard control.cropY > 0 else { return }
             let rowAdd = (control.cropY - 1).addingReportingOverflow(buffer.yBase)
             guard !rowAdd.overflow else { return }
-            let row = rowAdd.partialValue
             let cellSize = currentKittyCellSize()
             let store = kittyGraphicsStore
-            selectedImageIds = imageIdsForPlacements {
-                !$0.isVirtual && recordIntersectsRow($0, row: row, in: store, cellSize: cellSize)
+            let rowIndex = rowAdd.partialValue
+            selectedImageIds = deletePlacementsByPosition(cellSize: cellSize) { record, position in
+                recordIntersectsRow(record, at: position, row: rowIndex, in: store, cellSize: cellSize)
             }
-            deletePlacementsInRow(control.cropY, cellSize: cellSize)
         case "z":
             selectedImageIds = imageIdsForPlacements { !$0.isVirtual && $0.zIndex == control.zIndex }
             deletePlacementsWithZIndex(control.zIndex)
@@ -2550,12 +2597,22 @@ extension Terminal {
             }
             depth += 1
         }
-        var resolved: [KittyPlacementKey: (row: Int, col: Int)] = [:]
-        var visiting: Set<KittyPlacementKey> = []
-        guard let parentPosition = resolveKittyPlacementPosition(for: key,
-                                                                 resolved: &resolved,
-                                                                 visiting: &visiting) else {
-            return (nil, nil, true, nil, false, "ENOPARENT: parent placement not found")
+        let parentPosition: (row: Int, col: Int)
+        if kittyGraphicsState.placementsByKey[ancestor]?.isVirtual == true {
+            // A program can create a relative placement before it writes the
+            // virtual parent's placeholder cells, so no visible placeholder is required.
+            parentPosition = (row: buffer.y + buffer.yBase, col: buffer.x)
+        } else {
+            var resolved: [KittyPlacementKey: (row: Int, col: Int)] = [:]
+            var visiting: Set<KittyPlacementKey> = []
+            guard let resolvedParent = resolveKittyPlacementPosition(
+                for: key,
+                placeholderOrigins: [:],
+                resolved: &resolved,
+                visiting: &visiting) else {
+                return (nil, nil, true, nil, false, "ENOPARENT: parent placement not found")
+            }
+            parentPosition = resolvedParent
         }
         let colAdd = parentPosition.col.addingReportingOverflow(control.offsetH)
         let rowAdd = parentPosition.row.addingReportingOverflow(control.offsetV)
@@ -2581,7 +2638,200 @@ extension Terminal {
         }
     }
 
+    /// Returns the keys of all virtual placements in `store` that are referenced
+    /// as a direct parent by at least one placement on `isAlternate`, or `nil` if
+    /// none exist (O(1) fast path when either virtual or non-virtual placements
+    /// are absent).
+    private func kittyVirtualParentsWithChildren(
+        in store: KittyGraphicsScreenState,
+        isAlternate: Bool
+    ) -> Set<KittyPlacementKey>? {
+        guard !store.virtualPlacementsByImage.isEmpty,
+              store.relativePlacementCount > 0 else { return nil }
+        var virtualParents: Set<KittyPlacementKey>?
+        for record in store.placementsByKey.values {
+            guard !record.isVirtual,
+                  record.isAlternateBuffer == isAlternate,
+                  let parentImageId = record.parentImageId,
+                  let parentPlacementId = record.parentPlacementId else { continue }
+            let parentKey = KittyPlacementKey(
+                imageId: parentImageId,
+                placementId: parentPlacementId,
+                isAnonymous: record.parentPlacementIsAnonymous)
+            if let parent = store.placementsByKey[parentKey],
+               parent.isVirtual,
+               parent.isAlternateBuffer == isAlternate {
+                if virtualParents == nil { virtualParents = [] }
+                virtualParents!.insert(parentKey)
+            }
+        }
+        return virtualParents
+    }
+
+    /// Walks `record`'s parent chain and returns its root key if that root is a
+    /// virtual placement, or `nil` otherwise.
+    private func virtualRootAncestor(
+        of record: KittyPlacementRecord,
+        in store: KittyGraphicsScreenState
+    ) -> KittyPlacementKey? {
+        guard let firstParentImageId = record.parentImageId,
+              let firstParentPlacementId = record.parentPlacementId else {
+            return nil
+        }
+        var currentKey = KittyPlacementKey(
+            imageId: firstParentImageId,
+            placementId: firstParentPlacementId,
+            isAnonymous: record.parentPlacementIsAnonymous)
+        var depth = 0
+        while depth < 16, let current = store.placementsByKey[currentKey] {
+            if current.isVirtual {
+                return currentKey
+            }
+            guard let nextImageId = current.parentImageId,
+                  let nextPlacementId = current.parentPlacementId else {
+                return nil
+            }
+            currentKey = KittyPlacementKey(
+                imageId: nextImageId,
+                placementId: nextPlacementId,
+                isAnonymous: current.parentPlacementIsAnonymous)
+            depth += 1
+        }
+        return nil
+    }
+
+    /// Returns the winning virtual placement key for `placeholder` in render order
+    /// using `store.virtualPlacementsByImage` and the shared `matchesVirtualPlacement`
+    /// check, caching placement cell dimensions in `metricsCache`.
+    private func matchingVirtualPlacementKey(
+        for placeholder: KittyPlaceholderCell,
+        in store: KittyGraphicsScreenState,
+        isAlternate: Bool,
+        cellSize: (width: Int, height: Int)?,
+        metricsCache: inout [KittyPlacementKey: (cols: Int, rows: Int)]
+    ) -> KittyPlacementKey? {
+        guard store.imagesById[placeholder.imageId] != nil,
+              let entries = store.virtualPlacementsByImage[placeholder.imageId] else {
+            return nil
+        }
+        for entry in entries {
+            guard let record = store.placementsByKey[entry.key],
+                  record.isAlternateBuffer == isAlternate else { continue }
+            if placeholder.placementId != 0 && record.clientPlacementId != placeholder.placementId {
+                continue
+            }
+            let dims: (cols: Int, rows: Int)
+            if let cached = metricsCache[entry.key] {
+                dims = cached
+            } else {
+                let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
+                dims = (cols: metrics.cols, rows: metrics.rows)
+                metricsCache[entry.key] = dims
+            }
+            if placeholder.matchesVirtualPlacement(
+                placementId: record.clientPlacementId,
+                columns: dims.cols,
+                rows: dims.rows) {
+                return entry.key
+            }
+        }
+        return nil
+    }
+
+    /// Returns the smallest visible row and smallest visible column among the
+    /// placeholder cells of each virtual placement that has relative children,
+    /// scanning `rows` rows starting at `top`.
+    private func kittyPlaceholderOrigins(
+        top: Int,
+        in buffer: Buffer,
+        cellSize: (width: Int, height: Int)?
+    ) -> [KittyPlacementKey: KittyPlaceholderOrigin] {
+        let startRow = max(0, top)
+        let rowEndAdd = top.addingReportingOverflow(max(0, rows))
+        let endRow = rowEndAdd.overflow ? buffer.lines.count : rowEndAdd.partialValue
+        return kittyPlaceholderOrigins(
+            in: buffer,
+            rows: startRow..<endRow,
+            store: kittyGraphicsState.active,
+            isAlternate: isCurrentBufferAlternate,
+            cellSize: cellSize)
+    }
+
+    /// Returns the smallest row and smallest column among the placeholder cells
+    /// in `rowRange` for each virtual parent in `targetParents` (or every virtual
+    /// placement with relative children when `targetParents` is `nil`).
+    ///
+    /// Matches Ghostty's semantics (all matching placeholder cells of the
+    /// virtual placement count, even cells in aspect-fit margins). Scans
+    /// logical buffer columns; on BiDi-reordered rows, Apple renderers decode
+    /// placeholders by visual column (known limitation).
+    private func kittyPlaceholderOrigins(
+        in buffer: Buffer,
+        rows rowRange: Range<Int>,
+        store: KittyGraphicsScreenState,
+        isAlternate: Bool,
+        targetParents: Set<KittyPlacementKey>? = nil,
+        stopWhenAllFound: Bool = false,
+        fullLineWidth: Bool = false,
+        includeCutCursorLine: Bool = false,
+        cellSize: (width: Int, height: Int)?
+    ) -> [KittyPlacementKey: KittyPlaceholderOrigin] {
+        let virtualParents: Set<KittyPlacementKey>
+        if let targetParents {
+            guard !targetParents.isEmpty else { return [:] }
+            virtualParents = targetParents
+        } else {
+            guard let discovered = kittyVirtualParentsWithChildren(
+                in: store, isAlternate: isAlternate) else { return [:] }
+            virtualParents = discovered
+        }
+
+        let targetImageIds = Set(virtualParents.map(\.imageId))
+        var metricsCache: [KittyPlacementKey: (cols: Int, rows: Int)] = [:]
+        var result: [KittyPlacementKey: KittyPlaceholderOrigin] = [:]
+        let handlePlaceholder: (Int, KittyPlaceholderCell) -> Bool = { row, placeholder in
+            guard targetImageIds.contains(placeholder.imageId),
+                  let key = self.matchingVirtualPlacementKey(
+                      for: placeholder,
+                      in: store,
+                      isAlternate: isAlternate,
+                      cellSize: cellSize,
+                      metricsCache: &metricsCache),
+                  virtualParents.contains(key) else {
+                return true
+            }
+            if let existing = result[key] {
+                result[key] = KittyPlaceholderOrigin(
+                    row: min(existing.row, row),
+                    col: min(existing.col, placeholder.col))
+            } else {
+                result[key] = KittyPlaceholderOrigin(row: row, col: placeholder.col)
+                if stopWhenAllFound && result.count == virtualParents.count {
+                    return false
+                }
+            }
+            return true
+        }
+        forEachKittyPlaceholder(
+            in: buffer,
+            rows: rowRange,
+            colLimit: fullLineWidth ? Int.max : nil,
+            handlePlaceholder)
+        if includeCutCursorLine,
+           !(stopWhenAllFound && result.count == virtualParents.count),
+           let cutLine = buffer.restorableCursorLine {
+            let cutRow = buffer.yBase + buffer.y
+            if rowRange.contains(cutRow) {
+                forEachKittyPlaceholder(in: cutLine, row: cutRow, colLimit: nil) { placeholder in
+                    handlePlaceholder(cutRow, placeholder)
+                }
+            }
+        }
+        return result
+    }
+
     private func resolveKittyPlacementPosition(for key: KittyPlacementKey,
+                                               placeholderOrigins: [KittyPlacementKey: KittyPlaceholderOrigin],
                                                resolved: inout [KittyPlacementKey: (row: Int, col: Int)],
                                                visiting: inout Set<KittyPlacementKey>) -> (row: Int, col: Int)? {
         if let cached = resolved[key] {
@@ -2596,7 +2846,12 @@ extension Terminal {
         }
         visiting.insert(key)
 
-        var base: (row: Int, col: Int)? = (row: kittyGraphicsState.active.row(of: record), col: record.col)
+        var base: (row: Int, col: Int)?
+        if record.isVirtual {
+            base = placeholderOrigins[key].map { (row: $0.row, col: $0.col) }
+        } else {
+            base = (row: record.row, col: record.col)
+        }
 
         if let parentImageId = record.parentImageId,
            let parentPlacementId = record.parentPlacementId {
@@ -2605,6 +2860,7 @@ extension Terminal {
                 placementId: parentPlacementId,
                 isAnonymous: record.parentPlacementIsAnonymous)
             if let parentPos = resolveKittyPlacementPosition(for: parentKey,
+                                                             placeholderOrigins: placeholderOrigins,
                                                              resolved: &resolved,
                                                              visiting: &visiting) {
                 let rowAdd = parentPos.row.addingReportingOverflow(record.parentOffsetV)
@@ -2631,14 +2887,19 @@ extension Terminal {
         record: KittyPlacementRecord,
         in store: KittyGraphicsScreenState,
         isAlternate: Bool,
+        placeholderOrigins: [KittyPlacementKey: KittyPlaceholderOrigin],
         resolved: inout [KittyPlacementKey: (row: Int, col: Int)]
     ) -> (row: Int, col: Int)? {
         if record.parentImageId != nil && record.parentPlacementId != nil {
             var visiting = Set<KittyPlacementKey>()
-            return resolveKittyPlacementPosition(for: key, resolved: &resolved, visiting: &visiting)
+            return resolveKittyPlacementPosition(
+                for: key,
+                placeholderOrigins: placeholderOrigins,
+                resolved: &resolved,
+                visiting: &visiting)
         }
         guard record.isAlternateBuffer == isAlternate else { return nil }
-        return (row: store.row(of: record), col: record.col)
+        return (row: record.row, col: record.col)
     }
 
     private struct KittyPlacementMetrics {
@@ -2910,7 +3171,7 @@ extension Terminal {
         delta: Int
     ) {
         let store = kittyGraphicsStore
-        guard !store.placementsByKey.isEmpty else { return }
+        guard store.rootNonVirtualPlacementCount > 0 else { return }
         let cellSize = currentKittyCellSize()
         var removals = Set<KittyPlacementKey>()
         var contentChanged = false
@@ -3143,14 +3404,41 @@ extension Terminal {
             return
         }
 
-        // Relative placements follow their parents. A virtual placement shows at its
-        // placeholder cells, but its own cell is the origin of its relative placements.
+        // Relative placements follow their parents, and virtual placements (along
+        // with their relative descendants) follow their Unicode placeholder cells.
+        // Only buffers with scrollback prune children when their last placeholder
+        // leaves the buffer; buffers without scrollback keep them hidden.
         let cellSize = currentKittyCellSize()
+        let canPruneVirtualChildren = buffer.hasScrollback && (buffer.scrollback ?? 0) > 0
+        let virtualParents = canPruneVirtualChildren
+            ? kittyVirtualParentsWithChildren(in: store, isAlternate: isAlternate)
+            : nil
+        let presentBefore: Set<KittyPlacementKey>
+        if let virtualParents {
+            presentBefore = Set(kittyPlaceholderOrigins(
+                in: buffer,
+                rows: 0..<buffer.lines.count,
+                store: store,
+                isAlternate: isAlternate,
+                targetParents: virtualParents,
+                stopWhenAllFound: true,
+                fullLineWidth: true,
+                includeCutCursorLine: true,
+                cellSize: cellSize).keys)
+        } else {
+            presentBefore = []
+        }
+
         var keys: [KittyPlacementKey] = []
-        let tracker = BufferCellTracker()
-        for (key, record) in store.placementsByKey where record.parentImageId == nil {
+        var tracker: BufferCellTracker?
+        for (key, record) in store.placementsByKey where !record.isVirtual && record.parentImageId == nil {
             let rowSpan = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize).rows
-            tracker.addObject(row: store.row(of: record), col: record.col, rowCount: rowSpan, in: buffer)
+            let activeTracker = tracker ?? {
+                let created = BufferCellTracker()
+                tracker = created
+                return created
+            }()
+            activeTracker.addObject(row: record.row, col: record.col, rowCount: rowSpan, in: buffer)
             keys.append(key)
         }
 
@@ -3158,91 +3446,281 @@ extension Terminal {
 
         var lost = Set<KittyPlacementKey>()
         var moved = false
-        for (key, cell) in zip(keys, tracker.positions(in: buffer)) {
-            guard let record = store.placementsByKey[key] else { continue }
-            guard let cell else {
-                lost.insert(key)
-                continue
-            }
-            let row = store.recordRow(cell.row, isVirtual: record.isVirtual)
-            if record.row != row || record.col != cell.col {
-                store.placementsByKey[key]?.row = row
-                store.placementsByKey[key]?.col = cell.col
-                moved = true
+        if let tracker {
+            for (key, cell) in zip(keys, tracker.positions(in: buffer)) {
+                guard let record = store.placementsByKey[key] else { continue }
+                guard let cell else {
+                    lost.insert(key)
+                    continue
+                }
+                if record.row != cell.row || record.col != cell.col {
+                    store.placementsByKey[key]?.row = cell.row
+                    store.placementsByKey[key]?.col = cell.col
+                    moved = true
+                }
             }
         }
         if moved {
             nextKittyGeneration(for: store)
         }
-        guard !lost.isEmpty else { return }
+
+        let lostVirtualParents: Set<KittyPlacementKey>
+        if !presentBefore.isEmpty {
+            let presentAfter = Set(kittyPlaceholderOrigins(
+                in: buffer,
+                rows: 0..<buffer.lines.count,
+                store: store,
+                isAlternate: isAlternate,
+                targetParents: presentBefore,
+                stopWhenAllFound: true,
+                fullLineWidth: true,
+                includeCutCursorLine: true,
+                cellSize: cellSize).keys)
+            lostVirtualParents = presentBefore.subtracting(presentAfter)
+        } else {
+            lostVirtualParents = []
+        }
+
+        guard !lost.isEmpty || !lostVirtualParents.isEmpty else { return }
 
         // The other screen can be the active one, see `resizeNormalBufferToCurrentGridIfNeeded`.
         kittyGraphicsState.activeIsAlternate = isAlternate
         defer { kittyGraphicsState.activeIsAlternate = isCurrentBufferAlternate }
-        removeKittyPlacementsOutsideBuffer(lost)
+        if !lost.isEmpty {
+            removeKittyPlacementsOutsideBuffer(lost)
+        }
+        if !lostVirtualParents.isEmpty {
+            removeChildrenOfVirtualParents(lostVirtualParents)
+        }
     }
 
     /// Removes the placements `keys`, whose rows left the buffer, and their relative placements.
-    ///
-    /// A virtual placement stays, because a program can write its placeholders again. Its
-    /// relative placements have no origin now, so they go.
     private func removeKittyPlacementsOutsideBuffer(_ keys: Set<KittyPlacementKey>) {
         _ = removePlacementRecords { record in
-            if let parentImageId = record.parentImageId {
-                return keys.contains(KittyPlacementKey(
-                    imageId: parentImageId,
-                    placementId: record.parentPlacementId ?? 0,
-                    isAnonymous: record.parentPlacementIsAnonymous))
-            }
-            return !record.isVirtual && keys.contains(record.key)
+            !record.isVirtual && keys.contains(record.key)
         }
         _ = removeOrphanedKittyPlacements()
     }
 
+    /// Removes relative placements rooted at any virtual placement in `parents`
+    /// while keeping the virtual placements themselves.
+    private func removeChildrenOfVirtualParents(_ parents: Set<KittyPlacementKey>) {
+        let store = kittyGraphicsState.active
+        _ = removePlacementRecords { record in
+            guard !record.isVirtual,
+                  let root = virtualRootAncestor(of: record, in: store) else { return false }
+            return parents.contains(root)
+        }
+        _ = removeOrphanedKittyPlacements()
+    }
+
+    /// Inspects the single scrollback row about to be recycled when the full
+    /// scrollback trims a line, recording any virtual parent with children that
+    /// appeared on that row so `trimKittyPlacementRows()` only scans the rest of
+    /// the buffer when a placeholder cell actually leaves scrollback.
+    func noteKittyRowLeavingBuffer(_ line: BufferLine) {
+        let store = kittyGraphicsStore
+        guard !store.virtualPlacementsByImage.isEmpty,
+              store.relativePlacementCount > 0 else { return }
+        // Check whether this row carries any placeholder base scalar (U+10EEEE)
+        // before touching `placementsByKey` or allocating sets.
+        var hasPlaceholder = false
+        for col in line.usedColumnRange {
+            if line.packedView(at: col).code == Int32(KittyPlaceholder.baseScalar) {
+                hasPlaceholder = true
+                break
+            }
+        }
+        guard hasPlaceholder else { return }
+
+        let isAlternate = isCurrentBufferAlternate
+        guard let virtualParents = kittyVirtualParentsWithChildren(
+            in: store, isAlternate: isAlternate) else { return }
+        let targetImageIds = Set(virtualParents.map(\.imageId))
+        var metricsCache: [KittyPlacementKey: (cols: Int, rows: Int)] = [:]
+        var cellSize: (width: Int, height: Int)?
+        var resolvedCellSize = false
+        forEachKittyPlaceholder(in: line, row: 0, colLimit: nil) { placeholder in
+            guard targetImageIds.contains(placeholder.imageId) else { return true }
+            if !resolvedCellSize {
+                cellSize = currentKittyCellSize()
+                resolvedCellSize = true
+            }
+            if let key = matchingVirtualPlacementKey(
+                for: placeholder,
+                in: store,
+                isAlternate: isAlternate,
+                cellSize: cellSize,
+                metricsCache: &metricsCache),
+               virtualParents.contains(key) {
+                store.pendingEvictedVirtualParents.insert(key)
+            }
+            return true
+        }
+    }
+
     /// Translate absolute row anchors when the bounded scrollback buffer
-    /// recycles its oldest row.
-    ///
-    /// This runs for each line of output when the scrollback is full, so it does not write the
-    /// records of virtual placements, and it does not change the generation for them if they
-    /// have no relative placements: nothing that a renderer draws uses their row.
+    /// recycles its oldest row, and prune relative children of any virtual
+    /// parent whose last placeholder cell was on that recycled row.
     func trimKittyPlacementRows() {
         let store = kittyGraphicsStore
-        guard !store.placementsByKey.isEmpty else { return }
-        store.droppedRows += 1
+        guard store.rootNonVirtualPlacementCount > 0 || !store.pendingEvictedVirtualParents.isEmpty else {
+            return
+        }
         let cellSize = currentKittyCellSize()
-        var removals = Set<KittyPlacementKey>()
-        var moved = false
-        for (key, original) in store.placementsByKey {
-            if let parentImageId = original.parentImageId {
-                let parentKey = KittyPlacementKey(
-                    imageId: parentImageId,
-                    placementId: original.parentPlacementId ?? 0,
-                    isAnonymous: original.parentPlacementIsAnonymous)
-                guard let parent = store.placementsByKey[parentKey], parent.isVirtual else { continue }
-                moved = true
-                // The parent itself stays, so a program can add a child after the parent left.
-                let rowSpan = kittyPlacementMetrics(for: parent, in: store, cellSize: cellSize).rows
-                if store.row(of: parent) + max(1, rowSpan) <= 0 {
-                    removals.insert(parentKey)
+        if store.rootNonVirtualPlacementCount > 0 {
+            var removals = Set<KittyPlacementKey>()
+            var moved = false
+            for (key, original) in store.placementsByKey {
+                guard !original.isVirtual, original.parentImageId == nil else { continue }
+                let rowSpan = kittyPlacementMetrics(for: original, in: store, cellSize: cellSize).rows
+                var record = original
+                record.row -= 1
+                if record.row + max(1, rowSpan) <= 0 {
+                    removals.insert(key)
+                } else {
+                    store.placementsByKey[key] = record
+                    moved = true
                 }
+            }
+            if !removals.isEmpty {
+                removeKittyPlacementsOutsideBuffer(removals)
+            } else if moved {
+                _ = nextKittyGeneration()
+            }
+        }
+
+        if !store.pendingEvictedVirtualParents.isEmpty {
+            let evicted = store.pendingEvictedVirtualParents
+            store.pendingEvictedVirtualParents.removeAll()
+            let surviving = Set(kittyPlaceholderOrigins(
+                in: buffer,
+                rows: 0..<buffer.lines.count,
+                store: store,
+                isAlternate: isCurrentBufferAlternate,
+                targetParents: evicted,
+                stopWhenAllFound: true,
+                fullLineWidth: true,
+                includeCutCursorLine: true,
+                cellSize: cellSize).keys)
+            let lostVirtualParents = evicted.subtracting(surviving)
+            if !lostVirtualParents.isEmpty {
+                removeChildrenOfVirtualParents(lostVirtualParents)
+            }
+        }
+    }
+
+    /// Caps the number of relative placements rooted at virtual parents that
+    /// have no placeholder cell in the active buffer, evicting the oldest ones
+    /// first so hidden children cannot accumulate without bound.
+    private func pruneHiddenVirtualChildrenIfNeeded(
+        in store: KittyGraphicsScreenState,
+        keeping newlyInsertedKey: KittyPlacementKey
+    ) {
+        let limit = Self.kittyMaxHiddenVirtualChildren
+        let relativeCount = store.relativePlacementCount
+        let threshold = max(limit + 1, store.nextHiddenVirtualChildPruneAt)
+        guard !store.virtualPlacementsByImage.isEmpty,
+              relativeCount >= threshold else {
+            return
+        }
+        let isAlternate = isCurrentBufferAlternate
+        var virtualChildren: [(key: KittyPlacementKey, root: KittyPlacementKey, order: UInt64)] = []
+        var virtualParents = Set<KittyPlacementKey>()
+        for (key, record) in store.placementsByKey {
+            guard !record.isVirtual,
+                  record.isAlternateBuffer == isAlternate,
+                  let root = virtualRootAncestor(of: record, in: store) else { continue }
+            virtualChildren.append((key: key, root: root, order: record.insertionOrder))
+            virtualParents.insert(root)
+        }
+        guard virtualChildren.count > limit else {
+            store.nextHiddenVirtualChildPruneAt = max(
+                limit + 1,
+                relativeCount + Self.kittyHiddenVirtualChildPruneBatch)
+            return
+        }
+        let cellSize = currentKittyCellSize()
+        let presentParents = Set(kittyPlaceholderOrigins(
+            in: buffer,
+            rows: 0..<buffer.lines.count,
+            store: store,
+            isAlternate: isAlternate,
+            targetParents: virtualParents,
+            stopWhenAllFound: true,
+            fullLineWidth: true,
+            includeCutCursorLine: true,
+            cellSize: cellSize).keys)
+        var hiddenChildren = virtualChildren.filter { !presentParents.contains($0.root) }
+        guard hiddenChildren.count > limit else {
+            let remainingHeadroom = max(1, limit - hiddenChildren.count + 1)
+            store.nextHiddenVirtualChildPruneAt = max(
+                limit + 1,
+                relativeCount + min(Self.kittyHiddenVirtualChildPruneBatch, remainingHeadroom))
+            return
+        }
+        var parentOf: [KittyPlacementKey: KittyPlacementKey] = [:]
+        var childCount: [KittyPlacementKey: Int] = [:]
+        for (key, record) in store.placementsByKey {
+            guard !record.isVirtual,
+                  record.isAlternateBuffer == isAlternate,
+                  let parentImageId = record.parentImageId,
+                  let parentPlacementId = record.parentPlacementId else { continue }
+            let parentKey = KittyPlacementKey(
+                imageId: parentImageId,
+                placementId: parentPlacementId,
+                isAnonymous: record.parentPlacementIsAnonymous)
+            parentOf[key] = parentKey
+            childCount[parentKey, default: 0] += 1
+        }
+
+        // Protect the newly inserted placement and every ancestor on its chain.
+        var protectedKeys: Set<KittyPlacementKey> = [newlyInsertedKey]
+        var walkKey = newlyInsertedKey
+        var walkDepth = 0
+        while walkDepth < 16, let parentKey = parentOf[walkKey] {
+            if !protectedKeys.insert(parentKey).inserted { break }
+            walkKey = parentKey
+            walkDepth += 1
+        }
+
+        hiddenChildren.sort { $0.order < $1.order }
+        let target = max(0, limit - Self.kittyHiddenVirtualChildPruneBatch)
+        let excess = hiddenChildren.count - target
+        var orderIndexByKey: [KittyPlacementKey: Int] = [:]
+        orderIndexByKey.reserveCapacity(hiddenChildren.count)
+        for (index, entry) in hiddenChildren.enumerated() {
+            orderIndexByKey[entry.key] = index
+        }
+        // Evict only leaves (placements with no remaining descendants), oldest
+        // first, so evicting one child never cascades through its subtree.
+        var toRemove = Set<KittyPlacementKey>()
+        toRemove.reserveCapacity(excess)
+        var scanIndex = 0
+        while toRemove.count < excess && scanIndex < hiddenChildren.count {
+            let key = hiddenChildren[scanIndex].key
+            if toRemove.contains(key) || protectedKeys.contains(key) || (childCount[key] ?? 0) > 0 {
+                scanIndex += 1
                 continue
             }
-            guard !original.isVirtual else { continue }
-            let rowSpan = kittyPlacementMetrics(for: original, in: store, cellSize: cellSize).rows
-            var record = original
-            record.row -= 1
-            if record.row + max(1, rowSpan) <= 0 {
-                removals.insert(key)
-            } else {
-                store.placementsByKey[key] = record
-                moved = true
+            toRemove.insert(key)
+            if let parentKey = parentOf[key] {
+                let remaining = max(0, (childCount[parentKey] ?? 0) - 1)
+                childCount[parentKey] = remaining
+                if remaining == 0, let parentIndex = orderIndexByKey[parentKey], parentIndex < scanIndex {
+                    scanIndex = parentIndex
+                    continue
+                }
             }
+            scanIndex += 1
         }
-        if !removals.isEmpty {
-            removeKittyPlacementsOutsideBuffer(removals)
-        } else if moved {
-            _ = nextKittyGeneration()
+        if !toRemove.isEmpty {
+            _ = removePlacementRecords { toRemove.contains($0.key) }
+            _ = removeOrphanedKittyPlacements()
         }
+        store.nextHiddenVirtualChildPruneAt = max(
+            limit + 1,
+            store.relativePlacementCount + Self.kittyHiddenVirtualChildPruneBatch)
     }
 
     func registerKittyPlacement(imageId: UInt32,
@@ -3289,7 +3767,7 @@ extension Terminal {
                                           pixelOffsetX: pixelOffsetX,
                                           pixelOffsetY: pixelOffsetY,
                                           col: col,
-                                          row: store.recordRow(row, isVirtual: isVirtual),
+                                          row: row,
                                           cols: cols,
                                           rows: rows,
                                           zIndex: zIndex,
@@ -3306,6 +3784,9 @@ extension Terminal {
         // KittyGraphicsState: the forwarder is a computed get/set pair, so a
         // subscript assignment through it copies the whole dictionary.
         kittyGraphicsState.active.insertPlacement(record, for: key)
+        if !isVirtual && parentImageId != nil {
+            pruneHiddenVirtualChildrenIfNeeded(in: store, keeping: key)
+        }
         hasKittyPlacements = true
         _ = nextKittyGeneration()
     }
@@ -3315,6 +3796,11 @@ extension Terminal {
             let store = kittyGraphicsState.active
             let key = KittyPlacementKey(imageId: imageId, placementId: placementId, isAnonymous: false)
             guard let removed = store.removePlacement(for: key) else { return }
+            if store.nextHiddenVirtualChildPruneAt > 0 {
+                store.nextHiddenVirtualChildPruneAt = min(
+                    store.nextHiddenVirtualChildPruneAt,
+                    store.relativePlacementCount + Self.kittyHiddenVirtualChildPruneBatch)
+            }
             updateHasKittyPlacements()
             if removed.isAlternateBuffer == isCurrentBufferAlternate {
                 updateFullScreen()
@@ -3410,6 +3896,17 @@ extension Terminal {
         }
         let cellSize = currentKittyCellSize()
         let screenTop = buffer.yBase
+        // `eraseEntireDisplay()` has already cleared the screen rows, so only
+        // scrollback (`0..<screenTop`) can still hold placeholder cells. A child
+        // whose virtual parent still has placeholders in scrollback stays unless
+        // the child itself reaches onto the erased screen.
+        let origins = kittyPlaceholderOrigins(
+            in: buffer,
+            rows: 0..<screenTop,
+            store: store,
+            isAlternate: isCurrentBufferAlternate,
+            fullLineWidth: true,
+            cellSize: cellSize)
         var resolved: [KittyPlacementKey: (row: Int, col: Int)] = [:]
         // Only the rows decide: after DECCOLM, a placement can start past the right edge.
         // There is no test for the last row: a relative placement can be below it, and it must
@@ -3421,6 +3918,7 @@ extension Terminal {
                 record: record,
                 in: store,
                 isAlternate: isCurrentBufferAlternate,
+                placeholderOrigins: origins,
                 resolved: &resolved) else { return true }
             let rowSpan = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize).rows
             return saturatingSpanEnd(origin: position.row, length: rowSpan) >= screenTop
@@ -3430,32 +3928,69 @@ extension Terminal {
     }
 
     /// Removes the placements that are fully in the first `count` rows of the active buffer,
-    /// and moves the others up by `count` rows. ED 3 calls this when it removes these rows.
+    /// and moves the others up by `count` rows. ED 3 calls this before trimming those rows.
     ///
     /// The images stay, as they do when the scrollback buffer recycles a row.
+    /// A child of a virtual placement is removed only if its virtual root had a
+    /// placeholder cell in the trimmed scrollback rows (`0..<count`) and no
+    /// placeholder cell remains on the screen (`count..<buffer.lines.count`).
     func eraseKittyPlacementsInScrollback(rowCount count: Int) {
         let store = kittyGraphicsStore
         guard count > 0, !store.placementsByKey.isEmpty else { return }
         let cellSize = currentKittyCellSize()
+        let lostVirtualParents: Set<KittyPlacementKey>
+        if buffer.hasScrollback && (buffer.scrollback ?? 0) > 0,
+           let virtualParents = kittyVirtualParentsWithChildren(
+               in: store, isAlternate: isCurrentBufferAlternate) {
+            let trimmed = Set(kittyPlaceholderOrigins(
+                in: buffer,
+                rows: 0..<count,
+                store: store,
+                isAlternate: isCurrentBufferAlternate,
+                targetParents: virtualParents,
+                stopWhenAllFound: true,
+                fullLineWidth: true,
+                cellSize: cellSize).keys)
+            if trimmed.isEmpty {
+                lostVirtualParents = []
+            } else {
+                let surviving = Set(kittyPlaceholderOrigins(
+                    in: buffer,
+                    rows: count..<buffer.lines.count,
+                    store: store,
+                    isAlternate: isCurrentBufferAlternate,
+                    targetParents: trimmed,
+                    stopWhenAllFound: true,
+                    fullLineWidth: true,
+                    includeCutCursorLine: true,
+                    cellSize: cellSize).keys)
+                lostVirtualParents = trimmed.subtracting(surviving)
+            }
+        } else {
+            lostVirtualParents = []
+        }
         var resolved: [KittyPlacementKey: (row: Int, col: Int)] = [:]
         // The position of a relative placement comes from its parent, so find the placements
         // to remove before the anchors move.
         _ = removePlacementRecords { record in
             guard !record.isVirtual else { return false }
+            if let virtualRoot = virtualRootAncestor(of: record, in: store) {
+                return lostVirtualParents.contains(virtualRoot)
+            }
             guard let position = resolvedKittyPlacementPosition(
                 for: record.key,
                 record: record,
                 in: store,
                 isAlternate: isCurrentBufferAlternate,
+                placeholderOrigins: [:],
                 resolved: &resolved) else { return false }
             let rowSpan = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize).rows
             return saturatingSpanEnd(origin: position.row, length: rowSpan) < count
         }
         _ = removeOrphanedKittyPlacements()
 
-        // A virtual placement moves too: it can be the parent of a relative placement.
         var moved = false
-        for (key, record) in store.placementsByKey where record.parentImageId == nil {
+        for (key, record) in store.placementsByKey where !record.isVirtual && record.parentImageId == nil {
             store.placementsByKey[key]?.row = record.row - count
             moved = true
         }
@@ -3468,11 +4003,12 @@ extension Terminal {
         store.imagesById.removeAll()
         store.imageNumbers.removeAll()
         store.clearPlacements()
-        store.droppedRows = 0
         store.lastVisibleAnimatedImageIds.removeAll()
         store.newlyPlacedAnimatedImageIds.removeAll()
         store.needsVisibilityCheckAfterSyncOutput = false
         store.pendingHiddenPollDeadline = nil
+        store.lastPlaceholderOrigins.removeAll()
+        store.pendingEvictedVirtualParents.removeAll()
         store.totalImageBytes = 0
         store.nextImageAccessTick = 1
         store.nextImplicitImageId = 0x8000_0000
@@ -3492,11 +4028,55 @@ extension Terminal {
         kittyGraphicsState.activeIsAlternate = isCurrentBufferAlternate
     }
 
-    private func deletePlacementsVisibleOnScreen(cellSize: (width: Int, height: Int)?) {
-        let store = kittyGraphicsStore
-        _ = removePlacementRecords { record in
-            !record.isVirtual && recordIntersectsScreen(record, in: store, cellSize: cellSize)
+    private func deletePlacementsByPosition(
+        cellSize: (width: Int, height: Int)?,
+        includeScrollbackPlaceholders: Bool = false,
+        deleteWhenUnresolved: Bool = false,
+        _ predicate: (KittyPlacementRecord, (row: Int, col: Int)) -> Bool
+    ) -> Set<UInt32> {
+        let store = kittyGraphicsState.active
+        var origins = kittyPlaceholderOrigins(top: buffer.yBase, in: buffer, cellSize: cellSize)
+        if includeScrollbackPlaceholders, buffer.yBase > 0,
+           let allVirtualParents = kittyVirtualParentsWithChildren(
+               in: store, isAlternate: isCurrentBufferAlternate) {
+            let missing = allVirtualParents.subtracting(origins.keys)
+            if !missing.isEmpty {
+                let scrollbackOrigins = kittyPlaceholderOrigins(
+                    in: buffer,
+                    rows: 0..<buffer.yBase,
+                    store: store,
+                    isAlternate: isCurrentBufferAlternate,
+                    targetParents: missing,
+                    fullLineWidth: true,
+                    cellSize: cellSize)
+                for (key, origin) in scrollbackOrigins {
+                    origins[key] = origin
+                }
+            }
         }
+        let isAlternate = isCurrentBufferAlternate
+        var resolved: [KittyPlacementKey: (row: Int, col: Int)] = [:]
+        var selectedImageIds = Set<UInt32>()
+        _ = removePlacementRecords { record in
+            guard !record.isVirtual else { return false }
+            guard let position = resolvedKittyPlacementPosition(
+                for: record.key,
+                record: record,
+                in: store,
+                isAlternate: isAlternate,
+                placeholderOrigins: origins,
+                resolved: &resolved) else {
+                if deleteWhenUnresolved {
+                    selectedImageIds.insert(record.imageId)
+                    return true
+                }
+                return false
+            }
+            guard predicate(record, position) else { return false }
+            selectedImageIds.insert(record.imageId)
+            return true
+        }
+        return selectedImageIds
     }
 
     private func deletePlacementsByImageId(imageId: UInt32, placementId: UInt32?) {
@@ -3522,39 +4102,6 @@ extension Terminal {
         }
     }
 
-    private func deletePlacementsAtCell(col: Int, row: Int, zIndex: Int?, cellSize: (width: Int, height: Int)?) {
-        let colIndex = col - 1
-        let rowAdd = (row - 1).addingReportingOverflow(buffer.yBase)
-        guard !rowAdd.overflow else { return }
-        let rowIndex = rowAdd.partialValue
-        let store = kittyGraphicsStore
-        _ = removePlacementRecords { record in
-            guard !record.isVirtual else { return false }
-            if let zIndex = zIndex, record.zIndex != zIndex {
-                return false
-            }
-            return recordIntersectsCell(record, col: colIndex, row: rowIndex, in: store, cellSize: cellSize)
-        }
-    }
-
-    private func deletePlacementsInColumn(_ col: Int, cellSize: (width: Int, height: Int)?) {
-        let colIndex = col - 1
-        let store = kittyGraphicsStore
-        _ = removePlacementRecords { record in
-            !record.isVirtual && recordIntersectsColumn(record, col: colIndex, in: store, cellSize: cellSize)
-        }
-    }
-
-    private func deletePlacementsInRow(_ row: Int, cellSize: (width: Int, height: Int)?) {
-        let rowAdd = (row - 1).addingReportingOverflow(buffer.yBase)
-        guard !rowAdd.overflow else { return }
-        let rowIndex = rowAdd.partialValue
-        let store = kittyGraphicsStore
-        _ = removePlacementRecords { record in
-            !record.isVirtual && recordIntersectsRow(record, row: rowIndex, in: store, cellSize: cellSize)
-        }
-    }
-
     private func deletePlacementsWithZIndex(_ zIndex: Int) {
         _ = removePlacementRecords { record in
             !record.isVirtual && record.zIndex == zIndex
@@ -3577,6 +4124,11 @@ extension Terminal {
         }
         store.removePlacements(for: removed)
         if !removed.isEmpty {
+            if store.nextHiddenVirtualChildPruneAt > 0 {
+                store.nextHiddenVirtualChildPruneAt = min(
+                    store.nextHiddenVirtualChildPruneAt,
+                    store.relativePlacementCount + Self.kittyHiddenVirtualChildPruneBatch)
+            }
             updateHasKittyPlacements()
         }
         if needsFullRedraw {
@@ -3596,14 +4148,15 @@ extension Terminal {
 
     private func recordIntersectsCell(
         _ record: KittyPlacementRecord,
+        at position: (row: Int, col: Int),
         col: Int,
         row: Int,
         in store: KittyGraphicsScreenState,
         cellSize: (width: Int, height: Int)?
     ) -> Bool {
         let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
-        let left = record.col
-        let top = record.row
+        let left = position.col
+        let top = position.row
         let right = saturatingSpanEnd(origin: left, length: metrics.cols)
         let bottom = saturatingSpanEnd(origin: top, length: metrics.rows)
         return col >= left && col <= right && row >= top && row <= bottom
@@ -3611,24 +4164,26 @@ extension Terminal {
 
     private func recordIntersectsRow(
         _ record: KittyPlacementRecord,
+        at position: (row: Int, col: Int),
         row: Int,
         in store: KittyGraphicsScreenState,
         cellSize: (width: Int, height: Int)?
     ) -> Bool {
         let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
-        let top = record.row
+        let top = position.row
         let bottom = saturatingSpanEnd(origin: top, length: metrics.rows)
         return row >= top && row <= bottom
     }
 
     private func recordIntersectsColumn(
         _ record: KittyPlacementRecord,
+        at position: (row: Int, col: Int),
         col: Int,
         in store: KittyGraphicsScreenState,
         cellSize: (width: Int, height: Int)?
     ) -> Bool {
         let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
-        let left = record.col
+        let left = position.col
         let right = saturatingSpanEnd(origin: left, length: metrics.cols)
         return col >= left && col <= right
     }
@@ -3650,12 +4205,13 @@ extension Terminal {
 
     private func recordIntersectsScreen(
         _ record: KittyPlacementRecord,
+        at position: (row: Int, col: Int),
         in store: KittyGraphicsScreenState,
         cellSize: (width: Int, height: Int)?
     ) -> Bool {
         let metrics = kittyPlacementMetrics(for: record, in: store, cellSize: cellSize)
         return kittyPlacementIntersectsRect(
-            position: (row: record.row, col: record.col),
+            position: position,
             metrics: metrics,
             minRow: buffer.yBase,
             maxRow: buffer.yBase + rows - 1,
@@ -3667,19 +4223,6 @@ extension Terminal {
         _ predicate: (KittyPlacementRecord) -> Bool
     ) -> Set<UInt32> {
         Set(kittyGraphicsState.placementsByKey.values.lazy.filter(predicate).map(\.imageId))
-    }
-
-    private func imageIdsAtCell(col: Int, row: Int, zIndex: Int?, cellSize: (width: Int, height: Int)?) -> Set<UInt32> {
-        let colIndex = col - 1
-        let rowAdd = (row - 1).addingReportingOverflow(buffer.yBase)
-        guard !rowAdd.overflow else { return [] }
-        let rowIndex = rowAdd.partialValue
-        let store = kittyGraphicsStore
-        return imageIdsForPlacements { record in
-            guard !record.isVirtual else { return false }
-            if let zIndex, record.zIndex != zIndex { return false }
-            return recordIntersectsCell(record, col: colIndex, row: rowIndex, in: store, cellSize: cellSize)
-        }
     }
 
     /// Remove relative descendants whose parent no longer exists. The return
@@ -4420,6 +4963,7 @@ extension Terminal {
         var placedImageIds = Set<UInt32>()
         var visibleImageIds = Set<UInt32>()
         var virtualImageIds = Set<UInt32>()
+        var placeholderOrigins: [KittyPlacementKey: KittyPlaceholderOrigin]?
         var resolved: [KittyPlacementKey: (row: Int, col: Int)] = [:]
 
         if store.nonVirtualPlacementCount > 0 {
@@ -4435,11 +4979,20 @@ extension Terminal {
                 }
                 placedImageIds.insert(record.imageId)
                 guard hasViewport, !visibleImageIds.contains(record.imageId) else { continue }
+                if record.parentImageId != nil && placeholderOrigins == nil {
+                    placeholderOrigins = kittyPlaceholderOrigins(
+                        in: activeBuffer,
+                        rows: viewportTop..<viewportBottomExclusive,
+                        store: store,
+                        isAlternate: isAlternate,
+                        cellSize: cellSize)
+                }
                 guard let position = resolvedKittyPlacementPosition(
                     for: key,
                     record: record,
                     in: store,
                     isAlternate: isAlternate,
+                    placeholderOrigins: placeholderOrigins ?? [:],
                     resolved: &resolved) else {
                     continue
                 }
@@ -4843,6 +5396,23 @@ extension Terminal {
         }
 
         let cellSize = currentKittyCellSize()
+        let origins = kittyPlaceholderOrigins(top: buffer.yDisp, in: buffer, cellSize: cellSize)
+        if origins.isEmpty {
+            if !store.lastPlaceholderOrigins.isEmpty {
+                store.lastPlaceholderOrigins.removeAll()
+                nextKittyGeneration(for: store)
+                updateFullScreen()
+            }
+        } else {
+            let relativeOrigins = origins.mapValues {
+                KittyPlaceholderOrigin(row: $0.row - buffer.yDisp, col: $0.col)
+            }
+            if relativeOrigins != store.lastPlaceholderOrigins {
+                store.lastPlaceholderOrigins = relativeOrigins
+                nextKittyGeneration(for: store)
+                updateFullScreen()
+            }
+        }
         var resolved: [KittyPlacementKey: (row: Int, col: Int)] = [:]
         var placements: [KittyGraphicsRenderPlacement] = []
         placements.reserveCapacity(store.placementsByKey.count)
@@ -4853,6 +5423,7 @@ extension Terminal {
                       record: record,
                       in: store,
                       isAlternate: isAlternate,
+                      placeholderOrigins: origins,
                       resolved: &resolved),
                   let source = resolvedSourceRect(
                       for: record,

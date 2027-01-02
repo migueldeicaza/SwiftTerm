@@ -4280,18 +4280,8 @@ extension CoreGraphicsPaintHost {
 
             if !lineInfo.kittyPlaceholders.isEmpty {
                 for placeholder in lineInfo.kittyPlaceholders {
-                    guard let records = virtualPlacementsByImageId[placeholder.imageId] else {
-                        continue
-                    }
-                    guard let record = records.first(where: { record in
-                        if placeholder.placementId != 0 && record.placementId != placeholder.placementId {
-                            return false
-                        }
-                        return record.geometry.columns > placeholder.placeholderCol &&
-                            record.geometry.rows > placeholder.placeholderRow &&
-                            record.geometry.columns > 0 &&
-                            record.geometry.rows > 0
-                    }) else {
+                    guard let records = virtualPlacementsByImageId[placeholder.imageId],
+                          let record = placeholder.matchingVirtualPlacement(in: records) else {
                         continue
                     }
                     guard let image = kittyRenderImage(record) else {

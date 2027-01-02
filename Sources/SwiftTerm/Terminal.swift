@@ -5136,8 +5136,8 @@ open class Terminal {
             let scrollBackSize = buffer.lines.count - rows
             if scrollBackSize > 0 {
                 styleReclamationRetryBytes = 0
-                buffer.lines.trimStart (count: scrollBackSize)
                 eraseKittyPlacementsInScrollback (rowCount: scrollBackSize)
+                buffer.lines.trimStart (count: scrollBackSize)
                 buffer.linesTop = 0
                 buffer.yBase = max (buffer.yBase - scrollBackSize, 0)
                 buffer.yDisp = max (buffer.yDisp - scrollBackSize, 0)
@@ -9167,6 +9167,9 @@ open class Terminal {
             // row into scrollback. Keep the splice path for that case.
             // Determine whether the buffer is going to be trimmed after insertion.
             let willBufferBeTrimmed = lines.isFull
+            if willBufferBeTrimmed && hasScrollback && (buffer.scrollback ?? 0) > 0 && hasKittyPlacements && !lines.isEmpty {
+                noteKittyRowLeavingBuffer(lines[0])
+            }
 
             // Insert the line using the fastest method
             if bottomRow == lines.count - 1 {
