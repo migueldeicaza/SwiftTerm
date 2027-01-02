@@ -409,7 +409,7 @@ Key options:
 | Property | Default | Description |
 |----------|---------|-------------|
 | `cols` / `rows` | 80 / 25 | Initial terminal dimensions |
-| `scrollback` | 500 | Number of lines in the scrollback buffer |
+| `scrollback` | 500 | History limit in lines. Use `-1` for unlimited history or `0` for visible rows only. Values below `-1` behave like `0`. |
 | `tabStopWidth` | 8 | Tab stop interval |
 | `termName` | `"xterm-256color"` | Value reported for `TERM` |
 | `cursorStyle` | `.blinkBlock` | Initial cursor appearance |
@@ -429,6 +429,19 @@ palette-generation write-up by
 Use `.base16Lab` to keep the generated cube and grayscale ramp ordered dark to
 light even on light themes. Use `.base16LabHarmonious` to preserve the theme's
 native background-to-foreground direction instead.
+
+### Unlimited scrollback
+
+Set `scrollback` to `-1` or call `changeScrollback(-1)` to keep all history on the
+normal screen. Storage grows on demand with no memory limit. Use
+`clearScrollback()` to release history or set a finite limit to keep only the
+most recent lines. The alternate screen never keeps history.
+
+Very large histories can exhaust the 16-bit identifiers for text styles or
+OSC 8 hyperlinks. When many distinct colors or links remain in use, SwiftTerm
+may repeatedly scan the entire history, slowing down output. New colors can
+fall back to the default and new links may be lost. This also applies to large
+finite limits.
 
 ### Screen Checksums (DECRQCRA)
 
