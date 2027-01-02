@@ -156,4 +156,32 @@ final class KittyUnpaddedBase64Tests {
         let response = String(bytes: delegate.sentData.flatMap { $0 }, encoding: .utf8)
         #expect(response == "\u{1b}_Gi=7;OK\u{1b}\\")
     }
+
+    /// Each chunk is decoded independently (matching Kitty and Ghostty), so a
+    /// client that slices one base64 stream at non-multiple-of-4 boundaries
+    /// violates the Kitty graphics spec and fails rather than carrying leftover
+    /// base64 characters into the next chunk.
+    @Test(arguments: [
+        (chunkSize: 77, expectedReply: "\u{1b}_Gi=11;EINVAL: invalid data\u{1b}\\"),
+        (chunkSize: 502, expectedReply: "\u{1b}_Gi=11;ENODATA: insufficient data\u{1b}\\"),
+    ])
+    func unalignedBase64StreamSplitsAreRejected(chunkSize: Int, expectedReply: String) {
+        let (terminal, delegate) = makeTerminal()
+        let pixels = (0..<(16 * 16 * 4)).map { UInt8($0 & 0xFF) }
+        let encoded = Array(Data(pixels).base64EncodedString())
+        let chunks = stride(from: 0, to: encoded.count, by: chunkSize).map { start in
+            String(encoded[start..<min(start + chunkSize, encoded.count)])
+        }
+
+        for (index, chunk) in chunks.enumerated() {
+            let more = index == chunks.count - 1 ? 0 : 1
+            let control = index == 0 ? "a=t,t=d,f=32,s=16,v=16,i=11,m=\(more)" : "m=\(more)"
+            terminal.feed(text: "\u{1b}_G\(control);\(chunk)\u{1b}\\")
+        }
+
+        #expect(terminal.kittyGraphicsState.imagesById[11] == nil)
+        #expect(terminal.kittyGraphicsState.pending == nil)
+        let response = String(bytes: delegate.sentData.flatMap { $0 }, encoding: .utf8)
+        #expect(response == expectedReply)
+    }
 }
