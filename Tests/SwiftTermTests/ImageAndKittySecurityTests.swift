@@ -213,7 +213,7 @@ struct ImageAndKittySecurityTests {
         let oversizedForOnePixel = Data([UInt8](repeating: 0xAA, count: 128)).base64EncodedString()
         rawTerminal.feed(text: "\(esc)_Ga=t,f=32,s=1,v=1,i=3,m=1;\(oversizedForOnePixel)\(esc)\\")
         #expect(rawTerminal.kittyGraphicsState.pending?.overflowed == true)
-        #expect(rawTerminal.kittyGraphicsState.pending?.base64Payload.isEmpty == true)
+        #expect(rawTerminal.kittyGraphicsState.pending?.data.isEmpty == true)
         rawTerminal.feed(text: "\(esc)_Gm=0;\(esc)\\")
         #expect(lastResponse(rawDelegate) == "\(esc)_Gi=3;EFBIG: payload too large\(esc)\\")
         #expect(rawTerminal.kittyGraphicsRenderSnapshot().imagesById[3] == nil)
@@ -317,7 +317,8 @@ struct ImageAndKittySecurityTests {
         ]
         #expect(paddedZlib.count > 100)
         let zlibBase64 = Data(paddedZlib).base64EncodedString()
-        let zlibSplit = zlibBase64.index(zlibBase64.startIndex, offsetBy: zlibBase64.count / 2)
+        // Each chunk except the last must have a length that is a multiple of 4.
+        let zlibSplit = zlibBase64.index(zlibBase64.startIndex, offsetBy: (zlibBase64.count / 8) * 4)
         let (zTerminal, zDelegate) = TerminalTestHarness.makeTerminal(cols: 40, rows: 10)
         zTerminal.feed(text: "\(esc)_Ga=t,f=32,s=1,v=1,i=3,o=z,m=1;\(zlibBase64[..<zlibSplit])\(esc)\\")
         zTerminal.feed(text: "\(esc)_Gm=0;\(zlibBase64[zlibSplit...])\(esc)\\")
