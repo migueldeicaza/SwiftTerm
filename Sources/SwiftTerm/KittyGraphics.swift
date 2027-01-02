@@ -1908,7 +1908,15 @@ extension Terminal {
               }) else {
             return nil
         }
-        return Data(base64Encoded: Data(payload), options: [])
+        // `kitten` omits the trailing padding, which Foundation requires. A
+        // payload that already has some padding is decoded as it is.
+        var encoded = Data(payload)
+        let remainder = payload.count % 4
+        if remainder != 0 && !payload.contains(UInt8(ascii: "=")) {
+            guard remainder != 1 else { return nil }
+            encoded.append(contentsOf: repeatElement(UInt8(ascii: "="), count: 4 - remainder))
+        }
+        return Data(base64Encoded: encoded, options: [])
     }
 
     private func decompressKittyData(_ data: Data, control: KittyGraphicsControl) -> Data? {
@@ -2014,16 +2022,9 @@ extension Terminal {
     #endif
 
     #if !os(Windows) && !os(WASI)
-    // kitten icat omits the trailing Base64 padding on local names.
     private func decodeKittyLocalName(_ payload: [UInt8]) -> String? {
         guard payload.count <= Self.kittyBase64ByteLimit(forRawBytes: Int(PATH_MAX) - 1) else { return nil }
-        var encoded = payload
-        let remainder = encoded.count % 4
-        if remainder != 0 {
-            guard remainder != 1, !encoded.contains(UInt8(ascii: "=")) else { return nil }
-            encoded += repeatElement(UInt8(ascii: "="), count: 4 - remainder)
-        }
-        guard let bytes = decodeKittyBase64Payload(encoded), !bytes.isEmpty,
+        guard let bytes = decodeKittyBase64Payload(payload), !bytes.isEmpty,
               !bytes.contains(0) else { return nil }
         return String(data: bytes, encoding: .utf8)
     }
