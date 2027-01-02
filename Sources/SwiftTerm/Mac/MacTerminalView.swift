@@ -1461,9 +1461,11 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
-    var _selectedTextForegroundColor = NSColor.black
-    /// The foreground color used to render selected text.
-    public var selectedTextForegroundColor: NSColor {
+    var _selectedTextForegroundColor: NSColor? = NSColor.black
+    /// The foreground color used to render selected text, or `nil` to keep
+    /// the color of each cell, so selected colored output keeps its colors.
+    /// The default is black.
+    public var selectedTextForegroundColor: NSColor? {
         get {
             return _selectedTextForegroundColor
         }

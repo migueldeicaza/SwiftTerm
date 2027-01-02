@@ -266,7 +266,7 @@ final class TerminalSnapshot {
             effectiveForegroundColor: appearance.effectiveForegroundColor.nativeColor,
             effectiveBackgroundColor: appearance.effectiveBackgroundColor.nativeColor,
             selectedTextBackgroundColor: appearance.selectedTextBackgroundColor.nativeColor,
-            selectedTextForegroundColor: appearance.selectedTextForegroundColor.nativeColor,
+            selectedTextForegroundColor: appearance.selectedTextForegroundColor?.nativeColor,
             caretColor: appearance.caretColor.nativeColor,
             caretTextColor: appearance.caretTextColor.nativeColor,
             linkColor: appearance.linkColor?.nativeColor,

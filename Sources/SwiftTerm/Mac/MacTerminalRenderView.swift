@@ -137,8 +137,9 @@ open class TerminalRenderView: NSView, CaretHost {
     public var selectedTextBackgroundColor = NSColor(srgbRed: 0, green: 166.0 / 255.0, blue: 178.0 / 255.0, alpha: 1.0) {
         didSet { colorsChanged() }
     }
-    /// The color of selected text.
-    public var selectedTextForegroundColor: NSColor = .black { didSet { colorsChanged() } }
+    /// The color of selected text, or `nil` to keep the color of each cell,
+    /// as in `TerminalView.selectedTextForegroundColor`. The default is black.
+    public var selectedTextForegroundColor: NSColor? = .black { didSet { colorsChanged() } }
     /// The caret color; nil uses the foreground color.
     public var caretColor: NSColor? { didSet { colorsChanged() } }
     /// The color of the text under a block caret; nil uses the background color.
@@ -437,7 +438,7 @@ open class TerminalRenderView: NSView, CaretHost {
         let caret = caretColor ?? nativeForegroundColor
         let caretText = caretTextColor ?? nativeBackgroundColor
         let key = [nativeForegroundColor, nativeBackgroundColor, selectedTextBackgroundColor,
-                   selectedTextForegroundColor, caret, caretText]
+                   caret, caretText]
         let name = effectiveAppearance.name
         if let cachedAppearance, cachedAppearance.name == name,
            zip(cachedAppearance.key, key).allSatisfy({ $0.0.isEqual($0.1) }) {
@@ -448,9 +449,9 @@ open class TerminalRenderView: NSView, CaretHost {
             effectiveForegroundColor: FrameColor(key[0], appearance: appearance),
             effectiveBackgroundColor: FrameColor(key[1], appearance: appearance),
             selectedTextBackgroundColor: FrameColor(key[2], appearance: appearance),
-            selectedTextForegroundColor: FrameColor(key[3], appearance: appearance),
-            caretColor: FrameColor(key[4], appearance: appearance),
-            caretTextColor: FrameColor(key[5], appearance: appearance),
+            selectedTextForegroundColor: selectedTextForegroundColor.map { FrameColor($0, appearance: appearance) },
+            caretColor: FrameColor(key[3], appearance: appearance),
+            caretTextColor: FrameColor(key[4], appearance: appearance),
             linkColor: linkColor.map { FrameColor($0, appearance: appearance) },
             linkUnderlineColor: linkUnderlineColor.map { FrameColor($0, appearance: appearance) })
         cachedAppearance = (key, name, value)
